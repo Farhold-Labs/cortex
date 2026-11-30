@@ -1,7 +1,7 @@
 # Cortex - Outstanding Features & Future Roadmap
 
-**Last Updated:** October 2026
-**Current Version:** v2.155.0
+**Last Updated:** November 2026
+**Current Version:** v2.174.0
 
 This document tracks planned but not-yet-implemented features. For completed features, see [CHANGELOG.md](CHANGELOG.md).
 
@@ -195,6 +195,26 @@ This document tracks planned but not-yet-implemented features. For completed fea
 - **Broadcasts from OBS / RTMP** (LiveKit Ingress), for streaming from a camera rig rather than a phone.
 - **A persistent floating video player** that survives navigating away from a wave. Browser picture-in-picture dies when the embed unmounts.
 - **iOS app on the App Store.** Needs a Mac, Xcode and an Apple Developer account.
+- **Android app on Google Play** (started 2026-11-30). The legal drafts and the step-by-step checklist are in `docs/legal/` (PR #1220, not merged until an attorney has reviewed them). Publishing party: Farhold Labs LLC; governing law: Pennsylvania; minimum age 13.
+  - **Business (Jared):**
+    - a D-U-N-S number;
+    - an Organization Play developer account;
+    - attorney review, and filling in the placeholders;
+    - DMCA agent registration;
+    - cyber liability insurance;
+    - a breach-response plan.
+  - **Code (to build):**
+    - per-instance `/terms`, `/privacy` and `/child-safety` pages;
+    - signup clickwrap, with the accepted version and time recorded, and re-acceptance when the Terms change;
+    - a public `/delete-account` page, which Play requires;
+    - removing the unused `READ_MEDIA_*`/`READ_EXTERNAL_STORAGE` permissions (test on a real phone).
+  - **Play Console:**
+    - the data safety form;
+    - the content rating;
+    - the full-screen intent and foreground-service declarations;
+    - a reviewer account;
+    - the store listing;
+    - internal testing, then production.
 
 ### 1. Export Wave as PDF/HTML
 **Complexity:** Medium
@@ -277,6 +297,7 @@ Full-featured TTRPG support for running campaigns directly in Cortex.
 | Advanced Search | Low | Medium | Medium |
 | OAuth Provider | Low | Medium | Medium |
 | TTRPG System | Next | Very High | High |
+| Google Play release | Next | Medium (mostly paperwork) | High |
 
 ---
 
