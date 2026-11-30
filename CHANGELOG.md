@@ -26,6 +26,14 @@ The table in one panel, and GMs can give sheets to players. No migration.
 - **A 🎲 button in the wave's title bar opens the panel.** It's there only in a wave that is a table, and only with Tabletop games switched on. The ⋮ menu entries still work: **Character sheets** opens the sheets tab, and **GM screen** (players: **Encounter, map and handouts**) opens the last other tab. The message box's **Character Sheets** opens the sheets tab.
 - The GM's "My rolls" setting shows on every tab but the sheets, where it doesn't apply.
 
+### Dependencies
+- **Two advisories excused on 2026-10-31 came up for review today, and the fixes had arrived:**
+  - **minimatch** GHSA-g3hv-75wg-m249: a denial of service through pattern amplification.
+  - **glob** GHSA-3g3m-2fjr-6pw4: a glob can keep walking the filesystem after it is cancelled.
+- **Server:** `firebase-admin` 14.5.1, with Firestore 9.4.1 under it. That Firestore uses google-gax 6, which no longer brings in rimraf, glob or minimatch at all. Cortex uses firebase-admin only for push notifications. On dev the SDK initialized after the update, and all tests pass.
+- **Client:** the Capacitor CLI 8.6.3, whose rimraf 6.1.4 uses glob 14 and minimatch 11. electron-builder still carries old copies, but it's a dev dependency, which the gate doesn't audit.
+- The gate's list of excused advisories (`tools/audit-gate.mjs`) is empty again. Both packages now pass `npm audit` at moderate and above.
+
 ### Verified
 - **Headless only** (Chrome, 390×844 phone and 1400×900 desktop), as zoe (a player) and mal (the GM) in a table wave:
   - The 🎲 shows in the table wave and not in an ordinary wave.
