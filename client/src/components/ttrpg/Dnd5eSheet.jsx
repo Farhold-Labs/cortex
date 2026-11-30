@@ -8,6 +8,7 @@ import { SrdPicker, SrdEntry } from './SrdBrowser.jsx';
 import FillFromSrd from './FillFromSrd.jsx';
 import ScoreGenerator from './ScoreGenerator.jsx';
 import { asiKind, itemEntries } from '../../ttrpg/fill.js';
+import { levelForXp, XP_FOR_LEVEL } from '../../ttrpg/encounter.js';
 import { btn, rollBtn, labelStyle, inputStyle, box, sectionTitle, Field, Counter, Pips, ListRows } from './sheetUi.jsx';
 
 /**
@@ -81,7 +82,8 @@ export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile }) {
   };
 
   // A d20 Test uses the mode once, then goes back to normal.
-  const test = (bonus, what) => { const m = mode; setMode('normal'); return roll(d20Roll(bonus, d, m), `${name}: ${what}${m === 'adv' ? ' (advantage)' : m === 'dis' ? ' (disadvantage)' : ''}`); };
+  // `kind` ('attack' or 'damage') lets a roll be aimed at the chosen target (v2.172.0).
+  const test = (bonus, what, kind) => { const m = mode; setMode('normal'); return roll(d20Roll(bonus, d, m), `${name}: ${what}${m === 'adv' ? ' (advantage)' : m === 'dis' ? ' (disadvantage)' : ''}`, kind); };
   const set = (fn) => change(fn);
   const now = (fn) => change(fn, { now: true });
 
@@ -145,7 +147,7 @@ export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile }) {
               title={d.armorClass.manual ? 'Set by hand' : d.armorClass.parts.join(', ')}
               style={{ background: 'transparent', border: 'none', color: 'var(--text-primary)', fontSize: '1.05rem', padding: '4px 0', width: '100%', cursor: 'pointer', fontFamily: 'monospace' }}>{d.armorClass.value}</button>
           </div>
-          {stat('INIT', signed(d.initiative), () => test(d.initiative, 'Initiative'))}
+          {stat('INIT', signed(d.initiative), () => test(d.initiative, 'Initiative', 'initiative'))}
           {stat('SPEED', `${d.speed}`)}
           {stat('PROF', signed(d.prof))}
           {stat('PASSIVE', d.passivePerception)}
@@ -410,9 +412,9 @@ function AttackRow({ a, i, d, canEdit, set, test, roll, name }) {
     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
       <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
         <span style={{ flex: '1 1 100px', color: 'var(--text-primary)' }}>{a.name || 'Attack'}</span>
-        <button type="button" onClick={() => test(bonus, `${a.name || 'Attack'} attack`)} style={rollBtn}>Hit {signed(bonus)}</button>
-        {dmg && <button type="button" onClick={() => roll(dmg, `${name}: ${a.name || 'Attack'} damage${a.damageType ? ` (${a.damageType})` : ''}`)} style={rollBtn}>{dmg}</button>}
-        {dmg && <button type="button" onClick={() => roll(damageRoll(a, d, true), `${name}: ${a.name || 'Attack'} critical damage`)} style={{ ...rollBtn, color: 'var(--accent-green)' }}>Crit</button>}
+        <button type="button" onClick={() => test(bonus, `${a.name || 'Attack'} attack`, 'attack')} style={rollBtn}>Hit {signed(bonus)}</button>
+        {dmg && <button type="button" onClick={() => roll(dmg, `${name}: ${a.name || 'Attack'} damage${a.damageType ? ` (${a.damageType})` : ''}`, 'damage')} style={rollBtn}>{dmg}</button>}
+        {dmg && <button type="button" onClick={() => roll(damageRoll(a, d, true), `${name}: ${a.name || 'Attack'} critical damage`, 'damage')} style={{ ...rollBtn, color: 'var(--accent-green)' }}>Crit</button>}
         {canEdit && <button type="button" onClick={() => setEditing(e => !e)} style={{ ...btn(editing), minHeight: '28px', padding: '2px 8px' }}>Edit</button>}
       </div>
       {a.notes && !editing && <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>{a.notes}</div>}
@@ -453,7 +455,7 @@ function Spells({ data, d, canEdit, set, now, roll, test, name, edition, onPick 
           ) : (d.spellAbility || '—').toUpperCase()}
         </span>
         {d.spellDC != null && <span>Save DC <b style={{ color: 'var(--accent-amber)' }}>{d.spellDC}</b></span>}
-        {d.spellAttack != null && <button type="button" onClick={() => test(d.spellAttack, 'Spell attack')} style={rollBtn}>Spell attack {signed(d.spellAttack)}</button>}
+        {d.spellAttack != null && <button type="button" onClick={() => test(d.spellAttack, 'Spell attack', 'attack')} style={rollBtn}>Spell attack {signed(d.spellAttack)}</button>}
       </div>
 
       <div style={sectionTitle}>SPELL SLOTS</div>
@@ -531,9 +533,9 @@ function SpellRow({ sp, d, canEdit, set, now, roll, test, name, edition }) {
         <span style={{ flex: '1 1 100px', color: 'var(--text-primary)' }}>
           {sp.name || 'Spell'}{sp.concentration ? ' ◆' : ''}{sp.ritual ? ' ®' : ''}
         </span>
-        {sp.attack && d.spellAttack != null && <button type="button" onClick={() => test(d.spellAttack, `${sp.name || 'Spell'} attack`)} style={rollBtn}>Hit {signed(d.spellAttack)}</button>}
+        {sp.attack && d.spellAttack != null && <button type="button" onClick={() => test(d.spellAttack, `${sp.name || 'Spell'} attack`, 'attack')} style={rollBtn}>Hit {signed(d.spellAttack)}</button>}
         {sp.save && d.spellDC != null && <span style={{ color: 'var(--accent-amber)', fontSize: '0.72rem' }}>DC {d.spellDC} {sp.save.toUpperCase()}</span>}
-        {dice && <button type="button" onClick={() => roll(dice, `${name}: ${sp.name || 'Spell'}`)} style={rollBtn}>{dice}</button>}
+        {dice && <button type="button" onClick={() => roll(dice, `${name}: ${sp.name || 'Spell'}`, 'damage')} style={rollBtn}>{dice}</button>}
         {sp.srd && <button type="button" onClick={showDetails} aria-expanded={!!details} style={{ ...btn(!!details), minHeight: '28px', padding: '2px 8px' }}>Details</button>}
         {canEdit && level > 0 && <button type="button" onClick={cast} style={{ ...btn(), minHeight: '28px', padding: '2px 8px' }}>Cast</button>}
         {canEdit && <button type="button" onClick={() => setEditing(e => !e)} style={{ ...btn(editing), minHeight: '28px', padding: '2px 8px' }}>Edit</button>}
@@ -611,6 +613,19 @@ function About({ data, d, canEdit, set, now, isMobile, onFill, onLevelUp, onAddC
           </div>
         )}
       />
+
+      {/* Experience (v2.173.0): the GM hands it out from an encounter; a table that levels by milestones leaves it at 0. */}
+      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+        <span style={labelStyle}>XP</span>
+        <span style={{ width: '7em' }}><Field type="number" disabled={!canEdit} ariaLabel="Experience points" min={0} value={data.xp ?? 0} onChange={(v) => set(s => { s.xp = Math.max(0, Math.floor(v)); })} /></span>
+        {(() => {
+          const xp = Number(data.xp) || 0;
+          if (!xp || d.level >= 20) return null;
+          const reached = levelForXp(xp);
+          if (reached > d.level) return <span style={{ color: 'var(--accent-green)' }}>⬆ Enough for level {reached}</span>;
+          return <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>level {d.level + 1} at {XP_FOR_LEVEL[d.level + 1].toLocaleString()}</span>;
+        })()}
+      </div>
 
       <div style={sectionTitle}>COMBAT</div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(90px, 1fr))', gap: '8px' }}>

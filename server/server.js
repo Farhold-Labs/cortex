@@ -28250,15 +28250,17 @@ app.delete('/api/waves/:id/sheets/:sheetId', authenticateToken, (req, res) => {
 // changing its audience. Since v2.162.0 GM-only documents are sealed with the
 // GM key (below), in every wave, so not even a player who also runs the server
 // can read them.
-const TABLE_DOC_KINDS = { encounter: ['table'], encounter_gm: ['gm'], monster: ['gm'], note: ['gm', 'table'], map: ['gm', 'table'], token: ['table', 'gm'] };
+const TABLE_DOC_KINDS = { encounter: ['table'], encounter_gm: ['gm'], monster: ['gm'], note: ['gm', 'table'], map: ['gm', 'table'], token: ['table', 'gm'], loot: ['table'] };
 const TABLE_DOC_MAX = 1000;
 
 function tableDocReadable(doc, viewerId, table) {
   return doc.audience === 'table' || table.gms.includes(viewerId);
 }
 // v2.166.0: a token's owner may move it (and delete it) as well as the GMs.
+// v2.173.0: anyone at the table may take from a pile of loot, which writes
+// it (version-checked); only the GMs make or remove one.
 function tableDocWritable(doc, userId, table) {
-  return table.gms.includes(userId) || (doc.kind === 'token' && !!doc.ownerId && doc.ownerId === userId);
+  return table.gms.includes(userId) || (doc.kind === 'token' && !!doc.ownerId && doc.ownerId === userId) || doc.kind === 'loot';
 }
 function tableDocView(doc, viewerId, table) {
   return { ...doc, canEdit: tableDocWritable(doc, viewerId, table) };
@@ -28355,7 +28357,7 @@ app.delete('/api/waves/:id/table-docs/:docId', authenticateToken, (req, res) => 
   if (!t) return;
   const doc = db.getTableDoc(t.wave.id, req.params.docId);
   if (!doc || !tableDocReadable(doc, req.user.userId, t.table)) return res.status(404).json({ error: 'Not found' });
-  if (!tableDocWritable(doc, req.user.userId, t.table)) return requireGm(t, req, res);
+  if (doc.kind === 'loot' || !tableDocWritable(doc, req.user.userId, t.table)) { if (!requireGm(t, req, res)) return; }
   db.deleteTableDoc(t.wave.id, doc.id);
   announceTableDoc(t.wave, t.table, doc, [doc.audience]);
   res.json({ success: true });

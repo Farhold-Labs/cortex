@@ -109,7 +109,7 @@ export function blankSheet(name = '', system = 'dnd5e-2024') {
   return {
     schema: 1, system: isDnd5e(system) ? system : 'dnd5e-2024',
     name, species: '', background: '', alignment: '', size: 'Medium',
-    classes: [{ name: 'Fighter', level: 1, subclass: '' }],
+    classes: [{ name: 'Fighter', level: 1, subclass: '' }], xp: 0,
     abilities: { str: 10, dex: 10, con: 10, int: 10, wis: 10, cha: 10 },
     saveProf: { str: true, dex: false, con: true, int: false, wis: false, cha: false },
     skills: {}, jackOfAllTrades: false,
