@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { derive, d20Roll, CONDITIONS, isDnd5e, applyHp } from '../../ttrpg/dnd5e2024.js';
+import { derive, CONDITIONS, isDnd5e, applyHp } from '../../ttrpg/dnd5e2024.js';
 import {
   blankEncounter, blankEncounterGm, combatant, initiativeRef, encounterRefPrefix, statusFromHp,
   sortByInitiative, nextTurn, previousTurn, applyInitiativeRolls,
   targetRefPrefixes, parseTargetRef, attackOutcome, attackerOf,
+  initiativeExpression, encounterXp, xpShare, COINS, blankLoot, lootItem, takeFromLoot, addToSheet,
 } from '../../ttrpg/encounter.js';
 import { TargetBar } from './SheetsPanel.jsx';
 import { initiativeBonus, averageOf } from '../../ttrpg/monster.js';
-import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, onTableRoll, useTableDoc, newDocId } from '../../utils/tableDocs.js';
+import { listTableDocs, createTableDoc, deleteTableDoc, updateTableDoc, onTableDocUpdated, onTableRoll, useTableDoc, newDocId } from '../../utils/tableDocs.js';
 import { listSheets, openSheet, onSheetUpdated, updateSheet } from '../../utils/sheets.js';
+import { currentEncounter } from '../../ttrpg/map.js';
 import { plainText } from '../../utils/plainText.js';
 import { btn, rollBtn, labelStyle, inputStyle, box } from './sheetUi.jsx';
 import { useMonsters, StatBlock } from './MonsterViews.jsx';
@@ -34,11 +36,19 @@ export function EncounterTab(props) {
   useEffect(() => { load(); }, [load]);
   useEffect(() => onTableDocUpdated(({ waveId, kind }) => { if (waveId === wave.id && kind === 'encounter') load(); }), [wave.id, load]);
   // A player lands on the running encounter: the one the GM touched last, if
-  // more than one is open.
+  // more than one is open. And follows it (v2.173.0): this tab stays mounted,
+  // so when the GM ended one and started the next, a player was left looking
+  // at the ended one, which has no Roll initiative button, and never rolled.
+  // One the player opened themselves is kept until it ends; one opened for
+  // them moves on to whichever the GM is running now.
+  const followed = useRef(null);
   useEffect(() => {
-    if (openId || !list) return;
-    const running = list.filter(d => d.body?.active).sort((x, y) => String(y.updatedAt).localeCompare(String(x.updatedAt)))[0];
-    if (running && !isGm) setOpenId(running.id);
+    if (isGm || !list) return;
+    const running = currentEncounter(list);
+    const open = openId ? list.find(d => d.id === openId) : null;
+    if (running && running.id !== openId && (!open || !open.body?.active || followed.current === openId)) {
+      followed.current = running.id; setOpenId(running.id);
+    } else if (openId && !open) setOpenId(null); // deleted
   }, [list]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const create = async () => {
@@ -63,7 +73,7 @@ export function EncounterTab(props) {
       {!list && <div style={{ color: 'var(--text-dim)' }}>Loading…</div>}
       {list && !list.length && <div style={{ color: 'var(--text-dim)', fontSize: '0.8rem' }}>{isGm ? 'No encounters yet.' : 'No encounter is running.'}</div>}
       {sorted.map(d => (
-        <button key={d.id} type="button" onClick={() => setOpenId(d.id)}
+        <button key={d.id} type="button" onClick={() => { followed.current = null; setOpenId(d.id); }}
           style={{ ...box, textAlign: 'left', cursor: 'pointer', color: 'var(--text-primary)', fontFamily: 'monospace', display: 'flex', gap: '8px', alignItems: 'center' }}>
           <span style={{ flex: 1 }}>{d.body ? plainText(d.body.name || '') || 'Encounter' : '🔒 Unlock encryption to read'}</span>
           {d.body?.active && <span style={{ color: 'var(--accent-green)', fontSize: '0.7rem' }}>{d.body.round ? `ROUND ${d.body.round}` : 'SETTING UP'}</span>}
@@ -147,6 +157,14 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
     if (!back && notify && next?.ownerId) notifyTurn(next.ownerId);
   };
 
+  // On a monster's turn its stat block opens on the GM's device (v2.173.0),
+  // ready to roll at whoever is targeted.
+  useEffect(() => {
+    if (!isGm || !e.active) return;
+    const c = e.combatants.find(x => x.id === e.turn);
+    if (c?.monsterId) setOpenBlock(c.id);
+  }, [isGm, e.turn, e.active]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const stat = (id) => g?.stats?.[id] || null;
   const setHp = (c, delta) => {
     const st = stat(c.id); if (!st) return;
@@ -192,10 +210,7 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   };
 
   const rollMine = async (c) => {
-    const sheet = c.sheetId ? sheets[c.sheetId]?.data : null;
-    const expression = isDnd5e(sheet?.system)
-      ? (() => { const dd = derive(sheet); return d20Roll(dd.initiative, dd); })()
-      : `1d20${c.initBonus ? (c.initBonus > 0 ? `+${c.initBonus}` : c.initBonus) : ''}`;
+    const expression = initiativeExpression(c, c.sheetId ? sheets[c.sheetId]?.data : null);
     const r = await roll({ expression, label: `${plainText(c.name)}: Initiative`, visibility: 'public', ref: initiativeRef(encounterId, c.id) });
     if (r) setRolled(x => ({ ...x, [c.id]: r.total }));
   };
@@ -312,6 +327,13 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
             if (!hidden) now(d => { d.combatants = d.round ? [...d.combatants, ...list] : [...d.combatants, ...list]; });
           }} />
       )}
+
+      {isGm && (!e.active || all.some(c => c.kind === 'monster' && c.status === 'down')) && (
+        <Rewards wave={wave} e={e} g={g} all={all} sheets={sheets} monsters={monsters} nowGm={nowGm}
+          fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} onShare={onShare} />
+      )}
+      <Loot wave={wave} encounterId={encounterId} e={e} g={g} isGm={isGm} all={all} sheets={sheets} currentUser={currentUser}
+        fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} />
 
       {isGm && (
         <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
@@ -508,6 +530,243 @@ function AddCombatants({ adding, setAdding, sheets, names, monsters, e, g, rollQ
         <div style={{ display: 'flex', gap: '6px' }}>
           <input aria-label="Name" value={other} placeholder="Name (an ally, a lair action…)" onChange={(ev) => setOther(ev.target.value.slice(0, 60))} style={inputStyle} />
           <button type="button" disabled={!other.trim()} onClick={() => { onAdd([combatant({ name: other.trim(), kind: 'other' })], null, false); setOther(''); setAdding(null); }} style={btn(true)}>Add</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Rewards (v2.173.0), on a GM's device: the experience the beaten monsters
+ * are worth (by Challenge Rating, from their stat blocks), shared among the
+ * characters chosen and added to their sheets; and an item or coins given
+ * straight to one character. What was given is kept in the GMs' half, so a
+ * second GM sees it was done. Telling the table is a choice.
+ */
+function Rewards({ wave, e, g, all, sheets, monsters, nowGm, fetchAPI, e2ee, showToast, onShare }) {
+  const pcs = all.filter(c => c.kind === 'pc' && c.sheetId && sheets[c.sheetId]);
+  const xp = encounterXp(e, g, (id) => monsters?.find(m => m.id === id)?.body);
+  const [total, setTotal] = useState(null); // null: what the monsters are worth
+  const [skip, setSkip] = useState(() => new Set()); // sheet ids not getting a share
+  const [tell, setTell] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [gift, setGift] = useState({ sheetId: '', name: '', qty: '1', coin: '' });
+  const amount = total == null ? xp.total : Number(total) || 0;
+  const who = pcs.filter(c => !skip.has(c.sheetId));
+  const each = xpShare(amount, who.length);
+  const given = g?.xpGiven || [];
+  const nameOf = (c) => plainText(c.name || '') || 'Character';
+
+  const giveXp = async () => {
+    if (!each || busy) return;
+    if (given.length && !window.confirm(`Experience was already given for this encounter (${given.map(x => `${x.each} each`).join(', ')}). Give ${each} each again?`)) return;
+    setBusy(true);
+    const done = [];
+    for (const c of who) {
+      try { await updateSheet(fetchAPI, e2ee, wave, c.sheetId, (s) => { s.xp = (Number(s.xp) || 0) + each; }); done.push(nameOf(c)); }
+      catch (err) { showToast?.(`${nameOf(c)}: ${err.message || 'could not add the XP'}`, 'error'); }
+    }
+    if (done.length) {
+      nowGm(d => { d.xpGiven = [...(d.xpGiven || []), { at: new Date().toISOString(), each, to: done }].slice(-20); });
+      if (tell && onShare) onShare(`🏆 ${done.join(', ')} ${done.length > 1 ? 'each gain' : 'gains'} ${each} XP.`);
+      setTotal(null);
+    }
+    setBusy(false);
+  };
+
+  const giveItem = async () => {
+    const c = pcs.find(x => x.sheetId === gift.sheetId);
+    const qty = Math.max(1, Math.floor(Number(gift.qty) || 1));
+    if (!c || (!gift.coin && !gift.name.trim()) || busy) return;
+    setBusy(true);
+    const got = { name: gift.coin || gift.name.trim().slice(0, 80), qty, coin: gift.coin || null };
+    try {
+      await updateSheet(fetchAPI, e2ee, wave, c.sheetId, (s) => addToSheet(s, got));
+      if (tell && onShare) onShare(`🎁 ${nameOf(c)} gets ${got.coin ? `${qty} ${got.coin}` : `${got.name}${qty > 1 ? ` ×${qty}` : ''}`}.`);
+      setGift(x => ({ ...x, name: '', qty: '1' }));
+      showToast?.(`Given to ${nameOf(c)}`, 'success');
+    } catch (err) { showToast?.(err.message || 'Could not give it', 'error'); }
+    setBusy(false);
+  };
+
+  return (
+    <div style={{ ...box, display: 'flex', flexDirection: 'column', gap: '8px' }} aria-label="Rewards">
+      <div style={{ ...labelStyle, margin: 0 }}>🏆 REWARDS</div>
+      {!pcs.length && <div style={{ color: 'var(--text-dim)' }}>Add characters to the encounter to give them experience or items.</div>}
+      {pcs.length > 0 && (
+        <>
+          <div style={{ color: 'var(--text-secondary)', fontSize: '0.76rem' }}>
+            {xp.from.length ? `Beaten: ${xp.from.map(x => `${plainText(x.name)} (${x.xp})`).join(', ')}` : 'No monster is Down yet.'}
+          </div>
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+            <label style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>XP
+              <input aria-label="Experience to share" inputMode="numeric" value={total ?? String(xp.total)} onChange={(ev) => setTotal(ev.target.value.replace(/[^0-9]/g, '').slice(0, 7))}
+                style={{ ...inputStyle, width: '6em', padding: '3px 6px' }} /></label>
+            <span style={{ color: 'var(--text-dim)' }}>÷ {who.length} = {each} each</span>
+            <button type="button" disabled={!each || busy} onClick={giveXp} style={{ ...btn(true), minHeight: '30px', padding: '2px 10px' }}>Give XP</button>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {pcs.map(c => (
+              <label key={c.id} style={{ display: 'flex', gap: '4px', alignItems: 'center', fontSize: '0.76rem' }}>
+                <input type="checkbox" checked={!skip.has(c.sheetId)} onChange={(ev) => setSkip(s => { const n = new Set(s); if (ev.target.checked) n.delete(c.sheetId); else n.add(c.sheetId); return n; })} />{nameOf(c)}
+              </label>
+            ))}
+          </div>
+          {given.length > 0 && <div style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>Given: {given.map(x => `${x.each} XP to ${x.to.join(', ')}`).join('; ')}</div>}
+
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap', borderTop: '1px solid var(--border-secondary)', paddingTop: '8px' }}>
+            <select aria-label="Give to" value={gift.sheetId} onChange={(ev) => setGift(x => ({ ...x, sheetId: ev.target.value }))} style={{ ...inputStyle, width: 'auto' }}>
+              <option value="">Give to…</option>
+              {pcs.map(c => <option key={c.id} value={c.sheetId}>{nameOf(c)}</option>)}
+            </select>
+            <select aria-label="Item or coins" value={gift.coin} onChange={(ev) => setGift(x => ({ ...x, coin: ev.target.value }))} style={{ ...inputStyle, width: 'auto' }}>
+              <option value="">an item</option>
+              {COINS.map(k => <option key={k} value={k}>{k}</option>)}
+            </select>
+            {!gift.coin && <input aria-label="Item" value={gift.name} placeholder="Potion of Healing" onChange={(ev) => setGift(x => ({ ...x, name: ev.target.value.slice(0, 80) }))} style={{ ...inputStyle, flex: '1 1 8em', width: 'auto' }} />}
+            <input aria-label="How many" inputMode="numeric" value={gift.qty} onChange={(ev) => setGift(x => ({ ...x, qty: ev.target.value.replace(/[^0-9]/g, '').slice(0, 6) }))} style={{ ...inputStyle, width: '4.5em' }} />
+            <button type="button" disabled={busy || !gift.sheetId || (!gift.coin && !gift.name.trim())} onClick={giveItem} style={{ ...btn(), minHeight: '30px', padding: '2px 10px' }}>Give</button>
+          </div>
+          {onShare && <label style={{ display: 'flex', gap: '4px', alignItems: 'center', color: 'var(--text-dim)', fontSize: '0.72rem' }}><input type="checkbox" checked={tell} onChange={(ev) => setTell(ev.target.checked)} />Tell the table</label>}
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Loot (v2.173.0): piles the whole table sees, a fallen monster's or the
+ * encounter's spoils. The GM makes them and fills them; anyone takes from
+ * one into a character of theirs in the encounter. Taking writes the pile
+ * first, checked against its version, so the same thing can't be taken
+ * twice; then the sheet. If the sheet can't be written, it goes back.
+ */
+function useLoot({ fetchAPI, e2ee, wave, encounterId }) {
+  const [piles, setPiles] = useState([]);
+  const e2eeRef = useRef(e2ee); e2eeRef.current = e2ee;
+  const load = useCallback(async () => {
+    try { setPiles((await listTableDocs(fetchAPI, e2eeRef.current, wave.id, 'loot')).filter(d => d.body?.encounterId === encounterId)); } catch { /* keep */ }
+  }, [fetchAPI, wave.id, encounterId, e2ee?.isUnlocked]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => onTableDocUpdated(({ waveId, kind }) => { if (waveId === wave.id && kind === 'loot') load(); }), [wave.id, load]);
+  return { piles, reload: load };
+}
+
+function Loot({ wave, encounterId, e, g, isGm, all, sheets, currentUser, fetchAPI, e2ee, showToast }) {
+  const { piles, reload } = useLoot({ fetchAPI, e2ee, wave, encounterId });
+  const [from, setFrom] = useState('');
+  const [busy, setBusy] = useState(false);
+  const me = currentUser?.id;
+  // Where a player's take goes: a character of theirs in this encounter.
+  const mine = all.filter(c => c.kind === 'pc' && c.sheetId && c.ownerId === me);
+  const [into, setInto] = useState('');
+  const target = mine.find(c => c.sheetId === into) || mine[0] || null;
+  const pcCount = all.filter(c => c.kind === 'pc').length;
+  const bodies = all.filter(c => c.kind === 'monster' && c.status === 'down' && !c.hidden && !piles.some(p => p.body?.combatantId === c.id));
+
+  const makePile = async () => {
+    const c = all.find(x => x.id === from);
+    try {
+      await createTableDoc(fetchAPI, e2ee, wave, { kind: 'loot', data: blankLoot({ encounterId, combatantId: c?.id || null, name: c ? plainText(c.name || '') : 'Spoils' }) });
+      setFrom(''); reload();
+    } catch (err) { showToast?.(err.message || 'Could not make the pile', 'error'); }
+  };
+
+  const take = async (pile, item, qty) => {
+    if (!target || busy) return;
+    setBusy(true);
+    let got = null;
+    const who = { by: me, character: plainText(target.name || '') };
+    try {
+      await updateTableDoc(fetchAPI, e2ee, wave, pile, (d) => {
+        got = takeFromLoot(d, item.id, qty, who);
+        if (!got) throw Object.assign(new Error('Someone took it first'), { gone: true });
+      });
+    } catch (err) { showToast?.(err.message || 'Could not take it', err.gone ? 'info' : 'error'); setBusy(false); reload(); return; }
+    try {
+      await updateSheet(fetchAPI, e2ee, wave, target.sheetId, (s) => addToSheet(s, got));
+      showToast?.(`${got.coin ? `${got.qty} ${got.coin}` : got.name} → ${plainText(target.name || '')}`, 'success');
+    } catch (err) {
+      // Put it back, so it isn't lost between the pile and the sheet.
+      await updateTableDoc(fetchAPI, e2ee, wave, { ...pile, version: pile.version }, (d) => {
+        d.items = [...(d.items || []), lootItem(got)];
+        d.taken = (d.taken || []).filter((x, i, list) => !(i === list.length - 1 && x.by === me));
+      }).catch(() => {});
+      showToast?.(err.message || 'Could not add it to your sheet', 'error');
+    }
+    setBusy(false); reload();
+  };
+
+  if (!isGm && !piles.length) return null;
+  return (
+    <div style={{ ...box, display: 'flex', flexDirection: 'column', gap: '8px' }} aria-label="Loot">
+      <div style={{ ...labelStyle, margin: 0 }}>💰 LOOT</div>
+      {isGm && (
+        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+          <select aria-label="Loot from" value={from} onChange={(ev) => setFrom(ev.target.value)} style={{ ...inputStyle, width: 'auto', flex: '1 1 10em' }}>
+            <option value="">The encounter's spoils</option>
+            {bodies.map(c => <option key={c.id} value={c.id}>{plainText(c.name || '')}'s body</option>)}
+          </select>
+          <button type="button" onClick={makePile} style={{ ...btn(), minHeight: '30px', padding: '2px 10px' }}>+ Loot pile</button>
+        </div>
+      )}
+      {!isGm && mine.length > 1 && (
+        <select aria-label="Take into" value={target?.sheetId || ''} onChange={(ev) => setInto(ev.target.value)} style={{ ...inputStyle, width: 'auto' }}>
+          {mine.map(c => <option key={c.id} value={c.sheetId}>Into {plainText(c.name || '')}</option>)}
+        </select>
+      )}
+      {!isGm && !mine.length && <div style={{ color: 'var(--text-dim)', fontSize: '0.74rem' }}>You need a character in this encounter to take anything.</div>}
+      {piles.map(p => <LootPile key={p.id} pile={p} isGm={isGm} canTake={!isGm && !!target} busy={busy} pcCount={pcCount}
+        wave={wave} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} reload={reload} onTake={(item, qty) => take(p, item, qty)} />)}
+    </div>
+  );
+}
+
+function LootPile({ pile, isGm, canTake, busy, pcCount, wave, fetchAPI, e2ee, showToast, reload, onTake }) {
+  const d = pile.body;
+  const [add, setAdd] = useState({ name: '', qty: '1', coin: '' });
+  if (!d) return <div style={{ color: 'var(--text-dim)' }}>🔒 Unlock encryption to read this.</div>;
+  const edit = async (fn) => {
+    try { await updateTableDoc(fetchAPI, e2ee, wave, pile, fn); reload(); } catch (err) { showToast?.(err.message || 'Could not change it', 'error'); }
+  };
+  const remove = async () => {
+    if (!window.confirm(`Remove ${plainText(d.name || 'this pile')}?`)) return;
+    try { await deleteTableDoc(fetchAPI, wave.id, pile.id); reload(); } catch (err) { showToast?.(err.message || 'Could not remove it', 'error'); }
+  };
+  const label = (it) => (it.coin ? `${it.qty} ${it.coin}` : `${plainText(it.name)}${it.qty > 1 ? ` ×${it.qty}` : ''}`);
+  return (
+    <div style={{ borderTop: '1px solid var(--border-secondary)', paddingTop: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+        <span style={{ flex: 1, color: 'var(--accent-amber)' }}>{plainText(d.name || 'Loot')}</span>
+        {isGm && <button type="button" onClick={remove} aria-label={`Remove ${d.name}`} style={{ ...small, color: 'var(--text-dim)' }}>✕</button>}
+      </div>
+      {!(d.items || []).length && <div style={{ color: 'var(--text-dim)', fontSize: '0.74rem' }}>{isGm ? 'Empty: add what they find.' : 'Nothing left.'}</div>}
+      {(d.items || []).map(it => {
+        const share = it.coin && pcCount > 1 ? Math.floor(it.qty / pcCount) : 0;
+        return (
+          <div key={it.id} style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+            <span style={{ flex: 1 }}>{label(it)}</span>
+            {canTake && !it.coin && it.qty > 1 && <button type="button" disabled={busy} onClick={() => onTake(it, 1)} style={small}>Take 1</button>}
+            {canTake && share >= 1 && share < it.qty && <button type="button" disabled={busy} onClick={() => onTake(it, share)} style={small}>Take a share ({share})</button>}
+            {canTake && <button type="button" disabled={busy} onClick={() => onTake(it, it.qty)} style={{ ...small, color: 'var(--accent-green)' }}>{it.qty > 1 ? 'Take all' : 'Take'}</button>}
+            {isGm && <button type="button" onClick={() => edit(x => { x.items = (x.items || []).filter(y => y.id !== it.id); })} aria-label={`Remove ${it.name} from the pile`} style={{ ...small, color: 'var(--text-dim)' }}>✕</button>}
+          </div>
+        );
+      })}
+      {isGm && (
+        <div style={{ display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <select aria-label="Item or coins" value={add.coin} onChange={(ev) => setAdd(x => ({ ...x, coin: ev.target.value }))} style={{ ...inputStyle, width: 'auto', padding: '3px' }}>
+            <option value="">item</option>
+            {COINS.map(k => <option key={k} value={k}>{k}</option>)}
+          </select>
+          {!add.coin && <input aria-label="Item" value={add.name} placeholder="Shortsword" onChange={(ev) => setAdd(x => ({ ...x, name: ev.target.value.slice(0, 80) }))} style={{ ...inputStyle, flex: '1 1 7em', width: 'auto', padding: '3px 6px' }} />}
+          <input aria-label="How many" inputMode="numeric" value={add.qty} onChange={(ev) => setAdd(x => ({ ...x, qty: ev.target.value.replace(/[^0-9]/g, '').slice(0, 6) }))} style={{ ...inputStyle, width: '4em', padding: '3px 6px' }} />
+          <button type="button" disabled={!add.coin && !add.name.trim()} onClick={() => { const item = lootItem({ name: add.name.trim(), qty: add.qty, coin: add.coin || null }); edit(x => { x.items = [...(x.items || []), item]; }); setAdd(x => ({ ...x, name: '', qty: '1' })); }} style={small}>Add</button>
+        </div>
+      )}
+      {(d.taken || []).length > 0 && (
+        <div style={{ color: 'var(--text-dim)', fontSize: '0.7rem' }}>
+          {(d.taken || []).slice(-5).map((t, i) => <div key={i}>{plainText(t.character || '')} took {t.coin ? `${t.qty} ${t.coin}` : `${plainText(t.name)}${t.qty > 1 ? ` ×${t.qty}` : ''}`}</div>)}
         </div>
       )}
     </div>

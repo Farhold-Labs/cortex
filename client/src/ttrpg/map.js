@@ -85,8 +85,20 @@ export function tokenStatus(token, encounter, sheets = {}) {
   if (!encounter?.active) return { combatant: null, turn: false, status: null };
   const list = encounter.combatants || [];
   const c = (token.combatantId && list.find(x => x.id === token.combatantId))
-    || (token.sheetId && list.find(x => x.sheetId === token.sheetId)) || null;
+    || (token.sheetId && list.find(x => x.sheetId === token.sheetId)) || byName(token, list);
   return { combatant: c, turn: !!c && encounter.round > 0 && encounter.turn === c.id, status: statusOf(c, token.sheetId, sheets) };
+}
+
+// A token put on the map by hand, or made for an earlier encounter whose
+// combatant is gone (v2.173.0): the one combatant with its name, if exactly
+// one has it, so a "Bat" token is this encounter's Bat. Two of a name match
+// neither: the GM links them under the map.
+function byName(token, list) {
+  if (token.sheetId) return null;
+  const key = (n) => String(n || '').trim().toLowerCase();
+  const k = key(token.name);
+  const same = k ? list.filter(x => key(x.name) === k) : [];
+  return same.length === 1 ? same[0] : null;
 }
 
 // Bloodied or Down: from the character's sheet when the viewer can read it,

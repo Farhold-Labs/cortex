@@ -212,7 +212,7 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
 
   // An attack or damage roll goes at the target, if one is chosen (v2.172.0).
   const roll = useCallback(async (expression, label, kind) => {
-    const aimed = kind && targeting ? targeting.aim(kind, label) : { label };
+    const aimed = kind && targeting ? targeting.aim(kind, label, sheetId) : { label };
     const r = await onRoll({ expression, ...aimed });
     if (r) {
       setLast({ label: aimed.label, roll: r });
@@ -220,7 +220,7 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
       lastTimer.current = setTimeout(() => setLast(null), 8000);
     }
     return r;
-  }, [onRoll, targeting]);
+  }, [onRoll, targeting, sheetId]);
 
   const exportJson = () => {
     const blob = new Blob([JSON.stringify({ format: 'cortex-sheet', version: 1, system: meta.system, sheet: data }, null, 2)], { type: 'application/json' });

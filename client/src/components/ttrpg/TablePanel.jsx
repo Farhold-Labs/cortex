@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, useTableDoc, resealGmDocs, useRunningEncounter } from '../../utils/tableDocs.js';
-import { targetRef } from '../../ttrpg/encounter.js';
+import { targetRef, initiativeRef, unrolledFor } from '../../ttrpg/encounter.js';
 import { plainText } from '../../utils/plainText.js';
 import { btn, labelStyle, inputStyle, box, Field } from './sheetUi.jsx';
 import { Frame, SheetsTab } from './SheetsPanel.jsx';
@@ -91,9 +91,17 @@ export default function TablePanel(props) {
     encounter: running,
     target,
     setTarget: (combatantId) => setAim(combatantId ? { encounterId: running.id, combatantId } : null),
-    aim: (kind, label) => (target
-      ? { label: `${label} → ${plainText(target.name || '')}`, ref: targetRef(kind, running.id, target.id) }
-      : { label }),
+    // An initiative roll from a sheet counts for that sheet's place in the
+    // running encounter, if it hasn't one yet (v2.173.0).
+    aim: (kind, label, sheetId = null) => {
+      if (kind === 'initiative') {
+        const c = unrolledFor(running.data, me, sheetId);
+        return c ? { label, ref: initiativeRef(running.id, c.id) } : { label };
+      }
+      return target
+        ? { label: `${label} → ${plainText(target.name || '')}`, ref: targetRef(kind, running.id, target.id) }
+        : { label };
+    },
   } : null;
   const shared = { ...props, isGm, gmRollVisibility, targeting };
   const gmKey = useGmKey({ ...props, isGm });
@@ -106,25 +114,30 @@ export default function TablePanel(props) {
     on(); window.addEventListener('resize', on);
     return () => window.removeEventListener('resize', on);
   }, [isMobile]);
+  // What goes beside it: the sheet, or (v2.173.0) the encounter, so a GM can
+  // run the monsters' turns (their stat blocks, aimed at whoever is tapped on
+  // the map) and see the hits come in without leaving the map.
   const besideWanted = place.beside ?? !isGm;
-  const beside = tab === 'map' && besideWanted && !!place.sheetId;
+  const besideKind = place.besideWhat === 'encounter' ? 'encounter' : 'sheet';
+  const beside = tab === 'map' && besideWanted && (besideKind === 'encounter' || !!place.sheetId);
   const mode = !beside ? null : roomy ? 'side' : 'drawer';
   const [drawerUp, setDrawerUp] = useState(false);
-  const sheetRef = useRef(null);
-  useEffect(() => { if (beside) setSeen(s => (s.has('sheet') ? s : new Set([...s, 'sheet']))); }, [beside]);
-  // Folded, the drawer shows the top of the sheet, whatever was scrolled to.
-  useEffect(() => { if (mode === 'drawer' && !drawerUp && sheetRef.current) sheetRef.current.scrollTop = 0; }, [mode, drawerUp]);
-  const toggleBeside = () => {
-    if (beside) { remember({ beside: false }); return; }
-    remember({ beside: true });
-    if (!place.sheetId) setTab('sheet'); // pick one first; it shows beside the map from then on
+  const besideRef = useRef(null);
+  useEffect(() => { if (beside) setSeen(s => (s.has(besideKind) ? s : new Set([...s, besideKind]))); }, [beside, besideKind]);
+  // Folded, the drawer shows the top of what's in it, whatever was scrolled to.
+  useEffect(() => { if (mode === 'drawer' && !drawerUp && besideRef.current) besideRef.current.scrollTop = 0; }, [mode, drawerUp, besideKind]);
+  const toggleBeside = (kind) => {
+    if (beside && besideKind === kind) { remember({ beside: false }); return; }
+    remember({ beside: true, besideWhat: kind });
+    if (kind === 'sheet' && !place.sheetId) setTab('sheet'); // pick one first; it shows beside the map from then on
   };
 
   const pane = (k, children) => {
-    const shown = tab === k || (k === 'sheet' && !!mode);
+    const isBeside = k === besideKind && !!mode;
+    const shown = tab === k || isBeside;
     const style = { flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 12px 12px', boxSizing: 'border-box', display: shown ? 'block' : 'none' };
-    if (k === 'sheet' && mode === 'side') Object.assign(style, { flex: `0 0 ${SIDE_WIDTH}px`, order: 2, borderLeft: '1px solid var(--border-secondary)' });
-    if (k === 'sheet' && mode === 'drawer') {
+    if (isBeside && mode === 'side') Object.assign(style, { flex: `0 0 ${SIDE_WIDTH}px`, order: 2, borderLeft: '1px solid var(--border-secondary)' });
+    if (isBeside && mode === 'drawer') {
       Object.assign(style, {
         position: 'absolute', left: 0, right: 0, bottom: 0, zIndex: 2, height: drawerUp ? '75%' : `${DRAWER_HEIGHT}px`,
         overflowY: drawerUp ? 'auto' : 'hidden', background: 'var(--bg-surface)',
@@ -133,16 +146,16 @@ export default function TablePanel(props) {
     }
     if (k === 'map' && mode === 'drawer') style.paddingBottom = `${DRAWER_HEIGHT + 12}px`;
     return seen.has(k) && (
-      <div key={k} ref={k === 'sheet' ? sheetRef : undefined} role="tabpanel" id={`table-tab-${k}`} aria-labelledby={`table-tabbtn-${k}`} hidden={!shown}
-        {...(k === 'sheet' && mode ? { 'aria-label': 'Your sheet, beside the map' } : {})} style={style}>
-        {k === 'sheet' && mode === 'drawer' && (
+      <div key={k} ref={isBeside ? besideRef : undefined} role="tabpanel" id={`table-tab-${k}`} aria-labelledby={`table-tabbtn-${k}`} hidden={!shown}
+        {...(isBeside ? { 'aria-label': k === 'sheet' ? 'Your sheet, beside the map' : 'The encounter, beside the map' } : {})} style={style}>
+        {isBeside && mode === 'drawer' && (
           // A slim bar, so the folded drawer still reaches HP, AC and initiative. 📜 turns it off.
           <button type="button" aria-expanded={drawerUp} onClick={() => setDrawerUp(u => !u)}
             style={{ position: 'sticky', top: 0, zIndex: 3, display: 'block', width: 'calc(100% + 24px)', margin: '0 -12px 6px', padding: '3px 0', minHeight: '24px', background: 'var(--bg-elevated)', border: 'none', borderBottom: '1px solid var(--border-secondary)', color: 'var(--text-secondary)', fontFamily: 'monospace', fontSize: '0.7rem', cursor: 'pointer' }}>
-            {drawerUp ? '▼ back to the map' : '▲ the whole sheet'}
+            {drawerUp ? '▼ back to the map' : k === 'sheet' ? '▲ the whole sheet' : '▲ the whole encounter'}
           </button>
         )}
-        {k !== 'sheet' && isGm && <GmKeyBanner gmKey={gmKey} names={props.names || {}} currentUser={props.currentUser} />}
+        {k !== 'sheet' && isGm && !isBeside && <GmKeyBanner gmKey={gmKey} names={props.names || {}} currentUser={props.currentUser} />}
         {children}
       </div>
     );
@@ -152,12 +165,11 @@ export default function TablePanel(props) {
       wide={mode === 'side' ? 'min(1360px, 100vw)' : tab === 'map'}
       right={(
         <>
-          {tab === 'map' && (
-            <button type="button" onClick={toggleBeside} aria-pressed={beside}
-              aria-label={beside ? 'Hide the sheet beside the map' : 'Show a sheet beside the map'}
-              title={beside ? 'Hide the sheet beside the map' : 'Show a sheet beside the map'}
-              style={{ ...btn(beside), padding: '4px 8px' }}>📜</button>
-          )}
+          {tab === 'map' && [['sheet', '📜', 'a sheet'], ['encounter', '⚔', 'the encounter']].map(([kind, icon, what]) => {
+            const on = beside && besideKind === kind;
+            const label = on ? `Hide ${what === 'a sheet' ? 'the sheet' : what} beside the map` : `Show ${what} beside the map`;
+            return <button key={kind} type="button" onClick={() => toggleBeside(kind)} aria-pressed={on} aria-label={label} title={label} style={{ ...btn(on), padding: '4px 8px' }}>{icon}</button>;
+          })}
           {isGm && tab !== 'sheet' && (
             <select aria-label="Who sees the GM's rolls" value={gmRollVisibility} onChange={(e) => setGmRollVisibility(e.target.value)} style={{ ...inputStyle, width: 'auto', fontSize: '0.72rem', padding: '4px' }}>
               <option value="gm">My rolls: hidden</option>

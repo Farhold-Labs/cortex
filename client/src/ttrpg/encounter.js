@@ -8,7 +8,7 @@
  * Only GMs write either. Players' initiative rolls carry a ref
  * (`enc:<encounter>:<combatant>`), which the GM's device finds and fills in.
  */
-import { newId } from './dnd5e2024.js';
+import { newId, derive, d20Roll, isDnd5e } from './dnd5e2024.js';
 
 export function blankEncounter(name, gmDocId) {
   return { schema: 1, name: name || 'Encounter', active: true, round: 0, turn: null, gmDocId, combatants: [] };
@@ -134,3 +134,104 @@ export function attackerOf(roll, encounter, gms = []) {
   return null;
 }
 
+
+// ---- Initiative from anywhere (v2.173.0) ----
+
+/**
+ * The combatant a player's initiative roll is for: theirs, in the running
+ * encounter, not rolled yet (for that sheet, if one is named). Null if none.
+ */
+export function unrolledFor(encounter, userId, sheetId = null) {
+  if (!encounter?.active || !userId) return null;
+  return (encounter.combatants || []).find(c => c.ownerId === userId && c.initiative == null
+    && (!sheetId || !c.sheetId || c.sheetId === sheetId)) || null;
+}
+
+/** The dice for a combatant's initiative: from their sheet when it's a 5e one, else their bonus. */
+export function initiativeExpression(c, sheet) {
+  if (sheet && isDnd5e(sheet.system)) { const d = derive(sheet); return d20Roll(d.initiative, d); }
+  const b = Number(c?.initBonus) || 0;
+  return `1d20${b ? (b > 0 ? `+${b}` : b) : ''}`;
+}
+
+// ---- Rewards (v2.173.0) ----
+
+/** 5e experience points for a monster of a Challenge Rating (both editions). */
+const XP_BY_CR = {
+  0: 10, '1/8': 25, '1/4': 50, '1/2': 100, 1: 200, 2: 450, 3: 700, 4: 1100, 5: 1800, 6: 2300, 7: 2900, 8: 3900,
+  9: 5000, 10: 5900, 11: 7200, 12: 8400, 13: 10000, 14: 11500, 15: 13000, 16: 15000, 17: 18000, 18: 20000,
+  19: 22000, 20: 25000, 21: 33000, 22: 41000, 23: 50000, 24: 62000, 25: 75000, 26: 90000, 27: 105000,
+  28: 120000, 29: 135000, 30: 155000,
+};
+export function xpForCr(cr) {
+  const k = String(cr ?? '').trim().replace(/^0\.125$/, '1/8').replace(/^0\.25$/, '1/4').replace(/^0\.5$/, '1/2');
+  return XP_BY_CR[k] ?? XP_BY_CR[Number(k)] ?? 0;
+}
+
+/** The experience needed for each level, 1 to 20 (both editions). */
+export const XP_FOR_LEVEL = [0, 0, 300, 900, 2700, 6500, 14000, 23000, 34000, 48000, 64000, 85000, 100000, 120000, 140000, 165000, 195000, 225000, 265000, 305000, 355000];
+/** The level someone with this much experience has reached. */
+export function levelForXp(xp) {
+  const n = Number(xp) || 0; let level = 1;
+  for (let l = 2; l <= 20; l++) if (n >= XP_FOR_LEVEL[l]) level = l;
+  return level;
+}
+
+/**
+ * The experience the monsters beaten in an encounter are worth: those Down,
+ * shown or hidden. `blockOf(monsterId)` gives a stat block (for its CR).
+ * Returns { total, from: [{ id, name, xp }] }.
+ */
+export function encounterXp(e, g, blockOf) {
+  const all = [...(e?.combatants || []), ...((g?.hidden) || [])];
+  const from = all.filter(c => c.kind === 'monster' && c.status === 'down')
+    .map(c => ({ id: c.id, name: c.name, xp: xpForCr(blockOf(c.monsterId)?.cr) }));
+  return { total: from.reduce((n, x) => n + x.xp, 0), from };
+}
+
+/** Each one's share: whole points, the rest dropped (as the rules do). */
+export const xpShare = (total, people) => (people > 0 ? Math.floor((Number(total) || 0) / people) : 0);
+
+// ---- Loot (v2.173.0) ----
+//
+// A pile of loot is a table document (kind `loot`) the whole table reads: a
+// body's, or the encounter's spoils. The GM fills it; anyone at the table may
+// take from it, which writes the pile (version-checked, so two people can't
+// take the same thing) and then their own sheet.
+
+export const COINS = ['cp', 'sp', 'ep', 'gp', 'pp'];
+
+export function blankLoot({ encounterId = null, combatantId = null, name = '' } = {}) {
+  return { schema: 1, encounterId, combatantId, name: name || 'Loot', items: [], taken: [] };
+}
+
+/** An item in a pile: a thing, or coins (`coin` one of COINS). */
+export function lootItem({ name, qty = 1, coin = null, notes = '' }) {
+  const isCoin = COINS.includes(coin);
+  return { id: newId(), name: isCoin ? coin : String(name || '').slice(0, 80), qty: Math.max(1, Math.floor(Number(qty) || 1)), coin: isCoin ? coin : null, notes: String(notes || '').slice(0, 200) };
+}
+
+/**
+ * Take `qty` of an item from a pile, in place; records who. Returns what was
+ * taken ({ name, qty, coin, notes }), or null if it's gone (someone was first).
+ */
+export function takeFromLoot(pile, itemId, qty, who) {
+  const it = (pile.items || []).find(x => x.id === itemId);
+  if (!it) return null;
+  const n = Math.max(1, Math.min(it.qty, Math.floor(Number(qty) || it.qty)));
+  it.qty -= n;
+  if (it.qty <= 0) pile.items = pile.items.filter(x => x.id !== itemId);
+  pile.taken = [...(pile.taken || []), { name: it.name, coin: it.coin || null, qty: n, ...who, at: new Date().toISOString() }].slice(-50);
+  return { name: it.name, qty: n, coin: it.coin || null, notes: it.notes || '' };
+}
+
+/** Put something taken into a sheet, in place: coins to its purse, a thing to its inventory. */
+export function addToSheet(sheet, got) {
+  if (got.coin) {
+    sheet.currency = { ...(sheet.currency || {}), [got.coin]: (Number(sheet.currency?.[got.coin]) || 0) + got.qty };
+    return;
+  }
+  const same = (sheet.inventory || []).find(it => !it.srd && String(it.name).toLowerCase() === String(got.name).toLowerCase());
+  if (same) { same.qty = (Number(same.qty) || 0) + got.qty; return; }
+  sheet.inventory = [...(sheet.inventory || []), { id: newId(), name: got.name, qty: got.qty, weight: 0, equipped: false, notes: got.notes || '' }];
+}

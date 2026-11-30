@@ -388,3 +388,62 @@ test('targeting: refs, hit or miss against AC, naturals, and who attacked (v2.17
   assert.equal(e.attackerOf({ rollerId: 'bob' }, encounter, ['mal']), null);
 });
 
+
+test('initiative from anywhere, experience, loot, and tokens found by name (v2.173.0)', async () => {
+  const e = await import('../client/src/ttrpg/encounter.js');
+  const m = await import('../client/src/ttrpg/map.js');
+  const r = await rules();
+  // The roll a player makes from their sheet or the map counts for their unrolled place only.
+  const enc = { active: true, combatants: [
+    { id: 'k', ownerId: 'zoe', sheetId: 's1', initiative: 12 },
+    { id: 'k2', ownerId: 'zoe', sheetId: 's2', initiative: null },
+    { id: 'g', kind: 'monster', initiative: null },
+  ] };
+  assert.equal(e.unrolledFor(enc, 'zoe').id, 'k2');
+  assert.equal(e.unrolledFor(enc, 'zoe', 's1'), null, 'a sheet already rolled');
+  assert.equal(e.unrolledFor(enc, 'zoe', 's2').id, 'k2');
+  assert.equal(e.unrolledFor({ ...enc, active: false }, 'zoe'), null, 'not in an ended encounter');
+  assert.equal(e.unrolledFor(enc, 'mal'), null);
+  assert.equal(e.initiativeExpression({ initBonus: 3 }, null), '1d20+3');
+  assert.equal(e.initiativeExpression({ initBonus: -1 }, null), '1d20-1');
+  const sheet = r.blankSheet('Kaylee'); sheet.abilities.dex = 16;
+  assert.equal(e.initiativeExpression({ initBonus: 0 }, sheet), '1d20+3', 'from the sheet');
+
+  // Experience.
+  assert.equal(e.xpForCr('1/4'), 50); assert.equal(e.xpForCr(0.5), 100); assert.equal(e.xpForCr('5'), 1800); assert.equal(e.xpForCr('?'), 0);
+  assert.equal(e.levelForXp(0), 1); assert.equal(e.levelForXp(299), 1); assert.equal(e.levelForXp(300), 2); assert.equal(e.levelForXp(400000), 20);
+  const blocks = { bat: { cr: '0' }, gob: { cr: '1/4' } };
+  const xp = e.encounterXp(
+    { combatants: [{ id: 1, kind: 'monster', monsterId: 'gob', status: 'down', name: 'G1' }, { id: 2, kind: 'monster', monsterId: 'gob', status: 'bloodied' }, { id: 3, kind: 'pc', status: 'down' }] },
+    { hidden: [{ id: 4, kind: 'monster', monsterId: 'bat', status: 'down', name: 'Bat' }] },
+    (id) => blocks[id]);
+  assert.equal(xp.total, 60, 'the Down monsters, hidden ones too; not a Down character');
+  assert.equal(e.xpShare(60, 4), 15); assert.equal(e.xpShare(50, 3), 16); assert.equal(e.xpShare(50, 0), 0);
+  assert.equal(r.blankSheet('x').xp, 0);
+
+  // Loot: taking leaves the rest, records who, and can't take what's gone.
+  const pile = e.blankLoot({ encounterId: 'enc', combatantId: 'g', name: 'Goblin' });
+  const arrows = e.lootItem({ name: 'Arrow', qty: 20 }); const gold = e.lootItem({ coin: 'gp', qty: 9 });
+  pile.items.push(arrows, gold);
+  const got = e.takeFromLoot(pile, arrows.id, 5, { by: 'zoe', character: 'Kaylee' });
+  assert.deepEqual([got.name, got.qty], ['Arrow', 5]);
+  assert.equal(pile.items.find(x => x.id === arrows.id).qty, 15);
+  assert.equal(e.takeFromLoot(pile, arrows.id, 99, {}).qty, 15, 'no more than there is');
+  assert.equal(e.takeFromLoot(pile, arrows.id, 1, {}), null, 'gone');
+  assert.equal(pile.taken.length, 2); assert.equal(pile.taken[0].character, 'Kaylee');
+  const s = r.blankSheet('Kaylee');
+  e.addToSheet(s, e.takeFromLoot(pile, gold.id, 9, {}));
+  assert.equal(s.currency.gp, 9);
+  e.addToSheet(s, { name: 'Arrow', qty: 5 }); e.addToSheet(s, { name: 'arrow', qty: 2 });
+  assert.equal(s.inventory.length, 1); assert.equal(s.inventory[0].qty, 7, 'the same thing stacks');
+  assert.equal(e.lootItem({ coin: 'zz', name: 'x', qty: -3 }).coin, null);
+  assert.equal(e.lootItem({ name: 'x', qty: -3 }).qty, 1);
+
+  // A token put down by hand is the one combatant with its name.
+  const running = { active: true, round: 1, turn: 'b', combatants: [{ id: 'b', name: 'Bat', kind: 'monster' }, { id: 'w1', name: 'Wolf' }, { id: 'w2', name: 'wolf' }] };
+  assert.equal(m.tokenStatus({ name: 'bat ' }, running).combatant.id, 'b');
+  assert.equal(m.tokenStatus({ name: 'Wolf' }, running).combatant, null, 'two of a name: neither');
+  assert.equal(m.tokenStatus({ name: 'Bat', combatantId: 'gone' }, running).combatant.id, 'b', 'from an earlier encounter: by name');
+  assert.equal(m.tokenStatus({ name: 'Bat', combatantId: 'w1' }, running).combatant.id, 'w1', 'a live link wins');
+  assert.equal(m.tokenStatus({ name: 'Bat', sheetId: 's9' }, running).combatant, null, 'a character\'s token goes by its sheet');
+});

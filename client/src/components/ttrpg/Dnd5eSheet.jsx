@@ -8,6 +8,7 @@ import { SrdPicker, SrdEntry } from './SrdBrowser.jsx';
 import FillFromSrd from './FillFromSrd.jsx';
 import ScoreGenerator from './ScoreGenerator.jsx';
 import { asiKind, itemEntries } from '../../ttrpg/fill.js';
+import { levelForXp, XP_FOR_LEVEL } from '../../ttrpg/encounter.js';
 import { btn, rollBtn, labelStyle, inputStyle, box, sectionTitle, Field, Counter, Pips, ListRows } from './sheetUi.jsx';
 
 /**
@@ -146,7 +147,7 @@ export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile }) {
               title={d.armorClass.manual ? 'Set by hand' : d.armorClass.parts.join(', ')}
               style={{ background: 'transparent', border: 'none', color: 'var(--text-primary)', fontSize: '1.05rem', padding: '4px 0', width: '100%', cursor: 'pointer', fontFamily: 'monospace' }}>{d.armorClass.value}</button>
           </div>
-          {stat('INIT', signed(d.initiative), () => test(d.initiative, 'Initiative'))}
+          {stat('INIT', signed(d.initiative), () => test(d.initiative, 'Initiative', 'initiative'))}
           {stat('SPEED', `${d.speed}`)}
           {stat('PROF', signed(d.prof))}
           {stat('PASSIVE', d.passivePerception)}
@@ -612,6 +613,19 @@ function About({ data, d, canEdit, set, now, isMobile, onFill, onLevelUp, onAddC
           </div>
         )}
       />
+
+      {/* Experience (v2.173.0): the GM hands it out from an encounter; a table that levels by milestones leaves it at 0. */}
+      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+        <span style={labelStyle}>XP</span>
+        <span style={{ width: '7em' }}><Field type="number" disabled={!canEdit} ariaLabel="Experience points" min={0} value={data.xp ?? 0} onChange={(v) => set(s => { s.xp = Math.max(0, Math.floor(v)); })} /></span>
+        {(() => {
+          const xp = Number(data.xp) || 0;
+          if (!xp || d.level >= 20) return null;
+          const reached = levelForXp(xp);
+          if (reached > d.level) return <span style={{ color: 'var(--accent-green)' }}>⬆ Enough for level {reached}</span>;
+          return <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>level {d.level + 1} at {XP_FOR_LEVEL[d.level + 1].toLocaleString()}</span>;
+        })()}
+      </div>
 
       <div style={sectionTitle}>COMBAT</div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(90px, 1fr))', gap: '8px' }}>

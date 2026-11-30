@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.173.0] - 2026-11-30
+
+Initiative for a new encounter, targeting any token, rewards and loot. Web client and one server permission; no migration.
+
+### Fixed
+- **A player never got to roll initiative for the next encounter.** The Encounter tab stays mounted (v2.169.0). It opened the running encounter only when nothing was open, so a player kept looking at the one the GM had ended, which has no Roll initiative button. It now follows the encounter the GM is running, unless the player opened one themselves and it's still going. Found because a second open encounter on dev took the tab and then held it.
+- **Rolling initiative no longer needs the Encounter tab.**
+  - On the map, a player who hasn't rolled for the running encounter gets "⚔ Bat cave: initiative for Kaylee Frye 🎲 Roll initiative" above the turn order.
+  - The sheet's INIT button counts too: it carries the encounter's ref when the sheet has a place without an initiative.
+- **A token put on the map by hand couldn't be targeted.** Tapping it did nothing, because only tokens made from the encounter (or a character's sheet) were linked to anyone.
+  - Such a token is now the one combatant with its name, so a "Bat" token is the encounter's Bat. A token left over from an earlier encounter, whose combatant is gone, matches the same way. Two of a name match neither.
+  - The GM can link any token under the map: a "⚠ link to…" menu on each.
+  - Tapping a token that's still nobody says so, rather than nothing happening.
+
+### Added
+- **The encounter beside the map (⚔).** It sits next to the 📜 sheet button and shows the encounter where the sheet goes (a column, or a drawer on a phone). On a monster's turn its stat block opens on the GM's device. The GM taps a character's token to target them, then rolls the monster's attack and damage, and the 🎯 Attacks list (v2.172.0) shows the hit and applies the damage to the character's sheet, all without leaving the map.
+- **🏆 Rewards**, in the GM's encounter view once a monster is Down or the encounter has ended.
+  - **Experience:** the Down monsters' XP by Challenge Rating (hidden ones too), editable, split evenly among the ticked characters and added to their sheets. A second GM sees it was given ("Given: 50 XP to Kaylee Frye"), and giving again asks first.
+  - **Gifts:** give an item or coins straight to one character.
+  - **Tell the table** (on by default) posts "🏆 Kaylee Frye gains 50 XP." or "🎁 Kaylee Frye gets Potion of Healing ×2."
+- **XP on the 5e sheet**, under Classes, with "level 3 at 900" or "⬆ Enough for level 3". Levelling up stays the player's own (Level up ▲). A table that levels by milestones leaves it at 0.
+- **💰 Loot: players loot the bodies.**
+  - The GM makes a pile for a fallen monster's body or for the encounter's spoils, then adds items and coins.
+  - Everyone at the table sees the piles in the Encounter tab and takes into their character: Take, Take 1, Take all, or for coins Take a share (split by the characters in the encounter).
+  - The pile says who took what. Things stack with the same thing already carried, and coins go to the purse.
+  - Taking writes the pile first, checked by version, so two people can't take the same thing. If the sheet can't be written, the item goes back.
+- **Server:** a new table-document kind `loot`, for the table only. It is the one kind anyone at the table may change; only GMs create, hide or delete one.
+  - Anyone can take everything, as with a real pile on a real table. The GM can see who did.
+  - Taking from a pile opens nothing else: the test checks that the encounter is still the GMs'.
+
+### Verified
+- **Tests:**
+  - `ttrpg-gm`: who may make, take from, hide and remove a pile, and that a second taker at the same version gets `DOC_CONFLICT`.
+  - `ttrpg-rules`: initiative from a sheet or the map, XP by CR, the level table, shares, taking and stacking, and tokens matched by name.
+- **Headless, on dev**, zoe on a phone and mal on desktop, with "Fight at the ford" running and a second encounter, "Ambush at the ford", also open:
+  - **Initiative:**
+    - mal ended Fight at the ford, started "Bat cave" with Kaylee, a Goblin Warrior and a Bat, and a Bat token was put on the map by hand.
+    - zoe's Encounter tab moved to Bat cave by itself (before the fix it stuck on Ambush at the ford).
+    - Her map showed the Roll initiative prompt, and her roll (1d20+3 = 12) was put in the order by mal's device.
+  - **Targeting:** tapping the hand-placed Bat put the crosshair on it.
+  - **The GM's side:**
+    - mal turned on ⚔ and the encounter sat beside his map.
+    - Bringing the goblin to 0 HP offered 50 XP, and Give XP wrote it to Kaylee's sheet.
+    - A pile on the goblin's body got a Scimitar and 9 gp.
+  - **Loot:** zoe took both. The pile said "Kaylee Frye took Scimitar / took 9 gp", and her sheet had the Scimitar and 9 gp.
+  - No console errors on either device.
+  - Dev's encounter, tokens and sheet were put back afterwards.
+- **Not tried:** a real phone, or two players taking the last item at the same moment in the app (the server side is tested).
+
 ## [2.172.0] - 2026-11-30
 
 Targeting in encounters. Web client only, no migration.
