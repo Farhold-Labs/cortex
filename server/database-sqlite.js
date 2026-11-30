@@ -9527,6 +9527,26 @@ export class DatabaseSQLite {
     return changes === 1 ? this.getCharacterSheet(waveId, sheetId) : null;
   }
 
+  // A GM gives a sheet to someone (v2.169.0), and the tokens that stand for
+  // it with it, in one transaction. The version moves so a write begun
+  // before the change is checked again.
+  assignCharacterSheet(waveId, sheetId, ownerId, tokenIds, userId) {
+    const now = new Date().toISOString();
+    return this.db.transaction(() => {
+      const changes = this.db.prepare(`
+        UPDATE character_sheets SET owner_id = ?, version = version + 1, updated_by = ?, updated_at = ?
+        WHERE id = ? AND wave_id = ?
+      `).run(ownerId, userId, now, sheetId, waveId).changes;
+      if (changes !== 1) return null;
+      const token = this.db.prepare(`
+        UPDATE table_docs SET owner_id = ?, version = version + 1, updated_by = ?, updated_at = ?
+        WHERE id = ? AND wave_id = ? AND kind = 'token'
+      `);
+      for (const id of tokenIds) token.run(ownerId, userId, now, id, waveId);
+      return this.getCharacterSheet(waveId, sheetId);
+    })();
+  }
+
   // === The GM's tools (v2.160.0) ===
 
   tableDocFromRow(r) {

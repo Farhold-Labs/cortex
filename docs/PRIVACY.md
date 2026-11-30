@@ -223,7 +223,9 @@ The instance operator (whoever runs the server) can see:
   under the wave's key, so the server can't read it (not even the character's
   name). In other waves the sheet is stored as readable data, like the
   messages there. Sheets are kept until their owner or a GM deletes them, or
-  the wave is deleted, and are included in an account's data export.
+  the wave is deleted, and are included in an account's data export. A GM can
+  give a sheet to someone else in the wave (v2.169.0); it is then theirs, and
+  in their export.
 - **The GM's tools at a tabletop game** (v2.160.0): encounters, monster stat
   blocks and GM notes, who made and changed each and when, and whether each
   is for the GMs or the whole table. **GM-only ones (monster hit points, stat

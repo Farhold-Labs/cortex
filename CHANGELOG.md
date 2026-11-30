@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.169.0] - 2026-11-30
+
+The table in one panel, and GMs can give sheets to players. No migration.
+
+### Added
+- **A GM can give a character sheet to a player.** A GM often makes the characters, or a pre-made one for a new player, and until now a sheet stayed with whoever made it.
+  - **Give to a player…** in the sheet's ⋮ menu (GMs only) picks anyone in the wave. When a GM makes a new sheet, **WHO PLAYS IT** does the same in one step.
+  - The player then owns it: they change it, choose who sees it, and see it under their own sheets. GMs can still change it, as with any sheet.
+  - **Its tokens go with it**, so the player can move their character on the map. So do the encounters that list it, so "your turn" reaches the player and not the GM. In an encrypted wave only a device can tell which tokens stand for which sheet, so the GM's device names them.
+  - New route `POST /api/waves/:id/sheets/:sheetId/owner`, GMs only, with a counterfactual test: without the GM check, a player takes someone else's sheet. Nothing is re-encrypted: a sheet is sealed to the wave and its id, not to its owner.
+
+### Changed
+- **Character sheets and the GM screen are one panel, a tab each:** Character (Sheets for GMs), Encounter, Map, Handouts (GMs: Monsters, and Notes). Until now they were two panels: opening one closed the other, and each opened at its start (the GM screen on Encounter, the sheets on the list). A player going between the map and their sheet took three or four taps every round. Now it's one tap.
+  - **Each tab keeps its place** while the panel is open: the open sheet and how far down it you were, the map's zoom and pan, the open encounter.
+  - **The panel remembers the last tab and the open sheet** on this device, for each wave and each person, so it reopens where you left it.
+  - On a wide screen the panel widens for the map and narrows for the other tabs, as the GM screen did.
+- **A 🎲 button in the wave's title bar opens the panel.** It's there only in a wave that is a table, and only with Tabletop games switched on. The ⋮ menu entries still work: **Character sheets** opens the sheets tab, and **GM screen** (players: **Encounter, map and handouts**) opens the last other tab. The message box's **Character Sheets** opens the sheets tab.
+- The GM's "My rolls" setting shows on every tab but the sheets, where it doesn't apply.
+
+### Dependencies
+- **Two advisories excused on 2026-10-31 came up for review today, and the fixes had arrived:**
+  - **minimatch** GHSA-g3hv-75wg-m249: a denial of service through pattern amplification.
+  - **glob** GHSA-3g3m-2fjr-6pw4: a glob can keep walking the filesystem after it is cancelled.
+- **Server:** `firebase-admin` 14.5.1, with Firestore 9.4.1 under it. That Firestore uses google-gax 6, which no longer brings in rimraf, glob or minimatch at all. Cortex uses firebase-admin only for push notifications. On dev the SDK initialized after the update, and all tests pass.
+- **Client:** the Capacitor CLI 8.6.3, whose rimraf 6.1.4 uses glob 14 and minimatch 11. electron-builder still carries old copies, but it's a dev dependency, which the gate doesn't audit.
+- The gate's list of excused advisories (`tools/audit-gate.mjs`) is empty again. Both packages now pass `npm audit` at moderate and above.
+
+### Verified
+- **Headless only** (Chrome, 390×844 phone and 1400×900 desktop), as zoe (a player) and mal (the GM) in a table wave:
+  - The 🎲 shows in the table wave and not in an ordinary wave.
+  - A player opened their sheet, scrolled it, went to the map and back: still the same sheet at the same place. Closing and reopening came back to the map; the sheets tab still had the sheet open.
+  - mal on the same browser started on the sheets list, not zoe's sheet.
+  - The GM's five tabs fit a 390-pixel phone. The desktop panel was 460 pixels wide on the sheets and 960 on the map.
+  - mal made a GM-only sheet with a token and an encounter entry, and gave it to zoe from the ⋮ menu. The sheet, the token and the encounter entry were zoe's afterwards, and the sheet was listed under hers. The test data was deleted afterwards.
+  - No errors in the console. All tests pass, including the new ones for giving sheets.
+- Not tried on a phone itself.
+
 ## [2.168.1] - 2026-11-26
 
 ### Fixed
