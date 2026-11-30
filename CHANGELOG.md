@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.170.0] - 2026-11-30
+
+The map and your sheet together. Web client only, no migration.
+
+### Added
+- **Your sheet beside the map.** On the table's Map tab, the sheet you have open shows too, so you don't leave the map to take damage or roll.
+  - **On a wide screen** (1150 pixels and up, not a phone) it's a column beside the map, the whole sheet. The panel widens to fit both.
+  - **On a phone or a narrow window** it's a drawer over the bottom of the map. Folded, it shows the sheet's top: HP with Damage, Heal and Temp, AC, initiative, speed. **▲ the whole sheet** opens it over most of the map, and **▼ back to the map** folds it again. On a 390×844 phone the map keeps 259 pixels.
+  - **📜 in the panel's header** turns it on and off, remembered for the wave. It's on by default for players with a sheet open. It's off for GMs, who often open other people's sheets just to look. With no sheet open, 📜 goes to the sheets so you can pick one.
+  - It's the same sheet as on the Character tab, moved rather than loaded twice, so a change in one place is the change in the other.
+
+### Verified
+- **Headless only** (Chrome), as zoe (a player) and mal (the GM) in a table wave:
+  - **Phone (390×844):** the folded drawer reached the AC row, and nothing overlapped the map or its token list. Damage 1 then Heal 1 from the folded drawer took zoe's HP from 3 to 2 and back to 3. Opening, folding, hiding, showing again and the Character tab all behaved.
+  - **Desktop (1440×900):** the panel was 1360 pixels: the map 919, the sheet a 440-pixel column beside it.
+  - mal's map started without the sheet. 📜 with no sheet open went to the Sheets tab.
+  - No console errors. All tests pass.
+- Not tried on a phone itself.
+
 ## [2.169.0] - 2026-11-30
 
 The table in one panel, and GMs can give sheets to players. No migration.
