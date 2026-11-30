@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { GlowText } from '../ui/SimpleComponents.jsx';
 import { SYSTEM_LABELS } from '../../utils/rolls.js';
 import { plainText } from '../../utils/plainText.js';
-import { listSheets, openSheet, createSheet, deleteSheet, onSheetUpdated, useSheet } from '../../utils/sheets.js';
+import { listSheets, openSheet, createSheet, deleteSheet, onSheetUpdated, useSheet, assignSheet } from '../../utils/sheets.js';
 import { blankSheet, isDnd5e } from '../../ttrpg/dnd5e2024.js';
 import { blankGenericSheet, GENERIC_PRESETS } from '../../ttrpg/generic.js';
 import { btn, labelStyle, inputStyle, box } from './sheetUi.jsx';
@@ -125,7 +125,7 @@ function SheetList({ wave, table, names, fetchAPI, e2ee, showToast, currentUser,
           <div style={labelStyle}>YOURS</div>
           {mine.length ? mine.map(row) : <div style={{ color: 'var(--text-dim)', fontSize: '0.8rem' }}>You have no sheet at this table yet.</div>}
           {creating
-            ? <NewSheet table={table} wave={wave} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} onDone={(id) => { setCreating(false); if (id) onOpen(id); }} />
+            ? <NewSheet table={table} wave={wave} names={names} currentUser={currentUser} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} onDone={(id) => { setCreating(false); if (id) onOpen(id); }} />
             : (
               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                 <button type="button" onClick={() => setCreating(true)} style={btn(true)}>+ New sheet</button>
@@ -151,8 +151,10 @@ function summary(d) {
   return SYSTEM_LABELS.generic;
 }
 
-function NewSheet({ table, wave, fetchAPI, e2ee, showToast, onDone }) {
+function NewSheet({ table, wave, names, currentUser, fetchAPI, e2ee, showToast, onDone }) {
   const [name, setName] = useState('');
+  // A GM can make a character for a player (v2.169.0): made as the GM's, then given.
+  const [player, setPlayer] = useState(currentUser?.id || '');
   const [system, setSystem] = useState(SYSTEM_LABELS[table.system] ? table.system : 'dnd5e-2024');
   const [visibility, setVisibility] = useState('table');
   const [preset, setPreset] = useState('blank');
@@ -162,6 +164,10 @@ function NewSheet({ table, wave, fetchAPI, e2ee, showToast, onDone }) {
     try {
       const data = system === 'generic' ? blankGenericSheet(name.trim(), preset) : blankSheet(name.trim(), system);
       const sheet = await createSheet(fetchAPI, e2ee, wave, { system, visibility, data });
+      if (table.isGm && player && player !== currentUser?.id) {
+        try { await assignSheet(fetchAPI, e2ee, wave, sheet.id, player); }
+        catch (err) { showToast?.(`Made, but not given: ${err.message || 'try Give to a player'}`, 'error'); }
+      }
       onDone(sheet.id);
     } catch (err) { showToast?.(err.message || 'Could not make the sheet', 'error'); setBusy(false); }
   };
@@ -169,6 +175,10 @@ function NewSheet({ table, wave, fetchAPI, e2ee, showToast, onDone }) {
     <div style={{ ...box, display: 'flex', flexDirection: 'column', gap: '8px' }}>
       <div><div style={labelStyle}>CHARACTER NAME</div>
         <input autoFocus value={name} onChange={(e) => setName(e.target.value.slice(0, 60))} style={inputStyle} aria-label="Character name" /></div>
+      {table.isGm && (
+        <div><div style={labelStyle}>WHO PLAYS IT</div>
+          <PlayerSelect names={names} value={player} onChange={setPlayer} meId={currentUser?.id} /></div>
+      )}
       <div><div style={labelStyle}>GAME</div>
         <select value={system} onChange={(e) => setSystem(e.target.value)} style={inputStyle} aria-label="Game">
           {Object.entries(SYSTEM_LABELS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
@@ -194,6 +204,8 @@ function NewSheet({ table, wave, fetchAPI, e2ee, showToast, onDone }) {
 function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, showToast, onRoll, onBack, currentUser }) {
   const { meta, data, error, saving, change } = useSheet({ fetchAPI, e2ee, wave, sheetId });
   const [menu, setMenu] = useState(false);
+  const [giving, setGiving] = useState(null); // the person picked in "Give to a player"
+  const [givingBusy, setGivingBusy] = useState(false);
   const [last, setLast] = useState(null);
   const lastTimer = useRef(null);
   useEffect(() => () => clearTimeout(lastTimer.current), []);
@@ -228,6 +240,17 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
     try { await deleteSheet(fetchAPI, wave.id, sheetId); onBack(); } catch (err) { showToast?.(err.message || 'Could not delete', 'error'); }
   };
 
+  const give = async () => {
+    if (!giving || giving === meta?.ownerId) { setGiving(null); return; }
+    setGivingBusy(true);
+    try {
+      await assignSheet(fetchAPI, e2ee, wave, sheetId, giving);
+      showToast?.(`${plainText(data?.name || '') || 'The sheet'} is now ${names[giving] || 'theirs'}'s`, 'success');
+      setGiving(null);
+    } catch (err) { showToast?.(err.message || 'Could not give the sheet', 'error'); }
+    finally { setGivingBusy(false); }
+  };
+
   const title = data ? (plainText(data.name || '') || 'Unnamed') : 'Character sheet';
   const owner = meta && meta.ownerId !== currentUser?.id ? names[meta.ownerId] : null;
   return (
@@ -242,6 +265,7 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
           {menu && (
             <div role="menu" style={{ position: 'absolute', right: 0, top: '110%', zIndex: 5, background: 'var(--bg-elevated)', border: '1px solid var(--border-primary)', minWidth: '210px' }}>
               <MenuItem onClick={() => { setMenu(false); exportJson(); }}>Export JSON</MenuItem>
+              {table.isGm && <MenuItem onClick={() => { setMenu(false); setGiving(meta.ownerId); }}>Give to a player…</MenuItem>}
               {meta.isOwner && Object.entries(VIS_LABELS).map(([k, l]) => (
                 <MenuItem key={k} onClick={() => setVisibility(k)}>{meta.visibility === k ? '● ' : '○ '}{l}</MenuItem>
               ))}
@@ -251,6 +275,17 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
         </span>
       )}
       </div>
+      {giving && meta && (
+        <div style={{ ...box, display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '8px', borderColor: 'var(--accent-purple)' }}>
+          <div style={labelStyle}>GIVE THIS CHARACTER TO</div>
+          <PlayerSelect names={names} value={giving} onChange={setGiving} meId={currentUser?.id} />
+          <div style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>They'll own it: they can change it and choose who sees it, and move its tokens on the map. GMs can still change it.</div>
+          <div style={{ display: 'flex', gap: '6px' }}>
+            <button type="button" disabled={givingBusy || giving === meta.ownerId} onClick={give} style={btn(true)}>{givingBusy ? 'Giving…' : 'Give'}</button>
+            <button type="button" onClick={() => setGiving(null)} style={btn()}>Cancel</button>
+          </div>
+        </div>
+      )}
       {owner && <div style={{ color: 'var(--text-dim)', fontSize: '0.72rem', marginBottom: '6px' }}>{owner}'s character{meta.canEdit ? ' · you can change it as GM' : ''}</div>}
       {error === 'locked' && <div style={{ color: 'var(--text-dim)' }}>🔒 Unlock encryption to read this sheet.</div>}
       {error && error !== 'locked' && <div style={{ color: 'var(--accent-orange)', marginBottom: '8px' }}>{error}</div>}
@@ -264,6 +299,17 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
         </div>
       )}
     </>
+  );
+}
+
+/** Everyone in the wave, by name; you first. */
+function PlayerSelect({ names, value, onChange, meId }) {
+  const people = Object.entries(names || {}).filter(([id]) => id !== meId).sort((a, b) => a[1].localeCompare(b[1]));
+  return (
+    <select value={value || ''} onChange={(e) => onChange(e.target.value)} style={inputStyle} aria-label="Player">
+      {meId && <option value={meId}>Me</option>}
+      {people.map(([id, n]) => <option key={id} value={id}>{n || id}</option>)}
+    </select>
   );
 }
 
