@@ -13,19 +13,12 @@
 import { execFileSync } from 'node:child_process';
 
 const EXCUSED = {
-  // minimatch < 11.0.1, a pattern-amplification DoS, published 2026-10-30 with
-  // a fix only in minimatch 11. Our copies arrive through glob/rimraf under
-  // firebase-admin (google-gax temp clean-up) and electron-builder and the
-  // Capacitor CLI (build tools). None matches a pattern a user supplies.
-  // npm's "fix" downgrades those packages by years; forcing minimatch 11 on
-  // the 3.x/5.x users would change the API under them. Excused by Jared
-  // 2026-10-31 until upstream moves.
-  'GHSA-g3hv-75wg-m249': '2026-11-30',
-  // glob 9.0.0–14.0.1: an aborted glob can keep walking the filesystem after
-  // its AbortSignal fires. Published the same minute, fixed only in glob 14,
-  // through the same rimraf/glob copies; nothing here aborts a glob, and none
-  // walks a path a user chose. Same reason, same review date.
-  'GHSA-3g3m-2fjr-6pw4': '2026-11-30',
+  // Empty since v2.169.0 (2026-11-30). The minimatch (GHSA-g3hv-75wg-m249)
+  // and glob (GHSA-3g3m-2fjr-6pw4) excuses expired that day and upstream had
+  // moved: firebase-admin's Firestore 9.4 uses google-gax 6, which no longer
+  // pulls in rimraf/glob, and the Capacitor CLI's rimraf 6.1.4 uses glob 14.
+  // electron-builder still carries old copies, but it is a dev dependency,
+  // which this gate (--omit=dev) does not audit.
 };
 
 const LEVELS = { info: 0, low: 1, moderate: 2, high: 3, critical: 4 };

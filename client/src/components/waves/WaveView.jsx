@@ -32,8 +32,7 @@ import { sealPing, pingSeal } from '../../utils/sealPing.js';
 import { parseRollCommand, rollFallback } from '../../utils/diceCommand.js';
 import { rememberRoll } from '../../utils/rolls.js';
 import { DiceTray, TableSettingsModal, RollLogModal } from '../ttrpg/TtrpgModals.jsx';
-import SheetsPanel from '../ttrpg/SheetsPanel.jsx';
-import GmPanel from '../ttrpg/GmPanel.jsx';
+import TablePanel from '../ttrpg/TablePanel.jsx';
 import RulesPanel from '../ttrpg/SrdBrowser.jsx';
 import { plainText as plainTextOf } from '../../utils/plainText.js';
 import { useIsCongested } from '../../hooks/useNetworkStatus.js';
@@ -158,10 +157,15 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
   const [table, setTable] = useState(null);
   const [tableCanManage, setTableCanManage] = useState(false);
   const [ttrpgModal, setTtrpgModal] = useState(null); // 'dice' | 'settings' | 'log' | null
-  const [showSheets, setShowSheets] = useState(false); // character sheets (v2.159.0)
-  const [showGm, setShowGm] = useState(false); // the GM's screen (v2.160.0)
   const [showRules, setShowRules] = useState(false); // the rules reference (v2.161.0)
-  useEffect(() => { setShowSheets(false); setShowGm(false); setShowRules(false); }, [wave?.id]);
+  // The table panel (v2.169.0): sheets, encounter, map and handouts in one.
+  // null when closed; { tab, n } asks it for a tab (see TablePanel).
+  const [tablePanel, setTablePanel] = useState(null);
+  const openTablePanel = useCallback((tab = null) => {
+    setShowRules(false);
+    setTablePanel(p => ({ tab, n: (p?.n || 0) + 1 }));
+  }, []);
+  useEffect(() => { setTablePanel(null); setShowRules(false); }, [wave?.id]);
   const sheetWave = useMemo(() => ({ id: wave?.id, encrypted: !!waveData?.encrypted }), [wave?.id, waveData?.encrypted]);
   const loadTable = useCallback(async () => {
     if (!ttrpgEnabled || !wave?.id) { setTable(null); setTableCanManage(false); return; }
@@ -1863,6 +1867,23 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
         </div>
         {/* Wave header actions: three-dot menu + privacy badge */}
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          {/* The table panel (v2.169.0): only in a wave that is a table. */}
+          {ttrpgEnabled && table && (
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); openTablePanel(); }}
+              title={table.isGm ? 'GM screen: sheets, encounter, map' : 'Table: your character, the encounter, the map'}
+              aria-label={table.isGm ? 'Open the GM screen' : 'Open the table'}
+              style={{
+                background: 'transparent', border: 'none', cursor: 'pointer', lineHeight: 1,
+                fontSize: isMobile ? '1.15rem' : '1.05rem',
+                padding: isMobile ? '8px 6px' : '4px 6px',
+                minHeight: isMobile ? '44px' : 'auto',
+              }}
+            >
+              🎲
+            </button>
+          )}
           {/* Three-dot menu */}
           <div style={{ position: 'relative' }}>
             <button
@@ -1975,7 +1996,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                   )}
                   {ttrpgEnabled && table && (
                     <div
-                      onClick={() => { setShowWaveMenu(false); setShowGm(false); setShowRules(false); setShowSheets(true); }}
+                      onClick={() => { setShowWaveMenu(false); openTablePanel('sheet'); }}
                       style={{ padding: '10px 14px', cursor: 'pointer', fontSize: '0.85rem', color: 'var(--accent-purple)', background: 'transparent', display: 'flex', alignItems: 'center', gap: '8px' }}
                       onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-hover)'}
                       onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
@@ -1985,7 +2006,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                   )}
                   {ttrpgEnabled && table && (
                     <div
-                      onClick={() => { setShowWaveMenu(false); setShowSheets(false); setShowRules(false); setShowGm(true); }}
+                      onClick={() => { setShowWaveMenu(false); openTablePanel('other'); }}
                       style={{ padding: '10px 14px', cursor: 'pointer', fontSize: '0.85rem', color: 'var(--accent-purple)', background: 'transparent', display: 'flex', alignItems: 'center', gap: '8px' }}
                       onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-hover)'}
                       onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
@@ -1995,7 +2016,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                   )}
                   {ttrpgEnabled && table && (
                     <div
-                      onClick={() => { setShowWaveMenu(false); setShowSheets(false); setShowGm(false); setShowRules(true); }}
+                      onClick={() => { setShowWaveMenu(false); setTablePanel(null); setShowRules(true); }}
                       style={{ padding: '10px 14px', cursor: 'pointer', fontSize: '0.85rem', color: 'var(--accent-purple)', background: 'transparent', display: 'flex', alignItems: 'center', gap: '8px' }}
                       onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-hover)'}
                       onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
@@ -3072,7 +3093,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           plexConnections={plexConnections}
           onPlexClick={() => setShowPlexBrowser(true)}
           onDiceClick={table ? () => setTtrpgModal('dice') : undefined}
-          onSheetsClick={table ? () => { setShowGm(false); setShowRules(false); setShowSheets(true); } : undefined}
+          onSheetsClick={table ? () => openTablePanel('sheet') : undefined}
           fetchAPI={fetchAPI}
           expiry={pingExpiry}
           waveTtl={waveData?.pingTtl || null}
@@ -3196,11 +3217,13 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
       {showRules && table && (
         <RulesPanel table={table} isMobile={isMobile} onClose={() => setShowRules(false)} />
       )}
-      {showGm && table && waveData && (
-        <GmPanel
+      {tablePanel && table && waveData && (
+        <TablePanel
           wave={sheetWave} table={table} currentUser={currentUser} fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast}
           names={Object.fromEntries((participants || []).map(p => [p.id, plainTextOf(p.name || p.handle || '')]))}
-          onClose={() => setShowGm(false)}
+          request={tablePanel}
+          onClose={() => setTablePanel(null)}
+          onSheetRoll={({ expression, label }) => handleSendMessage('', { roll: { expression, label } })}
           roll={({ expression, label, visibility, ref }) => handleSendMessage('', { roll: { expression, label, visibility, ref } })}
           rollQuiet={async ({ expression, visibility, ref }) => {
             try {
@@ -3211,13 +3234,6 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           }}
           notifyTurn={(userId) => fetchAPI(`/waves/${encodeURIComponent(wave.id)}/table/turn`, { method: 'POST', body: { userId } }).catch(() => {})}
           onShare={(text) => handleSendMessage(text)}
-        />
-      )}
-      {showSheets && table && waveData && (
-        <SheetsPanel
-          wave={sheetWave} table={table} participants={participants} currentUser={currentUser}
-          fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast} onClose={() => setShowSheets(false)}
-          onRoll={({ expression, label }) => handleSendMessage('', { roll: { expression, label } })}
         />
       )}
       {ttrpgModal === 'log' && table && (
