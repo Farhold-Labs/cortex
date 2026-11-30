@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.174.0] - 2026-11-30
+
+The GM brings everyone to the map. Web client only, no migration.
+
+### Added
+- **📍 Bring everyone here**, on a map in the GM screen.
+  - **What it does:** everyone else at the table who has the wave open is taken to that map. Their table panel opens (or switches to the Map tab), showing the part of the map the GM is looking at, and a toast says "📍 The GM brought everyone to The Ford".
+  - **Players keep control:** they can still pan, zoom and move their own tokens. It's a one-off summons, not a live follow, so moving the GM's own view later doesn't drag theirs about.
+  - **A hidden map:** the GM is asked, and the map is shown to the players first.
+  - **Coming in late:** someone who opens the wave within 3 hours of a summons this device hasn't followed is brought then. A summons is followed once on a device, so reopening the wave later doesn't bring them back again. A live one brings every open tab.
+  - **The framing:** a GM's whole desktop view, fitted onto a phone, would shrink the map, so it's never framed smaller than the phone's own fit of the picture. It's measured from the map box's layout size, not its on-screen rectangle, which is scaled while the panel slides in.
+- **How it travels:** the summons is stored in the map document (`summon: { at, by, view }`), so it reaches everyone the way any change to the map does, encrypted like it in an encrypted wave. No server change (`latestSummon()`, `viewForArea()` in `ttrpg/map.js`).
+
+### Fixed
+- **The map's + − ⤢ buttons did nothing** (since v2.166.0). They sit on the map, which captured the pointer on every press, so their clicks never fired. Pinch and the mouse wheel worked, which hid it. Found while testing this release, when the GM's zoom didn't change.
+
+### Verified
+- `ttrpg-rules`: the newest fresh summons on a shown map, too old, from the future, hidden or locked maps, and the framing (centred, all of the area, never below the phone's fit).
+- **Headless on dev**, mal on desktop and zoe on a phone with the wave open and the table panel closed:
+  - mal zoomed in three times (now possible) and tapped Bring everyone here.
+  - zoe's panel opened on the Map tab at The Ford, with the toast. Her map was centred on exactly the point mal sent (690, 499) at 0.505 zoom, filling her screen.
+  - She went to her Character tab, mal brought everyone again, and she was back on the map.
+  - After a reload she was not brought again.
+  - No console errors.
+  - Dev's map was cleared of the test summons.
+- **Not tried:** a real phone, or someone in a different wave when the summons comes (they aren't told; they're brought when they open the table's wave within 3 hours).
+
 ## [2.173.0] - 2026-11-30
 
 Initiative for a new encounter, targeting any token, rewards and loot. Web client and one server permission; no migration.

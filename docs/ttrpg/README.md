@@ -143,6 +143,8 @@ Also in v2.169.0: **a GM gives a sheet to a player** (the sheet's ⋮ menu, or W
 
 **Rewards and loot (v2.173.0):** a player's Encounter tab follows the encounter the GM is running, and the map (and the sheet's INIT) roll initiative for a new one. The encounter can sit beside the GM's map (⚔), with the current monster's stat block open. A token put down by hand, or left from an earlier encounter, is the one combatant with its name, or the one the GM links it to. 🏆 Rewards adds the beaten monsters' experience (by CR) to the chosen characters' sheets, and gives an item or coins to one; 💰 Loot piles (`table_docs` kind `loot`, for the table) are filled by the GM and taken from by anyone at the table, the pile written before the sheet and checked by version. Sheets have `xp`.
 
+**Bringing everyone to the map (v2.174.0):** the GM's 📍 Bring everyone here writes `summon: { at, by, view }` into the map (showing it first if hidden), `view` being the part of the picture the GM sees. Everyone else at the table who has the wave open is brought: the table panel opens on that map, framed on the GM's view (never smaller than their own fit of the picture), and they can still pan and move their tokens. Someone opening the wave within 3 hours of a summons their device hasn't followed is brought too (`latestSummon()`). No server change: it travels as a change to the map.
+
 Not yet: the GM bringing everyone to the map; ranges, areas of effect, saving-throw spells, and resistances.
 
 ### Phase 5: maps — built in v2.166.0
