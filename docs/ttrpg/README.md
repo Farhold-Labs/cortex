@@ -139,7 +139,9 @@ Also in v2.169.0: **a GM gives a sheet to a player** (the sheet's ⋮ menu, or W
 
 **The order of attack on the map (v2.171.0):** a strip above the map lists the running encounter's combatants in turn order (the encounter's list is the order) with places, initiative, NOW and NEXT, Bloodied and Down; tokens carry the same number; tapping someone centres the map on their token, offered only for tokens the viewer can see (`turnOrder()` in `client/src/ttrpg/map.js`). Down monsters get no number, as with Next turn.
 
-Not yet: the GM bringing everyone to the map, and targeting in encounters.
+**Targeting (v2.172.0):** a target per device (tap a token, or 🎯 on the sheet); attack and damage rolls carry `hit:`/`dmg:<encounter>:<combatant>` refs and name the target in their label. The GM's device, which alone holds monster AC and HP, lists aimed rolls (🎯 Attacks in the encounter view): hit or miss against AC (natural 20 and 1 counted), Say to post it, and Apply as damage or healing to monster HP or the character's sheet, once (recorded in the GMs' half). The GM's stat-block rolls aim the same way.
+
+Not yet: the GM bringing everyone to the map; ranges, areas of effect, saving-throw spells, and resistances.
 
 ### Phase 5: maps — built in v2.166.0
 

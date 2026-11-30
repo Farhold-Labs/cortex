@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, useTableDoc, resealGmDocs } from '../../utils/tableDocs.js';
+import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, useTableDoc, resealGmDocs, useRunningEncounter } from '../../utils/tableDocs.js';
+import { targetRef } from '../../ttrpg/encounter.js';
 import { plainText } from '../../utils/plainText.js';
 import { btn, labelStyle, inputStyle, box, Field } from './sheetUi.jsx';
 import { Frame, SheetsTab } from './SheetsPanel.jsx';
@@ -78,7 +79,23 @@ export default function TablePanel(props) {
 
   // The GM's own rolls from stat blocks: for the GMs (dice shown, result hidden) or for everyone.
   const [gmRollVisibility, setGmRollVisibility] = useState('gm');
-  const shared = { ...props, isGm, gmRollVisibility };
+
+  // Targeting (v2.172.0): one target on this device, someone in the running
+  // encounter, chosen on the sheet, the map or the GM's encounter view.
+  // Attack and damage rolls carry it in their ref; the GM's device resolves them.
+  const running = useRunningEncounter({ fetchAPI: props.fetchAPI, e2ee: props.e2ee, wave });
+  const [aim, setAim] = useState(null); // { encounterId, combatantId }
+  const target = running?.data?.active && aim?.encounterId === running.id
+    ? (running.data.combatants || []).find(c => c.id === aim.combatantId) || null : null;
+  const targeting = running?.data?.active ? {
+    encounter: running,
+    target,
+    setTarget: (combatantId) => setAim(combatantId ? { encounterId: running.id, combatantId } : null),
+    aim: (kind, label) => (target
+      ? { label: `${label} → ${plainText(target.name || '')}`, ref: targetRef(kind, running.id, target.id) }
+      : { label }),
+  } : null;
+  const shared = { ...props, isGm, gmRollVisibility, targeting };
   const gmKey = useGmKey({ ...props, isGm });
 
   // The sheet beside the map. On by default for players with a sheet open;
@@ -158,12 +175,12 @@ export default function TablePanel(props) {
       </div>
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: mode === 'side' ? 'row' : 'column', position: 'relative' }}>
       {pane('sheet', (
-        <SheetsTab {...props} onRoll={onSheetRoll} openId={place.sheetId || null} setOpenId={(id) => remember({ sheetId: id || null })} />
+        <SheetsTab {...props} targeting={targeting} onRoll={onSheetRoll} openId={place.sheetId || null} setOpenId={(id) => remember({ sheetId: id || null })} />
       ))}
       {pane('encounter', <EncounterTab {...shared} />)}
       {pane('map', <MapTab {...shared} mapHeight={mode === 'drawer' ? `max(200px, calc(100dvh - ${DRAWER_HEIGHT + 300}px))` : undefined} />)}
       {isGm && pane('monsters', (
-        <MonsterLibrary {...shared} roll={(expression, label) => props.roll({ expression, label, visibility: gmRollVisibility })} />
+        <MonsterLibrary {...shared} roll={(expression, label, kind) => props.roll({ expression, visibility: gmRollVisibility, ...(kind && targeting ? targeting.aim(kind, label) : { label }) })} />
       ))}
       {pane('notes', <Notes {...shared} />)}
       </div>

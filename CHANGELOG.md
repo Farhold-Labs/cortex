@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.172.0] - 2026-11-30
+
+Targeting in encounters. Web client only, no migration.
+
+### Added
+- **Pick a target, and your attacks go at it.** While an encounter is running:
+  - **Tap a token on the map** without dragging it to target it, and tap again to let go. The target gets a red crosshair.
+  - **Or pick from 🎯 Target** at the top of your sheet.
+  - The target stays until you change it. Each device has its own.
+- **Aimed rolls.** The sheet's attack buttons (weapons, spell attacks) and damage buttons (weapon, critical, spell dice) roll at the target. The roll's label says so ("Kaylee Frye: Longsword attack → Goblin Warrior 1"). With no target, rolls are as before.
+- **The GM's device works out hit or miss.** A monster's AC and hit points are sealed with the GM key, so only a GM's device could. A new **🎯 Attacks** list in the GM's encounter view shows the last eight aimed rolls:
+  - **An attack** shows its total against the target's AC: HIT, MISS, CRITICAL (a natural 20 always hits) or MISS (a natural 1 always misses). A monster's AC comes from the GMs' half, a character's from their sheet. **Say** posts "🎯 Kaylee Frye hits Goblin Warrior 1." to the wave. What players learn is the GM's choice; the AC is never sent.
+  - **Damage** offers **Apply as damage** or **as healing**, since a healing spell uses the same dice button. It changes a monster's hit points (and so Bloodied and Down) or the character's sheet, temporary HP first. Each roll can be applied once: what's applied is recorded in the GMs' half, so another GM, or the same one later, isn't offered it again.
+- **The GM's monsters attack too.** The Attacks list has its own 🎯 for the GM. Stat-block attack and damage rolls, from the encounter or the Monsters tab, go at that target.
+- The refs are `hit:<encounter>:<combatant>` and `dmg:<encounter>:<combatant>`, carried the way initiative rolls already were, so the server needed no change. The rules (`targetRef`, `parseTargetRef`, `attackOutcome`, `attackerOf` in `client/src/ttrpg/encounter.js`) have tests. `docs/PRIVACY.md` now says the server sees that a roll was aimed, and at which entry, by id.
+
+### Verified
+- **Headless only**, in dev's running encounter:
+  - **zoe on a phone:** tapping Goblin Warrior 1's token put the crosshair on it and set her sheet's target. Her Longsword attack and damage were stored with the goblin's ref, and their pings read "… → Goblin Warrior 1".
+  - **mal on desktop:** the Attacks list showed "Kaylee Frye → Goblin Warrior 1: 8 vs AC 12, MISS" and her 2 damage. Apply as damage took the goblin from 5/11 to 3/11, and the row then said "✓ applied".
+  - **mal aimed at Kaylee:** he rolled Goblin Warrior 1's stat-block attack and damage. The list named the goblin as the attacker and read Kaylee's AC 13 from her sheet. Applying the damage wrote her sheet.
+  - Dev's encounter and sheet were put back afterwards.
+  - No console errors. All tests pass.
+- Not tried on a phone itself, or with two GMs applying the same roll at the same moment.
+
 ## [2.171.0] - 2026-11-30
 
 The order of attack on the map. Web client only, no migration.

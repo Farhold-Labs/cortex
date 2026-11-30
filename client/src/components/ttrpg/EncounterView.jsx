@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { derive, d20Roll, CONDITIONS, isDnd5e } from '../../ttrpg/dnd5e2024.js';
+import { derive, d20Roll, CONDITIONS, isDnd5e, applyHp } from '../../ttrpg/dnd5e2024.js';
 import {
   blankEncounter, blankEncounterGm, combatant, initiativeRef, encounterRefPrefix, statusFromHp,
   sortByInitiative, nextTurn, previousTurn, applyInitiativeRolls,
+  targetRefPrefixes, parseTargetRef, attackOutcome, attackerOf,
 } from '../../ttrpg/encounter.js';
+import { TargetBar } from './SheetsPanel.jsx';
 import { initiativeBonus, averageOf } from '../../ttrpg/monster.js';
 import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, onTableRoll, useTableDoc, newDocId } from '../../utils/tableDocs.js';
-import { listSheets, openSheet, onSheetUpdated } from '../../utils/sheets.js';
+import { listSheets, openSheet, onSheetUpdated, updateSheet } from '../../utils/sheets.js';
 import { plainText } from '../../utils/plainText.js';
 import { btn, rollBtn, labelStyle, inputStyle, box } from './sheetUi.jsx';
 import { useMonsters, StatBlock } from './MonsterViews.jsx';
@@ -103,7 +105,7 @@ function useSheets(fetchAPI, e2ee, waveId) {
   return sheets;
 }
 
-function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, roll, rollQuiet, notifyTurn, gmRollVisibility, pub, gm, onBack, encounterId }) {
+function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, roll, rollQuiet, notifyTurn, gmRollVisibility, pub, gm, onBack, encounterId, targeting, onShare }) {
   const e = pub.data;
   const g = gm?.data || null;
   const sheets = useSheets(fetchAPI, e2ee, wave.id);
@@ -229,6 +231,11 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
           </label>
         </div>
       )}
+      {isGm && e.active && (
+        <Attacks wave={wave} table={table} encounterId={encounterId} e={e} g={g} all={all} sheets={sheets} names={names}
+          stat={stat} setHp={setHp} nowGm={nowGm} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} onShare={onShare}
+          targeting={targeting?.encounter?.id === encounterId ? targeting : null} />
+      )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }} role="list" aria-label="Initiative order">
         {!all.length && <div style={{ color: 'var(--text-dim)' }}>{isGm ? 'Add characters and monsters below.' : 'Nobody in the order yet.'}</div>}
@@ -287,7 +294,10 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
                 </div>
               )}
               {isGm && block && openBlock === c.id && (
-                <StatBlock m={block} who={plainText(c.name)} roll={(expression, label) => roll({ expression, label, visibility: gmRollVisibility })} />
+                <StatBlock m={block} who={plainText(c.name)} roll={(expression, label, kind) => roll({
+                  expression, visibility: gmRollVisibility,
+                  ...(kind && targeting?.encounter?.id === encounterId ? targeting.aim(kind, label) : { label }),
+                })} />
               )}
             </div>
           );
@@ -309,6 +319,96 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
           <button type="button" onClick={removeEncounter} style={{ ...btn(), color: 'var(--accent-orange)' }}>Delete</button>
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * Targeted rolls, on a GM's device (v2.172.0). Attack and damage rolls aimed
+ * at someone in this encounter carry its ref; this device, which alone holds
+ * monsters' AC and hit points, shows each attack against the target's AC
+ * (a character's from their sheet) and offers each damage roll to apply, as
+ * damage or as healing (a healing spell uses the same button). An applied
+ * roll is recorded in the GMs' half, so it's applied once. "Say" posts the
+ * outcome to the wave: what players learn is the GM's choice.
+ */
+const OUTCOME = {
+  hit: { word: 'HIT', color: 'var(--accent-green)', say: (a, t) => `🎯 ${a} hits ${t}.` },
+  crit: { word: 'CRITICAL', color: 'var(--accent-green)', say: (a, t) => `🎯 ${a} lands a critical hit on ${t}!` },
+  miss: { word: 'MISS', color: 'var(--accent-orange)', say: (a, t) => `🎯 ${a} misses ${t}.` },
+  fumble: { word: 'MISS (natural 1)', color: 'var(--accent-orange)', say: (a, t) => `🎯 ${a} misses ${t}.` },
+};
+const ATTACKS_SHOWN = 8;
+
+function Attacks({ wave, table, encounterId, e, g, all, sheets, names, stat, setHp, nowGm, fetchAPI, e2ee, showToast, onShare, targeting }) {
+  const [rolls, setRolls] = useState([]);
+  const [busy, setBusy] = useState(null);
+  const load = useCallback(async () => {
+    try {
+      const lists = await Promise.all(targetRefPrefixes(encounterId).map(p =>
+        fetchAPI(`/waves/${encodeURIComponent(wave.id)}/rolls?ref=${encodeURIComponent(p)}&limit=${ATTACKS_SHOWN}`)));
+      setRolls(lists.flatMap(l => l.rolls || []).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, ATTACKS_SHOWN));
+    } catch { /* tried again on the next roll */ }
+  }, [fetchAPI, wave.id, encounterId]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => onTableRoll(({ waveId, ref }) => { if (waveId === wave.id && parseTargetRef(ref, encounterId)) load(); }), [wave.id, encounterId, load]);
+
+  const applied = new Set(g?.applied || []);
+  const sheetOf = (c) => (c?.sheetId && sheets[c.sheetId]?.data && isDnd5e(sheets[c.sheetId].data.system) ? sheets[c.sheetId].data : null);
+  const acOf = (c) => { const st = stat(c.id); if (st?.ac != null && st.ac !== '') return Number(st.ac); const sh = sheetOf(c); return sh ? derive(sh).armorClass.value : null; };
+  const canApply = (c) => !!g && (!!stat(c.id) || !!sheetOf(c));
+  const apply = async (r, c, sign) => {
+    setBusy(r.id);
+    try {
+      const n = sign * (Number(r.total) || 0);
+      if (stat(c.id)) setHp(c, n);
+      else await updateSheet(fetchAPI, e2ee, wave, c.sheetId, (s) => applyHp(s, n));
+      nowGm(d => { d.applied = [...(d.applied || []), r.id].slice(-200); });
+    } catch (err) { showToast?.(err.message || 'Could not apply it', 'error'); }
+    finally { setBusy(null); }
+  };
+
+  const nameOf = (c) => plainText(c?.name || '') || 'someone';
+  return (
+    <div style={{ ...box, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+      <div style={{ ...labelStyle, margin: 0 }}>🎯 ATTACKS</div>
+      {targeting && (
+        <>
+          <div style={{ color: 'var(--text-dim)', fontSize: '0.7rem' }}>Your stat-block rolls go at:</div>
+          <TargetBar targeting={targeting} />
+        </>
+      )}
+      {!rolls.length && <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>No aimed rolls yet. Players pick a target on their sheet or tap a token on the map; their attack and damage rolls show here.</div>}
+      {rolls.map(r => {
+        const ref = parseTargetRef(r.ref, encounterId);
+        const t = ref && all.find(c => c.id === ref.combatantId);
+        const a = attackerOf(r, e, table?.gms || []);
+        const who = a ? nameOf(a) : (names?.[r.rollerId] || 'Someone');
+        if (!t) return null;
+        if (ref.kind === 'attack') {
+          const ac = acOf(t);
+          const o = OUTCOME[attackOutcome(r, ac)];
+          return (
+            <div key={r.id} style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }} data-aimed="attack">
+              <span style={{ flex: 1, minWidth: '10em' }}>{who} → {nameOf(t)}: <strong>{r.total}</strong>{ac != null ? <span style={{ color: 'var(--text-dim)' }}> vs AC {ac}</span> : <span style={{ color: 'var(--text-dim)' }}> (no AC known)</span>}</span>
+              {o && <span style={{ color: o.color, fontWeight: 700 }}>{o.word}</span>}
+              {o && onShare && <button type="button" onClick={() => onShare(o.say(who, nameOf(t)))} style={{ ...btn(), minHeight: '28px', padding: '2px 8px' }}>Say</button>}
+            </div>
+          );
+        }
+        const done = applied.has(r.id);
+        return (
+          <div key={r.id} style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }} data-aimed="damage">
+            <span style={{ flex: 1, minWidth: '10em' }}>{who} → {nameOf(t)}: <strong>{r.total}</strong></span>
+            {done ? <span style={{ color: 'var(--text-dim)' }}>✓ applied</span> : canApply(t) ? (
+              <>
+                <button type="button" disabled={busy === r.id} onClick={() => apply(r, t, -1)} style={{ ...btn(), minHeight: '28px', padding: '2px 8px', color: 'var(--accent-orange)' }}>Apply as damage</button>
+                <button type="button" disabled={busy === r.id} onClick={() => apply(r, t, 1)} style={{ ...btn(), minHeight: '28px', padding: '2px 8px', color: 'var(--accent-green)' }}>as healing</button>
+              </>
+            ) : <span style={{ color: 'var(--text-dim)', fontSize: '0.7rem' }}>no hit points to change</span>}
+          </div>
+        );
+      })}
     </div>
   );
 }

@@ -155,8 +155,8 @@ export function StatBlock({ m, roll, who }) {
               <b style={{ color: 'var(--text-primary)' }}>{a.name}.</b> <span style={{ whiteSpace: 'pre-wrap', color: 'var(--text-secondary)' }}>{a.text}</span>
               {roll && (a.attack != null && a.attack !== '' || a.damage) && (
                 <span style={{ display: 'inline-flex', gap: '4px', marginLeft: '6px', flexWrap: 'wrap' }}>
-                  {a.attack != null && a.attack !== '' && <button type="button" onClick={() => roll(`1d20${Number(a.attack) ? signed(Number(a.attack)) : ''}`, `${name}: ${a.name} (to hit)`)} style={rollBtn}>Hit {signed(Number(a.attack) || 0)}</button>}
-                  {a.damage && <button type="button" onClick={() => roll(a.damage, `${name}: ${a.name} (damage)`)} style={rollBtn}>{a.damage}</button>}
+                  {a.attack != null && a.attack !== '' && <button type="button" onClick={() => roll(`1d20${Number(a.attack) ? signed(Number(a.attack)) : ''}`, `${name}: ${a.name} (to hit)`, 'attack')} style={rollBtn}>Hit {signed(Number(a.attack) || 0)}</button>}
+                  {a.damage && <button type="button" onClick={() => roll(a.damage, `${name}: ${a.name} (damage)`, 'damage')} style={rollBtn}>{a.damage}</button>}
                 </span>
               )}
             </div>

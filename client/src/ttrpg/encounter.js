@@ -89,3 +89,48 @@ export function applyInitiativeRolls(e, rolls, encounterId) {
   }
   return filled;
 }
+
+// ---- Targeting (v2.172.0) ----
+//
+// An attack or damage roll aimed at someone in a running encounter carries
+// a ref naming the encounter and the target: `hit:<encounter>:<combatant>`
+// or `dmg:<encounter>:<combatant>`. The server stores and announces it like
+// an initiative roll; the GM's device, which alone holds monsters' AC and hit
+// points, works out hit or miss and offers to apply the damage.
+
+export const targetRef = (kind, encounterId, combatantId) => `${kind === 'attack' ? 'hit' : 'dmg'}:${encounterId}:${combatantId}`;
+export const targetRefPrefixes = (encounterId) => [`hit:${encounterId}:`, `dmg:${encounterId}:`];
+
+/** { kind: 'attack' | 'damage', encounterId, combatantId }, or null if the ref isn't a target (for this encounter). */
+export function parseTargetRef(ref, encounterId = null) {
+  const m = /^(hit|dmg):([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(typeof ref === 'string' ? ref : '');
+  if (!m || (encounterId && m[2] !== encounterId)) return null;
+  return { kind: m[1] === 'hit' ? 'attack' : 'damage', encounterId: m[2], combatantId: m[3] };
+}
+
+/**
+ * 5e: an attack hits if its total meets the AC. A natural 20 always hits
+ * (a critical) and a natural 1 always misses, whatever the AC. Null when it
+ * can't be told: a roll the viewer can't see, or no AC known.
+ */
+export function attackOutcome(roll, ac) {
+  if (!roll || roll.hidden || roll.total == null) return null;
+  if (roll.crit === 'success') return 'crit';
+  if (roll.crit === 'failure') return 'fumble';
+  if (ac == null || ac === '' || !Number.isFinite(Number(ac))) return null;
+  return roll.total >= Number(ac) ? 'hit' : 'miss';
+}
+
+/**
+ * Who made a targeted roll: the roller's own combatant (the one whose turn it
+ * is, if they have several), or for a GM, whoever's turn it is (their
+ * monster). Null if neither.
+ */
+export function attackerOf(roll, encounter, gms = []) {
+  const list = encounter?.combatants || [];
+  const mine = list.filter(c => c.ownerId && c.ownerId === roll?.rollerId);
+  if (mine.length) return mine.find(c => c.id === encounter.turn) || mine[0];
+  if (gms.includes(roll?.rollerId)) return list.find(c => c.id === encounter.turn) || null;
+  return null;
+}
+

@@ -360,3 +360,31 @@ test('the order of attack on the map: places, now and next, the fallen skipped (
   assert.deepEqual(m.turnOrder(null), []);
 });
 
+test('targeting: refs, hit or miss against AC, naturals, and who attacked (v2.172.0)', async () => {
+  const e = await import('../client/src/ttrpg/encounter.js');
+  const enc = 'doc-0b0e8c1e-8a3c-4f53-9a51-3f1e2a7c9d10';
+  const ref = e.targetRef('attack', enc, 'a1b2c3d4');
+  assert.equal(ref, `hit:${enc}:a1b2c3d4`);
+  assert.ok(ref.length <= 100 && /^[A-Za-z0-9:_-]+$/.test(ref), 'fits the server\'s ref rule');
+  assert.deepEqual(e.parseTargetRef(ref, enc), { kind: 'attack', encounterId: enc, combatantId: 'a1b2c3d4' });
+  assert.equal(e.parseTargetRef(e.targetRef('damage', enc, 'x'), enc).kind, 'damage');
+  assert.equal(e.parseTargetRef(ref, 'doc-other'), null);
+  assert.equal(e.parseTargetRef(`enc:${enc}:a1b2c3d4`), null); // an initiative roll isn't a target
+  assert.equal(e.parseTargetRef(null), null);
+
+  assert.equal(e.attackOutcome({ total: 15 }, 15), 'hit');
+  assert.equal(e.attackOutcome({ total: 14 }, 15), 'miss');
+  assert.equal(e.attackOutcome({ total: 4, crit: 'success' }, 25), 'crit');
+  assert.equal(e.attackOutcome({ total: 30, crit: 'failure' }, 10), 'fumble');
+  assert.equal(e.attackOutcome({ total: 15 }, null), null);
+  assert.equal(e.attackOutcome({ hidden: true, total: null }, 10), null);
+
+  const encounter = { turn: 'gob', combatants: [
+    { id: 'kay', ownerId: 'zoe' }, { id: 'kay2', ownerId: 'zoe' }, { id: 'gob', kind: 'monster' },
+  ] };
+  assert.equal(e.attackerOf({ rollerId: 'zoe' }, encounter).id, 'kay');
+  assert.equal(e.attackerOf({ rollerId: 'zoe' }, { ...encounter, turn: 'kay2' }).id, 'kay2');
+  assert.equal(e.attackerOf({ rollerId: 'mal' }, encounter, ['mal']).id, 'gob');
+  assert.equal(e.attackerOf({ rollerId: 'bob' }, encounter, ['mal']), null);
+});
+

@@ -1,4 +1,6 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSealedDoc } from './sealedDoc.js';
+import { currentEncounter } from '../ttrpg/map.js';
 
 /**
  * The GM's documents (v2.160.0, docs/ttrpg/README.md phase 3): encounters,
@@ -122,3 +124,22 @@ export async function updateTableDoc(fetchAPI, e2ee, wave, doc, mutate, { audien
   }
   throw new Error('It kept changing; try again');
 }
+
+/**
+ * The encounter running at a table (v2.172.0): the table's half of the one
+ * the GM touched last, kept current. { id, data } or null. Used for targeting.
+ */
+export function useRunningEncounter({ fetchAPI, e2ee, wave }) {
+  const [running, setRunning] = useState(null);
+  const e2eeRef = useRef(e2ee); e2eeRef.current = e2ee;
+  const load = useCallback(async () => {
+    try {
+      const doc = currentEncounter(await listTableDocs(fetchAPI, e2eeRef.current, wave.id, 'encounter'));
+      setRunning(doc?.body ? { id: doc.id, data: doc.body } : null);
+    } catch { /* keep */ }
+  }, [fetchAPI, wave.id, e2ee?.isUnlocked]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => onTableDocUpdated(({ waveId, kind }) => { if (waveId === wave.id && kind === 'encounter') load(); }), [wave.id, load]);
+  return running;
+}
+

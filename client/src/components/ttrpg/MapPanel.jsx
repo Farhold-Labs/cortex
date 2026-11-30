@@ -19,7 +19,7 @@ import { btn, labelStyle, inputStyle, box } from './sheetUi.jsx';
 
 const small = { ...btn(), minHeight: '28px', padding: '2px 8px' };
 
-export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight }) {
+export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, targeting }) {
   const [maps, setMaps] = useState(null);
   const [openId, setOpenId] = useState(null);
   const [uploading, setUploading] = useState(false);
@@ -55,7 +55,7 @@ export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   if (openId) {
     return (
       <MapView key={openId} mapId={openId} wave={wave} table={table} isGm={isGm} names={names} currentUser={currentUser}
-        fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast} mapHeight={mapHeight} onBack={() => { setOpenId(null); load(); }} />
+        fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast} mapHeight={mapHeight} targeting={targeting} onBack={() => { setOpenId(null); load(); }} />
     );
   }
   const visible = (maps || []).slice().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -83,7 +83,7 @@ export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   );
 }
 
-function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, onBack }) {
+function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, targeting, onBack }) {
   const [mapDoc, setMapDoc] = useState(null); // the stored doc
   const [map, setMap] = useState(null);       // its data
   const [tokens, setTokens] = useState([]);   // [{ doc, data }]
@@ -215,6 +215,13 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
       <MapCanvas map={map} tokens={tokens} isGm={isGm} me={currentUser?.id} tool={isGm ? tool : (tool === 'measure' ? 'measure' : 'move')} isMobile={isMobile} height={mapHeight}
         statusOf={(t) => { const st = tokenStatus(t.data, encounter, sheetData); return { ...st, place: st.combatant ? placeOf[st.combatant.id] : null }; }}
         focus={focus}
+        targetTokenId={targeting?.target ? tokenFor(targeting.target)?.doc.id || null : null}
+        onTapToken={targeting ? (t) => {
+          // Tapping a token aims at it (v2.172.0); tapping the target again lets go.
+          const c = tokenStatus(t.data, encounter, sheetData).combatant;
+          if (!c) return;
+          targeting.setTarget(targeting.target?.id === c.id ? null : c.id);
+        } : undefined}
         onMoveToken={moveToken}
         onFogPaint={(cells, reveal) => saveMap(m => { m.fog = { ...(m.fog || {}), revealed: paintFog(m.fog?.revealed, cells, reveal) }; })} />
 
@@ -375,7 +382,7 @@ function TokenList({ tokens, isGm, me, names, wave, fetchAPI, e2ee, showToast, r
  * move is dragged and snaps to the grid when let go; the GM's Reveal and Hide
  * tools paint fog.
  */
-function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
+function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, targetTokenId, onTapToken, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
   const [measure, setMeasure] = useState(null); // { from, to } in picture pixels; shown until the next one
   const boxRef = useRef(null);
   const [view, setView] = useState(null); // { x, y, z }
@@ -443,13 +450,14 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, onMov
     } else if (tool === 'move' && t && canMove(t)) {
       setDrag({ token: t, px: p.x, py: p.y, from: { x: t.data.x, y: t.data.y } });
       gesture.current = { kind: 'token' };
+      gesture.current.tap = { token: t, x: e.clientX, y: e.clientY };
     } else if (tool !== 'move' && isGm) {
       const c = cellAt(p.x, p.y, grid);
       // A drag reveals (or hides) the rectangle of squares from where it began.
       setPaint({ start: c, cells: new Map([[cellKey(c.x, c.y), c]]), reveal: tool === 'reveal' });
       gesture.current = { kind: 'paint' };
     } else {
-      gesture.current = { kind: 'pan', x: e.clientX, y: e.clientY };
+      gesture.current = { kind: 'pan', x: e.clientX, y: e.clientY, tap: tool === 'move' && t ? { token: t, x: e.clientX, y: e.clientY } : null };
     }
   };
   const onPointerMove = (e) => {
@@ -488,6 +496,8 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, onMov
   const onPointerUp = (e) => {
     pointers.current.delete(e.pointerId);
     const g = gesture.current;
+    // A token touched and let go without moving is a tap: it's the target (v2.172.0).
+    if (g?.tap?.token && onTapToken && pointers.current.size === 0 && Math.hypot(e.clientX - g.tap.x, e.clientY - g.tap.y) < 8) onTapToken(g.tap.token);
     if (g?.kind === 'token' && drag) {
       const to = snapToken(drag.px, drag.py, drag.token.data.size, grid);
       if (to.x !== drag.from.x || to.y !== drag.from.y) onMoveToken(drag.token, to.x, to.y);
@@ -546,6 +556,13 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, onMov
                     <circle cx={cx} cy={cy} r={r * 1.22} fill="none" stroke="#0ead69" strokeWidth={Math.max(3, size / 12)} data-turn="1">
                       <animate attributeName="stroke-opacity" values="1;0.35;1" dur="1.6s" repeatCount="indefinite" />
                     </circle>
+                  )}
+                  {targetTokenId === t.doc.id && (
+                    // The target: a red crosshair.
+                    <g pointerEvents="none" data-target="1" stroke="#e4572e" strokeWidth={Math.max(2.5, size / 14)} fill="none">
+                      <circle cx={cx} cy={cy} r={r * 1.32} strokeDasharray={`${r * 0.5} ${r * 0.3}`} />
+                      <path d={`M ${cx - r * 1.65} ${cy} L ${cx - r * 1.1} ${cy} M ${cx + r * 1.1} ${cy} L ${cx + r * 1.65} ${cy} M ${cx} ${cy - r * 1.65} L ${cx} ${cy - r * 1.1} M ${cx} ${cy + r * 1.1} L ${cx} ${cy + r * 1.65}`} strokeLinecap="round" />
+                    </g>
                   )}
                   {flash === t.doc.id && <circle cx={cx} cy={cy} r={r * 1.45} fill="none" stroke="#ffd23f" strokeWidth={Math.max(3, size / 12)} data-focus="1" pointerEvents="none" />}
                   {st.status === 'bloodied' && <circle cx={cx} cy={cy} r={r * 1.08} fill="none" stroke="#c1121f" strokeWidth={Math.max(2, size / 16)} data-status="bloodied" />}
