@@ -243,7 +243,14 @@ The instance operator (whoever runs the server) can see:
   the GMs' key). The fog is drawn on players' screens: a player who looks
   at the picture itself sees all of it. A
   roll can record what it was for in a short code (an encounter's initiative,
-  `enc:<id>:<id>`), never in words. "It's your turn" notifications are stored
+  `enc:<id>:<id>`; since v2.172.0 an attack or damage roll aimed at someone,
+  `hit:<id>:<id>` or `dmg:<id>:<id>`, naming the encounter and the target by
+  their random ids), never in words. So the server knows that a roll was
+  aimed, and at which entry in which encounter, but not at whom by name.
+  Since v2.173.0 a GM can leave **loot** after an encounter: a pile anyone
+  at the table may take from, encrypted like the rest of the table, which
+  records who took what. Experience given is written into the characters'
+  sheets. "It's your turn" notifications are stored
   like other notifications.
 
 ---

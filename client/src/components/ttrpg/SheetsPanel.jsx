@@ -54,12 +54,12 @@ export function Frame({ isMobile, onClose, title, left, right, children, label =
  * The sheets tab: the list, or one sheet open. Which one is open belongs to
  * the table panel, which remembers it for the wave.
  */
-export function SheetsTab({ wave, table, names, currentUser, fetchAPI, e2ee, isMobile, showToast, onRoll, openId, setOpenId }) {
+export function SheetsTab({ wave, table, names, currentUser, fetchAPI, e2ee, isMobile, showToast, onRoll, openId, setOpenId, targeting }) {
   if (openId) {
     return (
       <OpenSheet
         key={openId} sheetId={openId} wave={wave} table={table} names={names || {}} fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile}
-        showToast={showToast} onRoll={onRoll} onBack={() => setOpenId(null)} currentUser={currentUser}
+        showToast={showToast} onRoll={onRoll} onBack={() => setOpenId(null)} currentUser={currentUser} targeting={targeting}
       />
     );
   }
@@ -201,7 +201,7 @@ function NewSheet({ table, wave, names, currentUser, fetchAPI, e2ee, showToast, 
   );
 }
 
-function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, showToast, onRoll, onBack, currentUser }) {
+function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, showToast, onRoll, onBack, currentUser, targeting }) {
   const { meta, data, error, saving, change } = useSheet({ fetchAPI, e2ee, wave, sheetId });
   const [menu, setMenu] = useState(false);
   const [giving, setGiving] = useState(null); // the person picked in "Give to a player"
@@ -210,15 +210,17 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
   const lastTimer = useRef(null);
   useEffect(() => () => clearTimeout(lastTimer.current), []);
 
-  const roll = useCallback(async (expression, label) => {
-    const r = await onRoll({ expression, label });
+  // An attack or damage roll goes at the target, if one is chosen (v2.172.0).
+  const roll = useCallback(async (expression, label, kind) => {
+    const aimed = kind && targeting ? targeting.aim(kind, label, sheetId) : { label };
+    const r = await onRoll({ expression, ...aimed });
     if (r) {
-      setLast({ label, roll: r });
+      setLast({ label: aimed.label, roll: r });
       clearTimeout(lastTimer.current);
       lastTimer.current = setTimeout(() => setLast(null), 8000);
     }
     return r;
-  }, [onRoll]);
+  }, [onRoll, targeting, sheetId]);
 
   const exportJson = () => {
     const blob = new Blob([JSON.stringify({ format: 'cortex-sheet', version: 1, system: meta.system, sheet: data }, null, 2)], { type: 'application/json' });
@@ -290,6 +292,7 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
       {error === 'locked' && <div style={{ color: 'var(--text-dim)' }}>🔒 Unlock encryption to read this sheet.</div>}
       {error && error !== 'locked' && <div style={{ color: 'var(--accent-orange)', marginBottom: '8px' }}>{error}</div>}
       {!data && !error && <div style={{ color: 'var(--text-dim)' }}>Loading…</div>}
+      {data && isDnd5e(meta.system) && targeting?.encounter && <TargetBar targeting={targeting} />}
       {data && isDnd5e(meta.system) && <Dnd5eSheet data={data} canEdit={meta.canEdit} change={change} roll={roll} isMobile={isMobile} />}
       {data && meta.system === 'generic' && <GenericSheet data={data} canEdit={meta.canEdit} change={change} roll={roll} showToast={showToast} />}
       {last && (
@@ -299,6 +302,27 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
         </div>
       )}
     </>
+  );
+}
+
+/**
+ * What the sheet's attacks and damage are aimed at (v2.172.0): anyone in the
+ * running encounter. Also chosen by tapping a token on the map. The GM's
+ * device works out hit or miss; nothing here knows a monster's AC.
+ */
+export function TargetBar({ targeting }) {
+  const { encounter, target, setTarget } = targeting;
+  const list = encounter?.data?.combatants || [];
+  return (
+    <div style={{ display: 'flex', gap: '6px', alignItems: 'center', marginBottom: '8px' }}>
+      <span aria-hidden="true" style={{ color: target ? '#e4572e' : 'var(--text-dim)' }}>🎯</span>
+      <select aria-label="Target" value={target?.id || ''} onChange={(e) => setTarget(e.target.value || null)}
+        style={{ ...inputStyle, flex: 1, borderColor: target ? '#e4572e' : undefined }}>
+        <option value="">No target: rolls aren't aimed</option>
+        {list.map(c => <option key={c.id} value={c.id}>{plainText(c.name || '')}{c.status === 'down' ? ' (Down)' : ''}</option>)}
+      </select>
+      {target && <button type="button" onClick={() => setTarget(null)} aria-label="No target" style={{ ...btn(), padding: '4px 10px' }}>✕</button>}
+    </div>
   );
 }
 

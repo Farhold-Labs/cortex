@@ -316,6 +316,27 @@ test('the GM tools against a disposable server', { timeout: 60000 }, async (t) =
       assert.equal((await call('ann', 'DELETE', url(waves.table, annToken))).status, 200);
     });
 
+    await t.test('loot (v2.173.0): the GM makes a pile, anyone at the table takes from it, version-checked; only GMs remove or hide one', async () => {
+      const pile = docId();
+      assert.equal((await call('ann', 'POST', url(waves.table), { id: pile, kind: 'loot', ...plain({ items: [] }) })).status, 403, 'a player can\'t make a pile');
+      assert.equal((await call('gm', 'POST', url(waves.table), { id: docId(), kind: 'loot', audience: 'gm', ...gmSealed(2) })).status, 400, 'a pile is for the table');
+      let r = await call('gm', 'POST', url(waves.table), { id: pile, kind: 'loot', ...plain({ items: [{ id: 'a', name: 'Shortsword', qty: 1 }] }) });
+      assert.equal(r.status, 201); assert.equal(r.body.doc.audience, 'table');
+      r = await call('ann', 'GET', url(waves.table, pile));
+      assert.equal(r.status, 200); assert.equal(r.body.doc.canEdit, true);
+      // Two take at once: the second is told someone was first.
+      assert.equal((await call('ann', 'PUT', url(waves.table, pile), { baseVersion: 1, ...plain({ items: [] }) })).status, 200);
+      r = await call('bob', 'PUT', url(waves.table, pile), { baseVersion: 1, ...plain({ items: [] }) });
+      assert.equal(r.status, 409); assert.equal(r.body.code, 'DOC_CONFLICT');
+      // A player can't hide it or remove it; nobody outside the wave touches it.
+      assert.equal((await call('ann', 'PUT', url(waves.table, pile), { baseVersion: 2, audience: 'gm', ...gmSealed(2) })).status, 403);
+      assert.equal((await call('ann', 'DELETE', url(waves.table, pile))).status, 403);
+      assert.equal((await call('outsider', 'PUT', url(waves.table, pile), { baseVersion: 2, ...plain({ items: [] }) })).status, 403);
+      // Taking from a pile opens nothing else: the encounter stays the GMs'.
+      assert.equal((await call('ann', 'PUT', url(waves.table, enc), { baseVersion: 1, ...plain({ name: 'Ours now' }) })).status, 403);
+      assert.equal((await call('gm', 'DELETE', url(waves.table, pile))).status, 200);
+    });
+
     await t.test('deleting: GMs only', async () => {
       assert.equal((await call('gm', 'DELETE', url(waves.table, enc))).status, 200);
       assert.equal((await call('gm', 'GET', url(waves.table, enc))).status, 404);
