@@ -19,7 +19,7 @@ import { btn, labelStyle, inputStyle, box } from './sheetUi.jsx';
 
 const small = { ...btn(), minHeight: '28px', padding: '2px 8px' };
 
-export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast }) {
+export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight }) {
   const [maps, setMaps] = useState(null);
   const [openId, setOpenId] = useState(null);
   const [uploading, setUploading] = useState(false);
@@ -55,7 +55,7 @@ export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   if (openId) {
     return (
       <MapView key={openId} mapId={openId} wave={wave} table={table} isGm={isGm} names={names} currentUser={currentUser}
-        fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast} onBack={() => { setOpenId(null); load(); }} />
+        fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast} mapHeight={mapHeight} onBack={() => { setOpenId(null); load(); }} />
     );
   }
   const visible = (maps || []).slice().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -83,7 +83,7 @@ export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   );
 }
 
-function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, onBack }) {
+function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, onBack }) {
   const [mapDoc, setMapDoc] = useState(null); // the stored doc
   const [map, setMap] = useState(null);       // its data
   const [tokens, setTokens] = useState([]);   // [{ doc, data }]
@@ -207,7 +207,7 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
           {(() => { const c = (encounter.combatants || []).find(x => x.id === encounter.turn); return c && encounter.round ? ` · ${plainText(c.name)}'s turn` : ''; })()}
         </div>
       )}
-      <MapCanvas map={map} tokens={tokens} isGm={isGm} me={currentUser?.id} tool={isGm ? tool : (tool === 'measure' ? 'measure' : 'move')} isMobile={isMobile}
+      <MapCanvas map={map} tokens={tokens} isGm={isGm} me={currentUser?.id} tool={isGm ? tool : (tool === 'measure' ? 'measure' : 'move')} isMobile={isMobile} height={mapHeight}
         statusOf={(t) => tokenStatus(t.data, encounter, sheetData)}
         onMoveToken={moveToken}
         onFogPaint={(cells, reveal) => saveMap(m => { m.fog = { ...(m.fog || {}), revealed: paintFog(m.fog?.revealed, cells, reveal) }; })} />
@@ -369,7 +369,7 @@ function TokenList({ tokens, isGm, me, names, wave, fetchAPI, e2ee, showToast, r
  * move is dragged and snaps to the grid when let go; the GM's Reveal and Hide
  * tools paint fog.
  */
-function MapCanvas({ map, tokens, isGm, me, tool, isMobile, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
+function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
   const [measure, setMeasure] = useState(null); // { from, to } in picture pixels; shown until the next one
   const boxRef = useRef(null);
   const [view, setView] = useState(null); // { x, y, z }
@@ -494,7 +494,7 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, onMoveToken, onFogPa
     <div
       ref={boxRef} role="application" aria-label="Map"
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}
-      style={{ position: 'relative', overflow: 'hidden', height: isMobile ? '58vh' : '62vh', background: '#111', touchAction: 'none', userSelect: 'none', cursor: tool === 'move' ? 'grab' : 'crosshair', border: '1px solid var(--border-secondary)' }}
+      style={{ position: 'relative', overflow: 'hidden', height: height || (isMobile ? '58vh' : '62vh'), background: '#111', touchAction: 'none', userSelect: 'none', cursor: tool === 'move' ? 'grab' : 'crosshair', border: '1px solid var(--border-secondary)' }}
     >
       {view && (
         <div style={{ position: 'absolute', left: 0, top: 0, width: W, height: H, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, transformOrigin: '0 0' }}>
