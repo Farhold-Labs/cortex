@@ -1,4 +1,5 @@
 import { useSealedDoc } from './sealedDoc.js';
+import { listTableDocs, updateTableDoc } from './tableDocs.js';
 
 /**
  * Character sheets (v2.159.0, docs/ttrpg/README.md phase 2).
@@ -44,6 +45,29 @@ export async function createSheet(fetchAPI, e2ee, wave, { system, visibility, da
 
 export async function deleteSheet(fetchAPI, waveId, sheetId) {
   await fetchAPI(`${base(waveId)}/${encodeURIComponent(sheetId)}`, { method: 'DELETE' });
+}
+
+/**
+ * A GM gives a sheet to someone at the table (v2.169.0). Its tokens go with
+ * it, so its player can move them; only this device can tell which tokens
+ * stand for the sheet in an encrypted wave, so it names them. Then the
+ * encounters that list the character are told whose turn it is to be told
+ * about. A token or encounter that can't be read is left as it was.
+ */
+export async function assignSheet(fetchAPI, e2ee, wave, sheetId, userId) {
+  const tokens = await listTableDocs(fetchAPI, e2ee, wave.id, 'token').catch(() => []);
+  const tokenIds = tokens.filter(d => d.body?.sheetId === sheetId).map(d => d.id);
+  const { sheet } = await fetchAPI(`${base(wave.id)}/${encodeURIComponent(sheetId)}/owner`, { method: 'POST', body: { userId, tokenIds } });
+  const encounters = await listTableDocs(fetchAPI, e2ee, wave.id, 'encounter').catch(() => []);
+  for (const doc of encounters) {
+    if (!(doc.body?.combatants || []).some(c => c.sheetId === sheetId && c.ownerId !== userId)) continue;
+    try {
+      await updateTableDoc(fetchAPI, e2ee, wave, doc, (e) => {
+        for (const c of e.combatants || []) if (c.sheetId === sheetId) c.ownerId = userId;
+      });
+    } catch { /* the sheet is theirs; the encounter shows the old name until a GM edits it */ }
+  }
+  return sheet;
 }
 
 /** Only the id comes over the socket; the sheet is read again. */

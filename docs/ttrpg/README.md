@@ -129,6 +129,14 @@ As planned:
 - Sheets travel like pings: encrypted, under the wave key the remote player already holds.
 - Visibility applies on every server: a copy receives a hidden result only for its own GMs and roller.
 
+### One table panel — v2.169.0
+
+The sheets and the GM screen were two panels, and each opened at its start, so a player going between the map and their sheet took three or four taps every round. They are now one panel (`client/src/components/ttrpg/TablePanel.jsx`) with a tab each: Character (Sheets for GMs), Encounter, Map, Handouts (GMs: Monsters, Notes). A tab stays mounted once visited, so it keeps its place; the last tab and the open sheet are remembered on the device per person and wave. A 🎲 in the wave's title bar opens it, shown only in a table wave.
+
+Also in v2.169.0: **a GM gives a sheet to a player** (the sheet's ⋮ menu, or WHO PLAYS IT when making one). Its tokens go with it (`tokenIds`, named by the GM's device) and so do the encounters listing it, so the player moves it and gets the turn notice. `POST /api/waves/:id/sheets/:sheetId/owner`, GMs only.
+
+Not yet: the map and the sheet on screen together (a sheet beside the map on a wide screen, a compact sheet in a drawer over the map on a phone), the GM bringing everyone to the map, and targeting in encounters.
+
 ### Phase 5: maps — built in v2.166.0
 
 As built: a **Map** tab on the GM screen (and on the players' screen).

@@ -28191,6 +28191,44 @@ app.put('/api/waves/:id/sheets/:sheetId', authenticateToken, sheetLimiter, (req,
   res.json({ sheet: sheetView(updated, req.user.userId, t.table) });
 });
 
+// A GM gives a sheet to someone at the table (v2.169.0): a GM makes the
+// character and hands it to its player. The tokens standing for it go with
+// it (`tokenIds`, named by the GM's device, which alone can read which
+// sheet a token stands for in an encrypted wave); GMs may already set any
+// token's owner. The sheet is sealed to the wave and its id, never to its
+// owner, so nothing is sealed again.
+const SHEET_ASSIGN_MAX_TOKENS = 50;
+app.post('/api/waves/:id/sheets/:sheetId/owner', authenticateToken, sheetLimiter, (req, res) => {
+  const t = sheetTable(req, res);
+  if (!t || !requireGm(t, req, res)) return;
+  const sheet = db.getCharacterSheet(t.wave.id, req.params.sheetId);
+  if (!sheet) return res.status(404).json({ error: 'Sheet not found' });
+  const userId = req.body.userId;
+  if (typeof userId !== 'string' || !db.findUserById(userId) || !canAccessWaveFromCache(t.wave.id, userId)) {
+    return res.status(400).json({ error: 'That person isn\'t at this table', code: 'NOT_AT_TABLE' });
+  }
+  const tokenIds = req.body.tokenIds == null ? [] : req.body.tokenIds;
+  if (!Array.isArray(tokenIds) || tokenIds.length > SHEET_ASSIGN_MAX_TOKENS || tokenIds.some(id => typeof id !== 'string')) {
+    return res.status(400).json({ error: 'tokenIds must be a list of tokens', code: 'INVALID_SHEET' });
+  }
+  const tokens = [...new Set(tokenIds)].map(id => db.getTableDoc(t.wave.id, id));
+  if (tokens.some(d => !d || d.kind !== 'token')) return res.status(400).json({ error: 'That isn\'t a token at this table', code: 'INVALID_SHEET' });
+  if (userId === sheet.ownerId && tokens.every(d => d.ownerId === userId)) return res.json({ sheet: sheetView(sheet, req.user.userId, t.table) });
+  if (userId !== sheet.ownerId && db.countCharacterSheets(t.wave.id, userId) >= SHEET_MAX_PER_PERSON) {
+    return res.status(409).json({ error: `They already have ${SHEET_MAX_PER_PERSON} sheets at this table`, code: 'SHEET_LIMIT' });
+  }
+  const updated = db.assignCharacterSheet(t.wave.id, sheet.id, userId, tokens.map(d => d.id), req.user.userId);
+  if (!updated) return res.status(404).json({ error: 'Sheet not found' });
+  // The one it was taken from is told too: a GM-only sheet leaves their list.
+  announceSheet(t.wave, t.table, sheet.id, sheet.ownerId, [sheet.visibility]);
+  announceSheet(t.wave, t.table, sheet.id, userId, [sheet.visibility]);
+  for (const d of tokens) {
+    const now = db.getTableDoc(t.wave.id, d.id);
+    if (now) announceTableDoc(t.wave, t.table, now, [now.audience]);
+  }
+  res.json({ sheet: sheetView(updated, req.user.userId, t.table) });
+});
+
 app.delete('/api/waves/:id/sheets/:sheetId', authenticateToken, (req, res) => {
   const t = sheetTable(req, res);
   if (!t) return;

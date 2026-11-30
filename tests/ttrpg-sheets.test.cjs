@@ -6,6 +6,8 @@
 // table unless it's for the GMs only. A write names the version it started
 // from. The read rule is a security control, so it has a counterfactual:
 // with sheetReadable stripped, a GM-only sheet reaches another player.
+// Giving a sheet to a player (v2.169.0) is for GMs only, with its own
+// counterfactual: without that check a player takes someone else's sheet.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -23,7 +25,7 @@ const plain = (data) => ({ data: JSON.stringify(data) });
 // Looks like what a device sends: base64 ciphertext and a 12-byte nonce.
 const sealed = () => ({ encrypted: true, data: Buffer.from(`ciphertext-${n++}-`.repeat(4)).toString('base64'), nonce: Buffer.alloc(12, 7).toString('base64'), keyVersion: 1 });
 
-async function startServer({ strip = false } = {}) {
+async function startServer({ strip = false, stripAssign = false } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-sheets-'));
   const serverDir = path.join(temp, 'server'); fs.mkdirSync(serverDir);
   for (const name of fs.readdirSync(path.join(root, 'server'))) {
@@ -39,6 +41,13 @@ async function startServer({ strip = false } = {}) {
     const marker = 'function sheetReadable(sheet, viewerId, table) {';
     assert.ok(src.includes(marker));
     fs.writeFileSync(serverFile, src.replace(marker, `${marker}\n  return true;`));
+  }
+  if (stripAssign) {
+    const src = fs.readFileSync(serverFile, 'utf8');
+    // Counterfactual: anyone at the table may give a sheet away.
+    const marker = "app.post('/api/waves/:id/sheets/:sheetId/owner', authenticateToken, sheetLimiter, (req, res) => {\n  const t = sheetTable(req, res);\n  if (!t || !requireGm(t, req, res)) return;";
+    assert.ok(src.includes(marker));
+    fs.writeFileSync(serverFile, src.replace(marker, marker.replace('if (!t || !requireGm(t, req, res)) return;', 'if (!t) return;')));
   }
   fs.appendFileSync(serverFile, "\nserver.on('listening', () => console.log('TTRPG_TEST_PORT=' + server.address().port));\n");
 
@@ -184,6 +193,53 @@ test('character sheets against a disposable server', { timeout: 60000 }, async (
       assert.equal(r.status, 409);
     });
 
+    await t.test('a GM gives a sheet to a player, with its tokens (v2.169.0)', async () => {
+      const npc = sheetId();
+      const docs = (id = '') => `/api/waves/${waves.table}/table-docs${id ? `/${id}` : ''}`;
+      const tok = `doc-${require('node:crypto').randomUUID()}`;
+      const note = `doc-${require('node:crypto').randomUUID()}`;
+      assert.equal((await call('gm', 'POST', url(waves.table), { id: npc, system: 'dnd5e-2024', visibility: 'gm', ...plain({ name: 'Kestrel' }) })).status, 201);
+      assert.equal((await call('gm', 'POST', docs(), { id: tok, kind: 'token', ...plain({ name: 'Kestrel', sheetId: npc, x: 1, y: 1 }) })).status, 201);
+      assert.equal((await call('gm', 'POST', docs(), { id: note, kind: 'encounter', ...plain({ name: 'Not a token' }) })).status, 201);
+      const give = (who, body) => call(who, 'POST', `${url(waves.table, npc)}/owner`, body);
+
+      // Before: ann can't read the GM-only sheet or move its token.
+      assert.equal((await call('ann', 'GET', url(waves.table, npc))).status, 404);
+      assert.equal((await call('ann', 'PUT', docs(tok), { baseVersion: 1, ...plain({ x: 3 }) })).status, 403);
+
+      let r = await give('ann', { userId: 'ann' });
+      assert.equal(r.status, 403); assert.equal(r.body.code, 'GM_ONLY');
+      r = await give('gm', { userId: 'outsider' });
+      assert.equal(r.status, 400); assert.equal(r.body.code, 'NOT_AT_TABLE');
+      assert.equal((await give('gm', { userId: 'nobody' })).status, 400);
+      r = await give('gm', { userId: 'bob' }); // bob has ten already
+      assert.equal(r.status, 409); assert.equal(r.body.code, 'SHEET_LIMIT');
+      assert.equal((await give('gm', { userId: 'ann', tokenIds: [note] })).status, 400);
+      assert.equal((await give('gm', { userId: 'ann', tokenIds: 'x' })).status, 400);
+      assert.equal((await call('gm', 'POST', `${url(waves.table, sheetId())}/owner`, { userId: 'ann' })).status, 404);
+
+      r = await give('gm', { userId: 'ann', tokenIds: [tok] });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      assert.equal(r.body.sheet.ownerId, 'ann'); assert.equal(r.body.sheet.version, 2); assert.equal(r.body.sheet.isOwner, false); assert.equal(r.body.sheet.canEdit, true);
+
+      // After: it's ann's. She reads it, writes it, chooses who sees it, moves its token.
+      r = await call('ann', 'GET', url(waves.table, npc));
+      assert.equal(r.status, 200); assert.equal(r.body.sheet.isOwner, true);
+      assert.equal(JSON.parse(r.body.sheet.data).name, 'Kestrel');
+      assert.equal((await call('gm', 'PUT', url(waves.table, npc), { baseVersion: 1, ...plain({ name: 'stale' }) })).status, 409);
+      r = await call('ann', 'PUT', url(waves.table, npc), { baseVersion: 2, visibility: 'table', ...plain({ name: 'Kestrel', hp: 9 }) });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      const tokNow = (await call('ann', 'GET', docs(tok))).body.doc;
+      assert.equal(tokNow.ownerId, 'ann');
+      assert.equal((await call('ann', 'PUT', docs(tok), { baseVersion: tokNow.version, ...plain({ name: 'Kestrel', sheetId: npc, x: 3, y: 1 }) })).status, 200);
+      // The GM can still change it, but no longer chooses who sees it.
+      assert.equal((await call('gm', 'PUT', url(waves.table, npc), { baseVersion: 3, visibility: 'gm', ...plain({}) })).body.code, 'SHEET_OWNER_ONLY');
+      // And give it back.
+      r = await give('gm', { userId: 'gm', tokenIds: [tok] });
+      assert.equal(r.status, 200); assert.equal(r.body.sheet.ownerId, 'gm');
+      assert.equal((await call('ann', 'PUT', url(waves.table, npc), { baseVersion: 4, ...plain({}) })).status, 403);
+    });
+
     await t.test('deleting: not another player, but its owner or a GM', async () => {
       assert.equal((await call('bob', 'DELETE', url(waves.table, shared))).status, 403);
       assert.equal((await call('gm', 'DELETE', url(waves.table, secret))).status, 200);
@@ -206,6 +262,22 @@ test('counterfactual: without the read check, a GM-only sheet reaches another pl
     const r = await call('bob', 'GET', `/api/waves/${waves.table}/sheets/${id}`);
     assert.equal(r.status, 200, 'the stripped server should leak the sheet');
     assert.equal(JSON.parse(r.body.sheet.data).name, 'Secret');
+  } finally {
+    s.stop();
+  }
+});
+
+test('counterfactual: without the GM check, a player takes someone else\'s sheet', { timeout: 60000 }, async () => {
+  const s = await startServer({ stripAssign: true });
+  const { call, waves } = s;
+  try {
+    assert.equal((await enableFeature(s)).status, 200);
+    assert.equal((await makeTable(s, 'gm', waves.table)).status, 200);
+    const id = sheetId();
+    assert.equal((await call('ann', 'POST', `/api/waves/${waves.table}/sheets`, { id, system: 'generic', ...plain({ name: 'Vex' }) })).status, 201);
+    const r = await call('bob', 'POST', `/api/waves/${waves.table}/sheets/${id}/owner`, { userId: 'bob' });
+    assert.equal(r.status, 200, 'the bug reappears without the check');
+    assert.equal(r.body.sheet.ownerId, 'bob');
   } finally {
     s.stop();
   }
