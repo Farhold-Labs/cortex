@@ -447,3 +447,25 @@ test('initiative from anywhere, experience, loot, and tokens found by name (v2.1
   assert.equal(m.tokenStatus({ name: 'Bat', combatantId: 'w1' }, running).combatant.id, 'w1', 'a live link wins');
   assert.equal(m.tokenStatus({ name: 'Bat', sheetId: 's9' }, running).combatant, null, 'a character\'s token goes by its sheet');
 });
+
+test('bringing everyone to a map: the newest fresh summons on a shown map, and the GM\'s view fitted (v2.174.0)', async () => {
+  const m = await import('../client/src/ttrpg/map.js');
+  const now = Date.parse('2026-11-30T20:00:00Z');
+  const at = (minutesAgo) => new Date(now - minutesAgo * 60000).toISOString();
+  const map = (id, audience, summon) => ({ id, audience, body: { name: id, summon } });
+  assert.equal(m.latestSummon([], now), null);
+  assert.equal(m.latestSummon([map('a', 'table', null)], now), null, 'never summoned');
+  const got = m.latestSummon([map('a', 'table', { at: at(30), by: 'mal' }), map('b', 'table', { at: at(5), by: 'mal', view: { cx: 1, cy: 2, w: 3, h: 4 } })], now);
+  assert.equal(got.mapId, 'b'); assert.deepEqual(got.summon.view, { cx: 1, cy: 2, w: 3, h: 4 });
+  assert.equal(m.latestSummon([map('a', 'gm', { at: at(1), by: 'mal' })], now), null, 'a hidden map brings nobody');
+  assert.equal(m.latestSummon([map('a', 'table', { at: at(4 * 60), by: 'mal' })], now), null, 'too old');
+  assert.equal(m.latestSummon([map('a', 'table', { at: at(-60), by: 'mal' })], now), null, 'from the future');
+  assert.equal(m.latestSummon([{ id: 'x', audience: 'table', body: null }], now), null, 'locked');
+  // The GM saw a 400×300 area centred on (500, 400); a 390×300 phone shows all of it.
+  const v = m.viewForArea({ cx: 500, cy: 400, w: 400, h: 300 }, 390, 300);
+  assert.ok(Math.abs(v.z - 0.975) < 1e-9);
+  assert.ok(Math.abs(v.x + 500 * v.z - 195) < 1e-9 && Math.abs(v.y + 400 * v.z - 150) < 1e-9, 'centred');
+  assert.ok(400 * v.z <= 390 && 300 * v.z <= 300, 'all of it shows');
+  // A GM's whole wide view on a phone: no smaller than the phone's own fit of the picture.
+  assert.equal(m.viewForArea({ cx: 700, cy: 500, w: 2000, h: 1000 }, 390, 600, 390 / 1400).z, 390 / 1400);
+});

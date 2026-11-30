@@ -250,7 +250,8 @@ The instance operator (whoever runs the server) can see:
   Since v2.173.0 a GM can leave **loot** after an encounter: a pile anyone
   at the table may take from, encrypted like the rest of the table, which
   records who took what. Experience given is written into the characters'
-  sheets. "It's your turn" notifications are stored
+  sheets. Since v2.174.0 a GM can bring everyone to a map: when, by whom
+  and the part of the map in view are stored in the map, encrypted like it. "It's your turn" notifications are stored
   like other notifications.
 
 ---

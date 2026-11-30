@@ -150,3 +150,37 @@ export function currentEncounter(encounters) {
   return (encounters || []).filter(e => e.body?.active)
     .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0] || null;
 }
+
+// ---- Bringing everyone to a map (v2.174.0) ----
+//
+// The GM's "Bring everyone here" writes `summon` into the map: { at, by, view },
+// view being the part of the picture the GM was looking at ({ cx, cy, w, h },
+// picture pixels). The map is the table's, so the summons reaches everyone the
+// way any change to it does, sealed like the rest of it in an encrypted wave.
+
+/** How long a summons still brings someone who opens the wave after it. */
+export const SUMMON_FRESH_MS = 3 * 60 * 60 * 1000;
+
+/** The newest summons on a map the table can see, still fresh: { mapId, name, summon } or null. */
+export function latestSummon(maps, now = Date.now()) {
+  let best = null;
+  for (const m of maps || []) {
+    const s = m?.body?.summon;
+    if (m.audience !== 'table' || !s?.at) continue;
+    const t = Date.parse(s.at);
+    if (!Number.isFinite(t) || now - t > SUMMON_FRESH_MS || t - now > 5 * 60 * 1000) continue;
+    if (!best || s.at > best.summon.at) best = { mapId: m.id, name: m.body.name || 'the map', summon: s };
+  }
+  return best;
+}
+
+/**
+ * The view (x, y, zoom) that shows a GM's area in a box this size, centred:
+ * all of it, but never smaller than `minZoom` (this screen's own fit of the
+ * picture), so a GM's wide desktop view doesn't shrink the map on a phone.
+ */
+export function viewForArea(area, boxWidth, boxHeight, minZoom = 0) {
+  const w = Math.max(1, Number(area?.w) || 1); const h = Math.max(1, Number(area?.h) || 1);
+  const z = Math.max(0.05, Math.min(8, Math.max(Number(minZoom) || 0, Math.min(boxWidth / w, boxHeight / h))));
+  return { z, x: boxWidth / 2 - (Number(area?.cx) || 0) * z, y: boxHeight / 2 - (Number(area?.cy) || 0) * z };
+}

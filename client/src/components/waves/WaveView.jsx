@@ -33,6 +33,8 @@ import { parseRollCommand, rollFallback } from '../../utils/diceCommand.js';
 import { rememberRoll } from '../../utils/rolls.js';
 import { DiceTray, TableSettingsModal, RollLogModal } from '../ttrpg/TtrpgModals.jsx';
 import TablePanel from '../ttrpg/TablePanel.jsx';
+import { listTableDocs, onTableDocUpdated } from '../../utils/tableDocs.js';
+import { latestSummon } from '../../ttrpg/map.js';
 import RulesPanel from '../ttrpg/SrdBrowser.jsx';
 import { plainText as plainTextOf } from '../../utils/plainText.js';
 import { useIsCongested } from '../../hooks/useNetworkStatus.js';
@@ -181,6 +183,31 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
     window.addEventListener('cortex:wave-table-updated', onChanged);
     return () => window.removeEventListener('cortex:wave-table-updated', onChanged);
   }, [wave?.id, loadTable]);
+  // Brought to a map by the GM (v2.174.0). A summons is in the map itself
+  // (see latestSummon). A live one brings every open tab; on opening the
+  // wave, one from the last few hours brings this device if it hasn't been
+  // brought by it already (remembered on the device).
+  const isTable = !!table;
+  const e2eeForSummon = useRef(e2ee); e2eeForSummon.current = e2ee;
+  const summonHandled = useRef('');
+  const checkSummon = useCallback(async (live) => {
+    if (!isTable || !wave?.id || !currentUser?.id) return;
+    try {
+      const s = latestSummon(await listTableDocs(fetchAPI, e2eeForSummon.current, wave.id, 'map'));
+      if (!s || s.summon.by === currentUser.id || summonHandled.current >= s.summon.at) return;
+      const key = `cortex-map-summon:${currentUser.id}:${wave.id}`;
+      let seen = ''; try { seen = localStorage.getItem(key) || ''; } catch { /* private mode */ }
+      summonHandled.current = s.summon.at;
+      if (!live && seen >= s.summon.at) return;
+      try { if (s.summon.at > seen) localStorage.setItem(key, s.summon.at); } catch { /* private mode */ }
+      setShowRules(false);
+      setTablePanel(p => ({ tab: 'map', mapId: s.mapId, view: s.summon.view || null, n: (p?.n || 0) + 1 }));
+      showToast?.(`📍 The GM brought everyone to ${plainText(s.name)}`, 'info');
+    } catch { /* tried again on the next change */ }
+  }, [isTable, wave?.id, currentUser?.id, fetchAPI, e2ee?.isUnlocked]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { summonHandled.current = ''; }, [wave?.id]);
+  useEffect(() => { checkSummon(false); }, [checkSummon]);
+  useEffect(() => onTableDocUpdated(({ waveId, kind }) => { if (waveId === wave?.id && kind === 'map') checkSummon(true); }), [wave?.id, checkSummon]);
   const [showMediaRecorder, setShowMediaRecorder] = useState(null); // 'audio' | 'video' | null (v2.7.0)
   const [uploadingMedia, setUploadingMedia] = useState(false); // Media upload in progress
   const [mediaUploadStatus, setMediaUploadStatus] = useState(''); // Status message during upload
