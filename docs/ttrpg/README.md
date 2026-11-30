@@ -137,6 +137,8 @@ Also in v2.169.0: **a GM gives a sheet to a player** (the sheet's ⋮ menu, or W
 
 **The sheet beside the map (v2.170.0):** on the Map tab the open sheet shows too: a column beside the map with room (1150 pixels, not a phone), else a drawer over the map's bottom that folds to the sheet's top (HP, Damage/Heal, AC, initiative) and opens to the whole sheet. 📜 in the header turns it on and off; on for players by default, off for GMs. It's the sheet pane moved, not a second copy.
 
+**The order of attack on the map (v2.171.0):** a strip above the map lists the running encounter's combatants in turn order (the encounter's list is the order) with places, initiative, NOW and NEXT, Bloodied and Down; tokens carry the same number; tapping someone centres the map on their token, offered only for tokens the viewer can see (`turnOrder()` in `client/src/ttrpg/map.js`). Down monsters get no number, as with Next turn.
+
 Not yet: the GM bringing everyone to the map, and targeting in encounters.
 
 ### Phase 5: maps — built in v2.166.0
