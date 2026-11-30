@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.171.0] - 2026-11-30
+
+The order of attack on the map. Web client only, no migration.
+
+### Added
+- **The turn order above the map.** When an encounter is running, a strip above the map shows everyone in the order they act, with:
+  - a number for each person's place, and their initiative;
+  - **NOW** (green) for whose turn it is and **NEXT** (amber) for who's after;
+  - Bloodied as a red dot, and Down crossed out.
+
+  It replaces the "Following …, round 1 · X's turn" line and scrolls itself so the current turn is in view. Your own characters are in amber.
+- **The same number on each token**, in a small badge at its top-left (green on the token whose turn it is). A Down monster loses its turn, so it has no number, the same rule as **Next turn**. A fallen character keeps theirs, for death saves.
+- **Tap someone in the strip to centre the map on their token**, with a yellow ring for a moment. Someone whose token you can't see isn't offered: a token under fog would otherwise give its square away.
+- Built only from the half of the encounter the table already reads, so combatants the GM hasn't revealed, and monster hit points, still don't show. The rule is `turnOrder()` in `client/src/ttrpg/map.js`, with tests.
+
+### Verified
+- **Headless only**, in dev's running encounter (round 1):
+  - **As zoe on a phone (390×844):** the strip read "1 Kaylee Frye 30 NEXT, 2 Goblin Warrior 1 8 NOW, Goblin Warrior 2 (Down, not on the map)", matching the tokens' badges, 1 and 2. That goblin's token is under fog for zoe, so it wasn't offered. Tapping Goblin Warrior 1 centred the map on it and ringed it.
+  - **As mal on desktop (1440×900):** the same order, and the fogged goblin could be centred.
+  - No console errors. All tests pass.
+- Not tried on a phone itself.
+
 ## [2.170.0] - 2026-11-30
 
 The map and your sheet together. Web client only, no migration.

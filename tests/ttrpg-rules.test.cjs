@@ -330,3 +330,33 @@ test('map tokens follow the encounter: whose turn, Bloodied and Down', async () 
   assert.equal(m.currentEncounter(list).id, 'c');
   assert.equal(m.currentEncounter([list[0]]), null);
 });
+
+test('the order of attack on the map: places, now and next, the fallen skipped (v2.171.0)', async () => {
+  const m = await import('../client/src/ttrpg/map.js');
+  const enc = {
+    active: true, round: 2, turn: 'c-gob',
+    combatants: [
+      { id: 'c-kay', name: 'Kaylee', kind: 'pc', sheetId: 'sheet-k', initiative: 19 },
+      { id: 'c-gob', name: 'Goblin', kind: 'monster', initiative: 15, status: 'bloodied' },
+      { id: 'c-orc', name: 'Orc', kind: 'monster', initiative: 12, status: 'down' },
+      { id: 'c-zoe', name: 'Zoe', kind: 'pc', initiative: 8 },
+    ],
+  };
+  const o = m.turnOrder(enc, { 'sheet-k': { hp: { current: 0, max: 10 } } });
+  assert.deepEqual(o.map(x => [x.combatant.id, x.place, x.now, x.next]), [
+    ['c-kay', 1, false, false], ['c-gob', 2, true, false], ['c-orc', null, false, false], ['c-zoe', 3, false, true],
+  ]);
+  // A character's state comes from their sheet when it can be read (Kaylee is at 0 HP), a monster's from the encounter.
+  assert.deepEqual(o.map(x => x.status), ['down', 'bloodied', 'down', null]);
+  // Wrapping round to the top; a fallen character still takes a turn (death saves).
+  enc.turn = 'c-zoe';
+  assert.equal(m.turnOrder(enc).find(x => x.next).combatant.id, 'c-kay');
+  // Before round 1: the order, but nobody's turn yet.
+  assert.ok(m.turnOrder({ ...enc, round: 0, turn: null }).every(x => !x.now && !x.next));
+  // Only one left standing: nobody is next.
+  assert.ok(!m.turnOrder({ active: true, round: 1, turn: 'a', combatants: [{ id: 'a', kind: 'pc' }, { id: 'b', kind: 'monster', status: 'down' }] }).some(x => x.next));
+  // No running encounter, no order.
+  assert.deepEqual(m.turnOrder({ ...enc, active: false }), []);
+  assert.deepEqual(m.turnOrder(null), []);
+});
+
