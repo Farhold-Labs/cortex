@@ -3223,7 +3223,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           names={Object.fromEntries((participants || []).map(p => [p.id, plainTextOf(p.name || p.handle || '')]))}
           request={tablePanel}
           onClose={() => setTablePanel(null)}
-          onSheetRoll={({ expression, label }) => handleSendMessage('', { roll: { expression, label } })}
+          onSheetRoll={({ expression, label, ref }) => handleSendMessage('', { roll: { expression, label, ...(ref ? { ref } : {}) } })}
           roll={({ expression, label, visibility, ref }) => handleSendMessage('', { roll: { expression, label, visibility, ref } })}
           rollQuiet={async ({ expression, visibility, ref }) => {
             try {

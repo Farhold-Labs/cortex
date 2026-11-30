@@ -70,6 +70,29 @@ export async function assignSheet(fetchAPI, e2ee, wave, sheetId, userId) {
   return sheet;
 }
 
+/**
+ * Change a sheet without holding it open (v2.172.0: the GM applies damage
+ * from a targeted roll). `mutate` is applied to the latest; if someone wrote
+ * first, to theirs. Returns the stored sheet.
+ */
+export async function updateSheet(fetchAPI, e2ee, wave, sheetId, mutate) {
+  let { sheet } = await fetchAPI(`${base(wave.id)}/${encodeURIComponent(sheetId)}`);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const data = await openSheet(e2ee, wave.id, sheet);
+    mutate(data);
+    try {
+      const res = await fetchAPI(`${base(wave.id)}/${encodeURIComponent(sheetId)}`, {
+        method: 'PUT', body: { baseVersion: sheet.version, ...(await seal(e2ee, wave, sheetId, data)) },
+      });
+      return res.sheet;
+    } catch (err) {
+      if (err.data?.code === 'SHEET_CONFLICT' && err.data.sheet) { sheet = err.data.sheet; continue; }
+      throw err;
+    }
+  }
+  throw new Error('It kept changing; try again');
+}
+
 /** Only the id comes over the socket; the sheet is read again. */
 export function onSheetUpdated(handler) {
   const listener = (e) => handler(e.detail || {});

@@ -8,7 +8,8 @@ import {
   tokenStatus, currentEncounter, turnOrder,
 } from '../../ttrpg/map.js';
 import { onSheetUpdated } from '../../utils/sheets.js';
-import { btn, labelStyle, inputStyle, box } from './sheetUi.jsx';
+import { btn, labelStyle, inputStyle, box, rollBtn } from './sheetUi.jsx';
+import { unrolledFor, initiativeRef, initiativeExpression } from '../../ttrpg/encounter.js';
 
 /**
  * Maps (v2.166.0, docs/ttrpg/README.md phase 5). The GM uploads a map, sets
@@ -19,7 +20,7 @@ import { btn, labelStyle, inputStyle, box } from './sheetUi.jsx';
 
 const small = { ...btn(), minHeight: '28px', padding: '2px 8px' };
 
-export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight }) {
+export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, targeting, roll }) {
   const [maps, setMaps] = useState(null);
   const [openId, setOpenId] = useState(null);
   const [uploading, setUploading] = useState(false);
@@ -55,7 +56,7 @@ export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   if (openId) {
     return (
       <MapView key={openId} mapId={openId} wave={wave} table={table} isGm={isGm} names={names} currentUser={currentUser}
-        fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast} mapHeight={mapHeight} onBack={() => { setOpenId(null); load(); }} />
+        fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast} mapHeight={mapHeight} targeting={targeting} roll={roll} onBack={() => { setOpenId(null); load(); }} />
     );
   }
   const visible = (maps || []).slice().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -83,12 +84,14 @@ export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   );
 }
 
-function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, onBack }) {
+function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, targeting, roll, onBack }) {
   const [mapDoc, setMapDoc] = useState(null); // the stored doc
   const [map, setMap] = useState(null);       // its data
   const [tokens, setTokens] = useState([]);   // [{ doc, data }]
   const [tool, setTool] = useState('move');   // move | measure | reveal | hide
   const [encounter, setEncounter] = useState(null); // the running encounter's table half (v2.167.0)
+  const [encounterId, setEncounterId] = useState(null);
+  const [rolledInit, setRolledInit] = useState({}); // this device's initiative rolls the GM hasn't filled in yet, by combatant
   const [sheetData, setSheetData] = useState({});   // sheets this person can read, by id
   const [adding, setAdding] = useState(false);
   const [showGrid, setShowGrid] = useState(false);
@@ -109,7 +112,10 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
   }, [fetchAPI, wave.id, mapId]);
   // The encounter and the sheets the tokens follow (v2.167.0).
   const loadEncounter = useCallback(async () => {
-    try { setEncounter(currentEncounter(await listTableDocs(fetchAPI, e2eeRef.current, wave.id, 'encounter'))?.body || null); } catch { /* keep */ }
+    try {
+      const doc = currentEncounter(await listTableDocs(fetchAPI, e2eeRef.current, wave.id, 'encounter'));
+      setEncounter(doc?.body || null); setEncounterId(doc?.id || null);
+    } catch { /* keep */ }
   }, [fetchAPI, wave.id]);
   const loadSheets = useCallback(async () => {
     try {
@@ -160,7 +166,7 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
   const placeOf = Object.fromEntries(order.map(o => [o.combatant.id, o.place]));
   // Only tokens this person can see: one under fog isn't offered, so its place isn't given away.
   const seeable = tokens.filter(t => isGm || tokenVisibleToPlayer(t.data, map, currentUser?.id, t.doc.ownerId));
-  const tokenFor = (c) => seeable.find(t => t.data.combatantId === c.id) || (c.sheetId && seeable.find(t => t.data.sheetId === c.sheetId)) || null;
+  const tokenFor = (c) => seeable.find(t => tokenStatus(t.data, encounter, sheetData).combatant?.id === c.id) || null;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '0.8rem' }}>
@@ -208,6 +214,24 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
           showToast={showToast} onDone={() => { setAdding(false); loadTokens(); }} />
       )}
 
+      {!isGm && roll && (() => {
+        // Rolling initiative from the map (v2.173.0): a player in a new
+        // encounter needn't go looking for it.
+        const c = unrolledFor(encounter, currentUser?.id);
+        if (!c || !encounterId) return null;
+        const got = rolledInit[c.id];
+        return (
+          <div role="status" style={{ ...box, display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', borderColor: 'var(--accent-amber)', padding: '6px 8px' }}>
+            <span style={{ flex: 1, color: 'var(--accent-amber)' }}>⚔ {plainText(encounter.name || '') || 'An encounter'}: initiative for {plainText(c.name || '')}</span>
+            {got == null
+              ? <button type="button" onClick={async () => {
+                  const r = await roll({ expression: initiativeExpression(c, c.sheetId ? sheetData[c.sheetId] : null), label: `${plainText(c.name || '')}: Initiative`, visibility: 'public', ref: initiativeRef(encounterId, c.id) });
+                  if (r) setRolledInit(x => ({ ...x, [c.id]: r.total ?? '?' }));
+                }} style={rollBtn}>🎲 Roll initiative</button>
+              : <span style={{ color: 'var(--text-dim)' }}>Rolled {got}: the GM puts it in the order</span>}
+          </div>
+        );
+      })()}
       {encounter && (
         <TurnOrder encounter={encounter} order={order} me={currentUser?.id} tokenFor={tokenFor}
           onFocus={(t) => setFocus(f => ({ tokenId: t.doc.id, n: (f?.n || 0) + 1 }))} />
@@ -215,10 +239,22 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
       <MapCanvas map={map} tokens={tokens} isGm={isGm} me={currentUser?.id} tool={isGm ? tool : (tool === 'measure' ? 'measure' : 'move')} isMobile={isMobile} height={mapHeight}
         statusOf={(t) => { const st = tokenStatus(t.data, encounter, sheetData); return { ...st, place: st.combatant ? placeOf[st.combatant.id] : null }; }}
         focus={focus}
+        targetTokenId={targeting?.target ? tokenFor(targeting.target)?.doc.id || null : null}
+        onTapToken={targeting ? (t) => {
+          // Tapping a token aims at it (v2.172.0); tapping the target again lets go.
+          const c = tokenStatus(t.data, encounter, sheetData).combatant;
+          if (!c) {
+            // Said, not silent (v2.173.0): a token put down by hand isn't anyone in the encounter.
+            showToast?.(isGm ? `${plainText(t.data.name || 'That token')} isn't linked to anyone in the encounter: pick who it is under the map.` : `${plainText(t.data.name || 'That token')} isn't in the encounter, so it can't be targeted. Pick a target from your sheet's 🎯, or ask the GM.`, 'info');
+            return;
+          }
+          targeting.setTarget(targeting.target?.id === c.id ? null : c.id);
+        } : undefined}
         onMoveToken={moveToken}
         onFogPaint={(cells, reveal) => saveMap(m => { m.fog = { ...(m.fog || {}), revealed: paintFog(m.fog?.revealed, cells, reveal) }; })} />
 
-      <TokenList tokens={tokens} isGm={isGm} me={currentUser?.id} names={names} wave={wave} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} reload={loadTokens} />
+      <TokenList tokens={tokens} isGm={isGm} me={currentUser?.id} names={names} wave={wave} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} reload={loadTokens}
+        encounter={encounter} sheetData={sheetData} />
 
       {isGm && (
         <div style={{ display: 'flex', gap: '6px', marginTop: '4px' }}>
@@ -344,7 +380,7 @@ function AddToken({ map, mapId, wave, isGm, names, currentUser, fetchAPI, e2ee, 
   );
 }
 
-function TokenList({ tokens, isGm, me, names, wave, fetchAPI, e2ee, showToast, reload }) {
+function TokenList({ tokens, isGm, me, names, wave, fetchAPI, e2ee, showToast, reload, encounter, sheetData }) {
   const mine = tokens.filter(t => isGm || t.doc.ownerId === me);
   if (!mine.length) return null;
   return (
@@ -353,6 +389,23 @@ function TokenList({ tokens, isGm, me, names, wave, fetchAPI, e2ee, showToast, r
         <span key={t.doc.id} style={{ ...box, padding: '2px 6px', display: 'inline-flex', gap: '6px', alignItems: 'center', fontSize: '0.72rem', opacity: t.doc.audience === 'gm' ? 0.7 : 1 }}>
           <span style={{ width: '10px', height: '10px', borderRadius: '50%', background: t.data.color, display: 'inline-block' }} />
           {plainText(t.data.name || '')}{t.doc.ownerId && isGm ? ` · ${names?.[t.doc.ownerId] || ''}` : ''}
+          {isGm && encounter?.active && !t.data.sheetId && (() => {
+            // Who this token is in the running encounter (v2.173.0): without
+            // it, a token put down by hand can't be targeted or followed.
+            const linked = tokenStatus(t.data, encounter, sheetData).combatant;
+            return (
+              <select aria-label={`Who ${t.data.name} is in the encounter`} value={linked?.id || ''}
+                onChange={async (ev) => {
+                  const id = ev.target.value || null;
+                  try { await updateTableDoc(fetchAPI, e2ee, wave, t.doc, (d) => { d.combatantId = id; }); reload(); }
+                  catch (err) { showToast?.(err.message || 'Could not change it', 'error'); }
+                }}
+                style={{ ...inputStyle, width: 'auto', maxWidth: '9em', padding: '0 2px', fontSize: '0.68rem', minHeight: '22px', color: linked ? 'var(--text-primary)' : 'var(--accent-amber)' }}>
+                <option value="">{linked ? 'nobody' : '⚠ link to…'}</option>
+                {(encounter.combatants || []).map(c => <option key={c.id} value={c.id}>{plainText(c.name || '')}</option>)}
+              </select>
+            );
+          })()}
           {isGm && (
             <button type="button" onClick={async () => {
               try { await updateTableDoc(fetchAPI, e2ee, wave, t.doc, () => {}, { audience: t.doc.audience === 'gm' ? 'table' : 'gm' }); reload(); }
@@ -375,7 +428,7 @@ function TokenList({ tokens, isGm, me, names, wave, fetchAPI, e2ee, showToast, r
  * move is dragged and snaps to the grid when let go; the GM's Reveal and Hide
  * tools paint fog.
  */
-function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
+function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, targetTokenId, onTapToken, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
   const [measure, setMeasure] = useState(null); // { from, to } in picture pixels; shown until the next one
   const boxRef = useRef(null);
   const [view, setView] = useState(null); // { x, y, z }
@@ -443,13 +496,14 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, onMov
     } else if (tool === 'move' && t && canMove(t)) {
       setDrag({ token: t, px: p.x, py: p.y, from: { x: t.data.x, y: t.data.y } });
       gesture.current = { kind: 'token' };
+      gesture.current.tap = { token: t, x: e.clientX, y: e.clientY };
     } else if (tool !== 'move' && isGm) {
       const c = cellAt(p.x, p.y, grid);
       // A drag reveals (or hides) the rectangle of squares from where it began.
       setPaint({ start: c, cells: new Map([[cellKey(c.x, c.y), c]]), reveal: tool === 'reveal' });
       gesture.current = { kind: 'paint' };
     } else {
-      gesture.current = { kind: 'pan', x: e.clientX, y: e.clientY };
+      gesture.current = { kind: 'pan', x: e.clientX, y: e.clientY, tap: tool === 'move' && t ? { token: t, x: e.clientX, y: e.clientY } : null };
     }
   };
   const onPointerMove = (e) => {
@@ -488,6 +542,8 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, onMov
   const onPointerUp = (e) => {
     pointers.current.delete(e.pointerId);
     const g = gesture.current;
+    // A token touched and let go without moving is a tap: it's the target (v2.172.0).
+    if (g?.tap?.token && onTapToken && pointers.current.size === 0 && Math.hypot(e.clientX - g.tap.x, e.clientY - g.tap.y) < 8) onTapToken(g.tap.token);
     if (g?.kind === 'token' && drag) {
       const to = snapToken(drag.px, drag.py, drag.token.data.size, grid);
       if (to.x !== drag.from.x || to.y !== drag.from.y) onMoveToken(drag.token, to.x, to.y);
@@ -546,6 +602,13 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, onMov
                     <circle cx={cx} cy={cy} r={r * 1.22} fill="none" stroke="#0ead69" strokeWidth={Math.max(3, size / 12)} data-turn="1">
                       <animate attributeName="stroke-opacity" values="1;0.35;1" dur="1.6s" repeatCount="indefinite" />
                     </circle>
+                  )}
+                  {targetTokenId === t.doc.id && (
+                    // The target: a red crosshair.
+                    <g pointerEvents="none" data-target="1" stroke="#e4572e" strokeWidth={Math.max(2.5, size / 14)} fill="none">
+                      <circle cx={cx} cy={cy} r={r * 1.32} strokeDasharray={`${r * 0.5} ${r * 0.3}`} />
+                      <path d={`M ${cx - r * 1.65} ${cy} L ${cx - r * 1.1} ${cy} M ${cx + r * 1.1} ${cy} L ${cx + r * 1.65} ${cy} M ${cx} ${cy - r * 1.65} L ${cx} ${cy - r * 1.1} M ${cx} ${cy + r * 1.1} L ${cx} ${cy + r * 1.65}`} strokeLinecap="round" />
+                    </g>
                   )}
                   {flash === t.doc.id && <circle cx={cx} cy={cy} r={r * 1.45} fill="none" stroke="#ffd23f" strokeWidth={Math.max(3, size / 12)} data-focus="1" pointerEvents="none" />}
                   {st.status === 'bloodied' && <circle cx={cx} cy={cy} r={r * 1.08} fill="none" stroke="#c1121f" strokeWidth={Math.max(2, size / 16)} data-status="bloodied" />}
