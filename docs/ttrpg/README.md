@@ -145,6 +145,8 @@ Also in v2.169.0: **a GM gives a sheet to a player** (the sheet's ⋮ menu, or W
 
 **Bringing everyone to the map (v2.174.0):** the GM's 📍 Bring everyone here writes `summon: { at, by, view }` into the map (showing it first if hidden), `view` being the part of the picture the GM sees. Everyone else at the table who has the wave open is brought: the table panel opens on that map, framed on the GM's view (never smaller than their own fit of the picture), and they can still pan and move their tokens. Someone opening the wave within 3 hours of a summons their device hasn't followed is brought too (`latestSummon()`). No server change: it travels as a change to the map.
 
+**Damage straight to the target (v2.175.0):** a stat block's action reads its damage from its Damage field or else from its text ("Hit: 5 (1d6 + 2) Slashing damage", `actionDamage()`), so it gets a roll button either way, and in an encounter with a target an **−5 → Kaylee Frye** button applies the usual amount at once. 🎯 Attacks also has a typed amount for the target, Damage or Heal: a monster's HP in the GMs' half, a character's on their sheet.
+
 Not yet: the GM bringing everyone to the map; ranges, areas of effect, saving-throw spells, and resistances.
 
 ### Phase 5: maps — built in v2.166.0

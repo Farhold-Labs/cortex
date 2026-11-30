@@ -469,3 +469,14 @@ test('bringing everyone to a map: the newest fresh summons on a shown map, and t
   // A GM's whole wide view on a phone: no smaller than the phone's own fit of the picture.
   assert.equal(m.viewForArea({ cx: 700, cy: 500, w: 2000, h: 1000 }, 390, 600, 390 / 1400).z, 390 / 1400);
 });
+
+test('a stat block action\'s damage: from its Damage field or from its text, with the usual amount (v2.175.0)', async () => {
+  const { actionDamage } = await import('../client/src/ttrpg/monster.js');
+  assert.deepEqual(actionDamage({ damage: '1d6+1' }), { dice: '1d6+1', average: 4 });
+  assert.deepEqual(actionDamage({ text: 'Melee Attack Roll: +4, reach 5 ft. Hit: 5 (1d6 + 2) Slashing damage.' }), { dice: '1d6+2', average: 5 });
+  assert.deepEqual(actionDamage({ text: 'Hit: 1 Piercing damage.' }), { dice: null, average: 1 }, 'a fixed amount, nothing to roll');
+  assert.deepEqual(actionDamage({ text: 'Hit: 7 (1d10 + 2) Piercing damage plus 3 (1d6) Poison damage.' }), { dice: '1d10+2', average: 7 }, 'the first damage only');
+  assert.deepEqual(actionDamage({ damage: '2d6+3', text: 'Hit: 10 (2d6 + 3)' }), { dice: '2d6+3', average: 10 });
+  assert.deepEqual(actionDamage({ text: 'The dragon roars.' }), { dice: null, average: null });
+  assert.deepEqual(actionDamage({ damage: 'lots', text: 'Hit: 4 (1d4 + 2)' }), { dice: '1d4+2', average: 4 }, 'a Damage field that isn\'t dice falls back to the text');
+});

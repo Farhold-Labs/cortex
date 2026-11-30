@@ -175,6 +175,21 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
     else nowGm(d => { const x = d.hidden.find(y => y.id === c.id); if (x) x.status = status; });
   };
 
+  // Straight to the target (v2.175.0): an amount the GM has, not a roll —
+  // a stat block's usual damage, or one typed in. A monster's HP here, a
+  // character's on their sheet. Negative is damage, positive healing.
+  const aimedAt = targeting?.encounter?.id === encounterId && targeting.target ? all.find(c => c.id === targeting.target.id) || null : null;
+  const canChange = (c) => !!c && ((!!g && !!stat(c.id)) || (c.kind === 'pc' && !!c.sheetId));
+  const applyToTarget = async (delta, what) => {
+    const c = aimedAt;
+    if (!canChange(c) || !delta) return;
+    try {
+      if (stat(c.id)) setHp(c, delta);
+      else await updateSheet(fetchAPI, e2ee, wave, c.sheetId, (sh) => applyHp(sh, delta));
+      showToast?.(`${what ? `${what}: ` : ''}${Math.abs(delta)} ${delta < 0 ? 'damage' : 'healing'} → ${plainText(c.name || '')}`, 'success');
+    } catch (err) { showToast?.(err.message || 'Could not change their hit points', 'error'); }
+  };
+
   const edit = (c, fn) => {
     if (c.hidden) nowGm(d => { const x = (d.hidden || []).find(y => y.id === c.id); if (x) fn(x); });
     else now(d => { const x = d.combatants.find(y => y.id === c.id); if (x) fn(x); });
@@ -249,6 +264,7 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
       {isGm && e.active && (
         <Attacks wave={wave} table={table} encounterId={encounterId} e={e} g={g} all={all} sheets={sheets} names={names}
           stat={stat} setHp={setHp} nowGm={nowGm} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} onShare={onShare}
+          aimedAt={canChange(aimedAt) ? aimedAt : null} applyToTarget={applyToTarget}
           targeting={targeting?.encounter?.id === encounterId ? targeting : null} />
       )}
 
@@ -309,7 +325,10 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
                 </div>
               )}
               {isGm && block && openBlock === c.id && (
-                <StatBlock m={block} who={plainText(c.name)} roll={(expression, label, kind) => roll({
+                <StatBlock m={block} who={plainText(c.name)}
+                  onApply={canChange(aimedAt) && aimedAt.id !== c.id ? (n, what) => applyToTarget(-n, what) : undefined}
+                  applyTo={aimedAt ? plainText(aimedAt.name || '') : null}
+                  roll={(expression, label, kind) => roll({
                   expression, visibility: gmRollVisibility,
                   ...(kind && targeting?.encounter?.id === encounterId ? targeting.aim(kind, label) : { label }),
                 })} />
@@ -362,7 +381,7 @@ const OUTCOME = {
 };
 const ATTACKS_SHOWN = 8;
 
-function Attacks({ wave, table, encounterId, e, g, all, sheets, names, stat, setHp, nowGm, fetchAPI, e2ee, showToast, onShare, targeting }) {
+function Attacks({ wave, table, encounterId, e, g, all, sheets, names, stat, setHp, nowGm, fetchAPI, e2ee, showToast, onShare, targeting, aimedAt, applyToTarget }) {
   const [rolls, setRolls] = useState([]);
   const [busy, setBusy] = useState(null);
   const load = useCallback(async () => {
@@ -398,6 +417,7 @@ function Attacks({ wave, table, encounterId, e, g, all, sheets, names, stat, set
         <>
           <div style={{ color: 'var(--text-dim)', fontSize: '0.7rem' }}>Your stat-block rolls go at:</div>
           <TargetBar targeting={targeting} />
+          {aimedAt && <ApplyAmount who={plainText(aimedAt.name || '')} onApply={applyToTarget} />}
         </>
       )}
       {!rolls.length && <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>No aimed rolls yet. Players pick a target on their sheet or tap a token on the map; their attack and damage rolls show here.</div>}
@@ -431,6 +451,24 @@ function Attacks({ wave, table, encounterId, e, g, all, sheets, names, stat, set
           </div>
         );
       })}
+    </div>
+  );
+}
+
+/** An amount typed in and applied to the target, as damage or healing (v2.175.0). */
+function ApplyAmount({ who, onApply }) {
+  const [amount, setAmount] = useState('');
+  const n = Math.floor(Number(amount));
+  const go = (sign) => { if (n) { onApply(sign * n); setAmount(''); } };
+  return (
+    <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+      <span style={{ color: 'var(--text-secondary)' }}>{who}:</span>
+      <input aria-label={`Amount for ${who}`} inputMode="numeric" value={amount} placeholder="0"
+        onChange={(ev) => setAmount(ev.target.value.replace(/[^0-9]/g, '').slice(0, 4))}
+        onKeyDown={(ev) => { if (ev.key === 'Enter') go(-1); }}
+        style={{ ...inputStyle, width: '3.6em', padding: '3px 6px' }} />
+      <button type="button" disabled={!n} onClick={() => go(-1)} style={{ ...small, color: 'var(--accent-orange)' }}>Damage</button>
+      <button type="button" disabled={!n} onClick={() => go(1)} style={{ ...small, color: 'var(--accent-green)' }}>Heal</button>
     </div>
   );
 }
