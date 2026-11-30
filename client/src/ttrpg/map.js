@@ -86,13 +86,51 @@ export function tokenStatus(token, encounter, sheets = {}) {
   const list = encounter.combatants || [];
   const c = (token.combatantId && list.find(x => x.id === token.combatantId))
     || (token.sheetId && list.find(x => x.sheetId === token.sheetId)) || null;
-  let status = c?.status || null;
-  const sheet = token.sheetId ? sheets[token.sheetId] : null;
+  return { combatant: c, turn: !!c && encounter.round > 0 && encounter.turn === c.id, status: statusOf(c, token.sheetId, sheets) };
+}
+
+// Bloodied or Down: from the character's sheet when the viewer can read it,
+// else what the encounter says.
+function statusOf(c, sheetId, sheets) {
+  const sheet = sheetId ? sheets[sheetId] : null;
   if (sheet?.hp && Number(sheet.hp.max) > 0) {
     const hp = Number(sheet.hp.current) || 0;
-    status = hp <= 0 ? 'down' : hp <= Number(sheet.hp.max) / 2 ? 'bloodied' : null;
+    return hp <= 0 ? 'down' : hp <= Number(sheet.hp.max) / 2 ? 'bloodied' : null;
   }
-  return { combatant: c, turn: !!c && encounter.round > 0 && encounter.turn === c.id, status };
+  return c?.status || null;
+}
+
+/**
+ * The order of attack (v2.171.0): the running encounter's combatants in the
+ * order turns go. The encounter keeps them in initiative order and Next
+ * turn walks the list, so the list is the order. Each gets its place, or
+ * none if it loses its turn (a Down monster, as in nextTurn), and whose
+ * turn it is now and next. Built from the table's half of the encounter
+ * only, so a combatant the GM hasn't revealed never shows.
+ */
+export function turnOrder(encounter, sheets = {}) {
+  if (!encounter?.active) return [];
+  const list = encounter.combatants || [];
+  const takesTurn = (c) => !(c.status === 'down' && c.kind === 'monster');
+  const started = encounter.round > 0 && list.some(c => c.id === encounter.turn);
+  let nextId = null;
+  if (started) {
+    const i = list.findIndex(c => c.id === encounter.turn);
+    for (let step = 1; step <= list.length; step++) {
+      const c = list[(i + step) % list.length];
+      if (takesTurn(c)) { nextId = c.id; break; }
+    }
+    if (nextId === encounter.turn) nextId = null; // only one left
+  }
+  let n = 0;
+  return list.map(c => ({
+    combatant: c,
+    place: takesTurn(c) ? ++n : null,
+    initiative: c.initiative ?? null,
+    status: statusOf(c, c.sheetId, sheets),
+    now: started && c.id === encounter.turn,
+    next: c.id === nextId,
+  }));
 }
 
 /** The encounter a map follows: the running one the GM touched last. */

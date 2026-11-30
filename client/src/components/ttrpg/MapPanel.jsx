@@ -5,7 +5,7 @@ import { listSheets, openSheet } from '../../utils/sheets.js';
 import { plainText } from '../../utils/plainText.js';
 import {
   blankMap, blankToken, TOKEN_COLORS, cellAt, cellOrigin, snapToken, squaresBetween, cellKey, gridSize, paintFog, tokenVisibleToPlayer,
-  tokenStatus, currentEncounter,
+  tokenStatus, currentEncounter, turnOrder,
 } from '../../ttrpg/map.js';
 import { onSheetUpdated } from '../../utils/sheets.js';
 import { btn, labelStyle, inputStyle, box } from './sheetUi.jsx';
@@ -92,6 +92,7 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
   const [sheetData, setSheetData] = useState({});   // sheets this person can read, by id
   const [adding, setAdding] = useState(false);
   const [showGrid, setShowGrid] = useState(false);
+  const [focus, setFocus] = useState(null); // { tokenId, n }: centre the map on a token from the turn order
   const e2eeRef = useRef(e2ee); e2eeRef.current = e2ee;
 
   const loadMap = useCallback(async () => {
@@ -154,6 +155,12 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
     } catch (err) { showToast?.(err.message || 'Could not delete', 'error'); }
   };
   const myTokens = tokens.filter(t => t.doc.ownerId === currentUser?.id);
+  // The order of attack (v2.171.0): a strip above the map, a number on each token.
+  const order = turnOrder(encounter, sheetData);
+  const placeOf = Object.fromEntries(order.map(o => [o.combatant.id, o.place]));
+  // Only tokens this person can see: one under fog isn't offered, so its place isn't given away.
+  const seeable = tokens.filter(t => isGm || tokenVisibleToPlayer(t.data, map, currentUser?.id, t.doc.ownerId));
+  const tokenFor = (c) => seeable.find(t => t.data.combatantId === c.id) || (c.sheetId && seeable.find(t => t.data.sheetId === c.sheetId)) || null;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '0.8rem' }}>
@@ -202,13 +209,12 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
       )}
 
       {encounter && (
-        <div style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>
-          Following {plainText(encounter.name || 'the encounter')}{encounter.round ? `, round ${encounter.round}` : ''}
-          {(() => { const c = (encounter.combatants || []).find(x => x.id === encounter.turn); return c && encounter.round ? ` · ${plainText(c.name)}'s turn` : ''; })()}
-        </div>
+        <TurnOrder encounter={encounter} order={order} me={currentUser?.id} tokenFor={tokenFor}
+          onFocus={(t) => setFocus(f => ({ tokenId: t.doc.id, n: (f?.n || 0) + 1 }))} />
       )}
       <MapCanvas map={map} tokens={tokens} isGm={isGm} me={currentUser?.id} tool={isGm ? tool : (tool === 'measure' ? 'measure' : 'move')} isMobile={isMobile} height={mapHeight}
-        statusOf={(t) => tokenStatus(t.data, encounter, sheetData)}
+        statusOf={(t) => { const st = tokenStatus(t.data, encounter, sheetData); return { ...st, place: st.combatant ? placeOf[st.combatant.id] : null }; }}
+        focus={focus}
         onMoveToken={moveToken}
         onFogPaint={(cells, reveal) => saveMap(m => { m.fog = { ...(m.fog || {}), revealed: paintFog(m.fog?.revealed, cells, reveal) }; })} />
 
@@ -369,7 +375,7 @@ function TokenList({ tokens, isGm, me, names, wave, fetchAPI, e2ee, showToast, r
  * move is dragged and snaps to the grid when let go; the GM's Reveal and Hide
  * tools paint fog.
  */
-function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
+function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
   const [measure, setMeasure] = useState(null); // { from, to } in picture pixels; shown until the next one
   const boxRef = useRef(null);
   const [view, setView] = useState(null); // { x, y, z }
@@ -401,6 +407,20 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, onMoveToken,
   });
 
   const visibleTokens = tokens.filter(t => isGm || tokenVisibleToPlayer(t.data, map, me, t.doc.ownerId));
+  // Centre on a token picked in the turn order, and ring it for a moment.
+  const [flash, setFlash] = useState(null);
+  useEffect(() => {
+    if (!focus || !view || !boxRef.current) return undefined;
+    const t = visibleTokens.find(x => x.doc.id === focus.tokenId);
+    if (!t) return undefined;
+    const k = Math.max(1, Number(t.data.size) || 1);
+    const o = cellOrigin(t.data.x, t.data.y, grid);
+    const r = boxRef.current.getBoundingClientRect();
+    setView(v => ({ ...v, x: r.width / 2 - (o.x + (k * size) / 2) * v.z, y: r.height / 2 - (o.y + (k * size) / 2) * v.z }));
+    setFlash(t.doc.id);
+    const timer = setTimeout(() => setFlash(null), 1800);
+    return () => clearTimeout(timer);
+  }, [focus?.n]); // eslint-disable-line react-hooks/exhaustive-deps
   const canMove = (t) => isGm || (t.doc.ownerId && t.doc.ownerId === me);
 
   const onPointerDown = (e) => {
@@ -527,6 +547,7 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, onMoveToken,
                       <animate attributeName="stroke-opacity" values="1;0.35;1" dur="1.6s" repeatCount="indefinite" />
                     </circle>
                   )}
+                  {flash === t.doc.id && <circle cx={cx} cy={cy} r={r * 1.45} fill="none" stroke="#ffd23f" strokeWidth={Math.max(3, size / 12)} data-focus="1" pointerEvents="none" />}
                   {st.status === 'bloodied' && <circle cx={cx} cy={cy} r={r * 1.08} fill="none" stroke="#c1121f" strokeWidth={Math.max(2, size / 16)} data-status="bloodied" />}
                   <circle cx={o.x + (k * size) / 2} cy={o.y + (k * size) / 2} r={k * size * 0.42} fill={t.data.color || '#e4572e'}
                     stroke={t.doc.ownerId === me ? 'var(--accent-amber, #ffd23f)' : '#fff'} strokeWidth={Math.max(2, size / 18)}
@@ -535,6 +556,13 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, onMoveToken,
                     fontSize={Math.max(10, k * size * 0.32)} fontFamily="monospace" fill="#fff" stroke="#000" strokeWidth={Math.max(1, size / 40)} paintOrder="stroke" pointerEvents="none">
                     {initials(t.data.name)}
                   </text>
+                  {st.place != null && (
+                    // Its place in the order of attack (v2.171.0).
+                    <g pointerEvents="none" data-place={st.place}>
+                      <circle cx={cx - r * 0.82} cy={cy - r * 0.82} r={Math.max(7, r * 0.42)} fill="#050805" stroke={st.turn ? '#0ead69' : '#ffd23f'} strokeWidth={Math.max(1.5, size / 30)} />
+                      <text x={cx - r * 0.82} y={cy - r * 0.82} textAnchor="middle" dominantBaseline="central" fontSize={Math.max(9, r * 0.5)} fontFamily="monospace" fill={st.turn ? '#0ead69' : '#ffd23f'}>{st.place}</text>
+                    </g>
+                  )}
                   {st.status === 'down' && (
                     <path d={`M ${cx - r * 0.7} ${cy - r * 0.7} L ${cx + r * 0.7} ${cy + r * 0.7} M ${cx + r * 0.7} ${cy - r * 0.7} L ${cx - r * 0.7} ${cy + r * 0.7}`}
                       stroke="#c1121f" strokeWidth={Math.max(3, size / 10)} strokeLinecap="round" pointerEvents="none" data-status="down" />
@@ -580,6 +608,50 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, onMoveToken,
         <button type="button" aria-label="Zoom out" onClick={() => { const r = boxRef.current.getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, 1 / 1.3); }} style={{ ...small, background: 'var(--bg-surface)' }}>−</button>
         <button type="button" aria-label="Fit the map" onClick={() => setView(null)} style={{ ...small, background: 'var(--bg-surface)' }}>⤢</button>
       </div>
+    </div>
+  );
+}
+
+/**
+ * The order of attack above the map (v2.171.0): who goes in what order,
+ * whose turn it is now and next, Bloodied and Down. Tapping someone with a
+ * token on this map centres the map on them. It scrolls itself to whoever's
+ * turn it is.
+ */
+function TurnOrder({ encounter, order, me, tokenFor, onFocus }) {
+  const boxRef = useRef(null);
+  const nowRef = useRef(null);
+  const nowId = order.find(o => o.now)?.combatant.id;
+  useEffect(() => {
+    const box = boxRef.current; const el = nowRef.current;
+    if (box && el) box.scrollLeft = Math.max(0, el.offsetLeft - box.clientWidth / 2 + el.offsetWidth / 2);
+  }, [nowId]);
+  const name = plainText(encounter.name || 'Encounter');
+  const chip = { display: 'inline-flex', alignItems: 'center', gap: '5px', flexShrink: 0, padding: '3px 8px', minHeight: '30px', border: '1px solid var(--border-primary)', background: 'transparent', fontFamily: 'monospace', fontSize: '0.74rem', color: 'var(--text-primary)' };
+  return (
+    <div ref={boxRef} role="list" aria-label={`Turn order: ${name}${encounter.round ? `, round ${encounter.round}` : ', not started'}`}
+      style={{ display: 'flex', gap: '4px', overflowX: 'auto', paddingBottom: '2px', position: 'relative' }}>
+      <span role="listitem" title={name} style={{ ...chip, color: 'var(--text-dim)', borderStyle: 'dashed' }}>⚔ {encounter.round ? `R${encounter.round}` : 'not started'}</span>
+      {order.map(o => {
+        const c = o.combatant;
+        const token = tokenFor(c);
+        const mine = !!me && c.ownerId === me;
+        const color = o.now ? 'var(--accent-green)' : mine ? 'var(--accent-amber)' : 'var(--text-primary)';
+        const what = [o.now && 'their turn', o.next && 'next', o.status === 'bloodied' && 'Bloodied', o.status === 'down' && 'Down', !token && 'not on the map'].filter(Boolean).join(', ');
+        return (
+          <button key={c.id} ref={o.now ? nowRef : undefined} role="listitem" type="button" disabled={!token} onClick={() => token && onFocus(token)}
+            aria-label={`${o.place ? `${o.place}. ` : ''}${plainText(c.name || '')}${o.initiative != null ? `, initiative ${o.initiative}` : ''}${what ? `, ${what}` : ''}`}
+            title={what || undefined}
+            style={{ ...chip, color, cursor: token ? 'pointer' : 'default', borderColor: o.now ? 'var(--accent-green)' : o.next ? 'var(--accent-amber)' : mine ? 'var(--accent-amber)' : 'var(--border-primary)', borderWidth: o.now ? '2px' : '1px', opacity: o.status === 'down' ? 0.5 : 1 }}>
+            <span style={{ color: 'var(--text-dim)' }}>{o.place ?? '–'}</span>
+            <span style={{ maxWidth: '9em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textDecoration: o.status === 'down' ? 'line-through' : 'none' }}>{plainText(c.name || '')}</span>
+            {o.status === 'bloodied' && <span aria-hidden="true" style={{ color: '#c1121f' }}>●</span>}
+            <span style={{ color: 'var(--text-dim)' }}>{o.initiative ?? '–'}</span>
+            {o.now && <span style={{ fontSize: '0.62rem', fontWeight: 700 }}>NOW</span>}
+            {o.next && <span style={{ fontSize: '0.62rem', color: 'var(--accent-amber)' }}>NEXT</span>}
+          </button>
+        );
+      })}
     </div>
   );
 }
