@@ -5,7 +5,7 @@ import { listSheets, openSheet } from '../../utils/sheets.js';
 import { plainText } from '../../utils/plainText.js';
 import {
   blankMap, blankToken, TOKEN_COLORS, cellAt, cellOrigin, snapToken, squaresBetween, cellKey, gridSize, paintFog, tokenVisibleToPlayer,
-  tokenStatus, currentEncounter, turnOrder,
+  tokenStatus, currentEncounter, turnOrder, viewForArea,
 } from '../../ttrpg/map.js';
 import { onSheetUpdated } from '../../utils/sheets.js';
 import { btn, labelStyle, inputStyle, box, rollBtn } from './sheetUi.jsx';
@@ -20,7 +20,7 @@ import { unrolledFor, initiativeRef, initiativeExpression } from '../../ttrpg/en
 
 const small = { ...btn(), minHeight: '28px', padding: '2px 8px' };
 
-export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, targeting, roll }) {
+export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, targeting, roll, arrive }) {
   const [maps, setMaps] = useState(null);
   const [openId, setOpenId] = useState(null);
   const [uploading, setUploading] = useState(false);
@@ -33,6 +33,8 @@ export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   }, [fetchAPI, wave.id, e2ee?.isUnlocked]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { load(); }, [load]);
   useEffect(() => onTableDocUpdated(({ waveId, kind }) => { if (waveId === wave.id && kind === 'map') load(); }), [wave.id, load]);
+  // Brought to a map by the GM (v2.174.0): open it, whatever was open.
+  useEffect(() => { if (arrive?.mapId) setOpenId(arrive.mapId); }, [arrive?.n]); // eslint-disable-line react-hooks/exhaustive-deps
   // Players land on the map the GM showed last.
   useEffect(() => {
     if (openId || !maps || isGm) return;
@@ -56,7 +58,7 @@ export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   if (openId) {
     return (
       <MapView key={openId} mapId={openId} wave={wave} table={table} isGm={isGm} names={names} currentUser={currentUser}
-        fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast} mapHeight={mapHeight} targeting={targeting} roll={roll} onBack={() => { setOpenId(null); load(); }} />
+        fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast} mapHeight={mapHeight} targeting={targeting} roll={roll} arrive={arrive?.mapId === openId ? arrive : null} onBack={() => { setOpenId(null); load(); }} />
     );
   }
   const visible = (maps || []).slice().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -84,7 +86,7 @@ export function MapTab({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   );
 }
 
-function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, targeting, roll, onBack }) {
+function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee, isMobile, showToast, mapHeight, targeting, roll, arrive, onBack }) {
   const [mapDoc, setMapDoc] = useState(null); // the stored doc
   const [map, setMap] = useState(null);       // its data
   const [tokens, setTokens] = useState([]);   // [{ doc, data }]
@@ -95,7 +97,9 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
   const [sheetData, setSheetData] = useState({});   // sheets this person can read, by id
   const [adding, setAdding] = useState(false);
   const [showGrid, setShowGrid] = useState(false);
-  const [focus, setFocus] = useState(null); // { tokenId, n }: centre the map on a token from the turn order
+  const [focus, setFocus] = useState(null); // { tokenId, n }: centre the map on a token from the turn order; { area, n }: show the GM's view
+  const viewRef = useRef(null); // () => the part of the picture this screen shows
+  useEffect(() => { if (arrive?.view) setFocus(f => ({ area: arrive.view, n: (f?.n || 0) + 1 })); }, [arrive?.n]); // eslint-disable-line react-hooks/exhaustive-deps
   const e2eeRef = useRef(e2ee); e2eeRef.current = e2ee;
 
   const loadMap = useCallback(async () => {
@@ -153,6 +157,14 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
 
   if (!map) return <div style={{ color: 'var(--text-dim)' }}>Loading the map…</div>;
   const shown = mapDoc?.audience === 'table';
+  // Bring everyone here (v2.174.0): every device at the table opens this map,
+  // showing what this screen shows. Shows a hidden map first.
+  const bringEveryone = async () => {
+    if (!shown && !window.confirm(`Show ${plainText(map.name || 'this map')} to the players and bring them here?`)) return;
+    const view = viewRef.current?.() || null;
+    await saveMap((m) => { m.summon = { at: new Date().toISOString(), by: currentUser?.id || null, view }; }, shown ? undefined : { audience: 'table' });
+    showToast?.(`Everyone at the table is brought to ${plainText(map.name || 'the map')}`, 'success');
+  };
   const removeMap = async () => {
     if (!window.confirm(`Delete ${map.name || 'this map'} and its tokens?`)) return;
     try {
@@ -173,6 +185,10 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
       <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
         <button type="button" onClick={onBack} style={btn()} aria-label="All maps">◀</button>
         <span style={{ flex: 1, color: 'var(--accent-amber)' }}>{plainText(map.name || '') || 'Map'}</span>
+        {isGm && (
+          <button type="button" onClick={bringEveryone} title="Open this map on everyone's screen, showing what you see"
+            style={{ ...small, ...btn(true) }}>📍 Bring everyone here</button>
+        )}
         {isGm && (
           <button type="button" onClick={() => saveMap(() => {}, { audience: shown ? 'gm' : 'table' })} style={shown ? small : { ...small, ...btn(true) }}>
             {shown ? 'Hide from players' : 'Show to players'}
@@ -238,7 +254,7 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
       )}
       <MapCanvas map={map} tokens={tokens} isGm={isGm} me={currentUser?.id} tool={isGm ? tool : (tool === 'measure' ? 'measure' : 'move')} isMobile={isMobile} height={mapHeight}
         statusOf={(t) => { const st = tokenStatus(t.data, encounter, sheetData); return { ...st, place: st.combatant ? placeOf[st.combatant.id] : null }; }}
-        focus={focus}
+        focus={focus} viewRef={viewRef}
         targetTokenId={targeting?.target ? tokenFor(targeting.target)?.doc.id || null : null}
         onTapToken={targeting ? (t) => {
           // Tapping a token aims at it (v2.172.0); tapping the target again lets go.
@@ -428,7 +444,7 @@ function TokenList({ tokens, isGm, me, names, wave, fetchAPI, e2ee, showToast, r
  * move is dragged and snaps to the grid when let go; the GM's Reveal and Hide
  * tools paint fog.
  */
-function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, targetTokenId, onTapToken, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
+function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, viewRef, targetTokenId, onTapToken, onMoveToken, onFogPaint, statusOf = () => ({}) }) {
   const [measure, setMeasure] = useState(null); // { from, to } in picture pixels; shown until the next one
   const boxRef = useRef(null);
   const [view, setView] = useState(null); // { x, y, z }
@@ -462,10 +478,36 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, targe
   const visibleTokens = tokens.filter(t => isGm || tokenVisibleToPlayer(t.data, map, me, t.doc.ownerId));
   // Centre on a token picked in the turn order, and ring it for a moment.
   const [flash, setFlash] = useState(null);
+  // What this screen shows, in picture pixels: what "Bring everyone here" sends.
+  if (viewRef) {
+    viewRef.current = () => {
+      if (!view || !boxRef.current) return null;
+      const bw = boxRef.current.clientWidth; const bh = boxRef.current.clientHeight;
+      const round = (n) => Math.round(n * 10) / 10;
+      return { cx: round((bw / 2 - view.x) / view.z), cy: round((bh / 2 - view.y) / view.z), w: round(bw / view.z), h: round(bh / view.z) };
+    };
+  }
+  // A focus is done once; it waits for the first fit when the map has just opened.
+  const focusDone = useRef(null);
   useEffect(() => {
-    if (!focus || !view || !boxRef.current) return undefined;
+    if (!focus || !view || !boxRef.current || focusDone.current === focus.n) return undefined;
+    if (focus.area) {
+      // Its layout size, not its on-screen rectangle: a panel still sliding in
+      // is scaled. And again if the box changes size in the next moments (the
+      // turn order and prompts above it load in after it opens), so the GM's
+      // view stays centred rather than drifting.
+      const el = boxRef.current;
+      const fit = () => { const bw = el.clientWidth; const bh = el.clientHeight; if (bw && bh) setView(viewForArea(focus.area, bw, bh, Math.min(bw / W, bh / H))); };
+      focusDone.current = focus.n;
+      fit();
+      if (typeof ResizeObserver === 'undefined') return undefined;
+      const ro = new ResizeObserver(fit); ro.observe(el);
+      const stop = setTimeout(() => ro.disconnect(), 2500);
+      return () => { clearTimeout(stop); ro.disconnect(); };
+    }
     const t = visibleTokens.find(x => x.doc.id === focus.tokenId);
     if (!t) return undefined;
+    focusDone.current = focus.n;
     const k = Math.max(1, Number(t.data.size) || 1);
     const o = cellOrigin(t.data.x, t.data.y, grid);
     const r = boxRef.current.getBoundingClientRect();
@@ -473,11 +515,14 @@ function MapCanvas({ map, tokens, isGm, me, tool, isMobile, height, focus, targe
     setFlash(t.doc.id);
     const timer = setTimeout(() => setFlash(null), 1800);
     return () => clearTimeout(timer);
-  }, [focus?.n]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [focus?.n, !!view]); // eslint-disable-line react-hooks/exhaustive-deps
   const canMove = (t) => isGm || (t.doc.ownerId && t.doc.ownerId === me);
 
   const onPointerDown = (e) => {
     if (!view) return;
+    // The zoom buttons sit on the map: capturing their press stole the click,
+    // so + − ⤢ did nothing (v2.166.0 to v2.173.0; wheel and pinch worked).
+    if (e.target?.closest?.('button')) return;
     boxRef.current.setPointerCapture?.(e.pointerId);
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointers.current.size === 2) {

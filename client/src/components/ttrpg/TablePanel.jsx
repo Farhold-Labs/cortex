@@ -75,6 +75,10 @@ export default function TablePanel(props) {
     remember(k === 'sheet' ? { tab: k } : { tab: k, other: k });
   };
   useEffect(() => { if (request) setTab(pick(request.tab, readTablePlace(me, wave.id))); }, [request?.n]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Brought to a map by the GM (v2.174.0): { mapId, view } ride on the request.
+  const arriveOf = (r) => (r?.mapId ? { mapId: r.mapId, view: r.view || null, n: r.n } : null);
+  const [arrive, setArrive] = useState(() => arriveOf(request));
+  useEffect(() => { if (request?.mapId) setArrive(arriveOf(request)); }, [request?.n]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!valid(tab)) setTab('sheet'); }, [isGm]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The GM's own rolls from stat blocks: for the GMs (dice shown, result hidden) or for everyone.
@@ -190,7 +194,7 @@ export default function TablePanel(props) {
         <SheetsTab {...props} targeting={targeting} onRoll={onSheetRoll} openId={place.sheetId || null} setOpenId={(id) => remember({ sheetId: id || null })} />
       ))}
       {pane('encounter', <EncounterTab {...shared} />)}
-      {pane('map', <MapTab {...shared} mapHeight={mode === 'drawer' ? `max(200px, calc(100dvh - ${DRAWER_HEIGHT + 300}px))` : undefined} />)}
+      {pane('map', <MapTab {...shared} arrive={arrive} mapHeight={mode === 'drawer' ? `max(200px, calc(100dvh - ${DRAWER_HEIGHT + 300}px))` : undefined} />)}
       {isGm && pane('monsters', (
         <MonsterLibrary {...shared} roll={(expression, label, kind) => props.roll({ expression, visibility: gmRollVisibility, ...(kind && targeting ? targeting.aim(kind, label) : { label }) })} />
       ))}
