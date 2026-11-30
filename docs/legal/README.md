@@ -37,7 +37,7 @@ Search the three documents for `[`.
 
 | Placeholder | What to put | Notes |
 |---|---|---|
-| `[STATE]`, `[COUNTY]` | The LLC's state of formation, and the county for venue | Usually where you live |
+| `[COUNTY]` | The Pennsylvania county for venue | Usually where you live, or where the LLC's registered office is. **Governing law is Pennsylvania** (decided 2026-11-30), and the Terms call Farhold Labs LLC a Pennsylvania LLC: confirm it was formed there. If it was formed in another state, say so in Section 1. |
 | `[MAILING ADDRESS]` | A business address | A registered-agent or virtual mailbox address keeps your home address out of public view; Play also shows it for paid apps. |
 | `[CONTACT EMAIL]`, `[SECURITY EMAIL]`, `[CHILD SAFETY EMAIL]`, `[DMCA EMAIL]` | Role addresses, e.g. `legal@`, `security@`, `safety@`, `dmca@farhold.com` | They can all go to one inbox, but use role addresses rather than a personal one. |
 | `[DMCA AGENT NAME]` | You or the LLC | **Register the agent with the US Copyright Office** (https://dmca.copyright.gov, $6, renew every 3 years). Without registration the DMCA safe harbor doesn't protect you from user uploads. |
@@ -126,6 +126,10 @@ Search the three documents for `[`.
   - data safety answers that don't match the app.
 
 ## Other things for the attorney
+
+- **Pennsylvania specifics.**
+  - Pennsylvania's Breach of Personal Information Notification Act (73 P.S. § 2301 et seq., amended in 2024) sets when and how residents, and sometimes the Attorney General, must be told of a breach. The breach-response plan should follow it, and the laws of other users' states where they differ.
+  - Ask whether the arbitration and class-action waiver, the one-year limit on claims and the $100 cap hold up under Pennsylvania consumer law (the Unfair Trade Practices and Consumer Protection Law).
 
 - **Encryption export rules.** The app uses standard encryption (AES, ECDH, ECDSA) through the platform. That's usually "mass market" under US export rules (5D992.c), which may call for a one-time self-classification report to BIS. Google Play doesn't ask; the attorney can confirm.
 - **Federation.** Content sent to other operators' servers is outside your control. The Terms (Section 6) and Privacy Policy (Sections 4.2 and 6) disclaim it.

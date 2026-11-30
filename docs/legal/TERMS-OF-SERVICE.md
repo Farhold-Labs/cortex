@@ -1,11 +1,11 @@
 # Cortex Terms of Service and End User License Agreement
 
-> **DRAFT for review by a licensed attorney before use.** Written by Claude for Farhold Labs LLC, 2026-11-30. Bracketed items, such as [STATE], must be filled in. Nothing here is legal advice. See `docs/legal/README.md` for what is still open.
+> **DRAFT for review by a licensed attorney before use.** Written by Claude for Farhold Labs LLC, 2026-11-30. Bracketed items, such as [CONTACT EMAIL], must be filled in. Governing law: Pennsylvania (decided 2026-11-30). Nothing here is legal advice. See `docs/legal/README.md` for what is still open.
 
 **Effective date:** [EFFECTIVE DATE]
 **Version:** 1.0
 
-These Terms of Service and End User License Agreement (the **"Terms"**) are a legal agreement between you and **Farhold Labs LLC**, a [STATE] limited liability company (**"Farhold Labs," "we," "us,"** or **"our"**). They govern your access to and use of:
+These Terms of Service and End User License Agreement (the **"Terms"**) are a legal agreement between you and **Farhold Labs LLC**, a Pennsylvania limited liability company (**"Farhold Labs," "we," "us,"** or **"our"**). They govern your access to and use of:
 
 - the Cortex communication service we operate at **cortex.farhold.com** (the **"Service"**);
 - the Cortex applications we distribute for Android, iOS, Windows, macOS and Linux, including through Google Play (the **"App"**);
@@ -264,9 +264,9 @@ We may assume the exclusive defense and control of any matter subject to indemni
 
 ## 17. Governing Law
 
-These Terms, and any dispute arising out of or relating to them, the Service or the App, are governed by the laws of the State of **[STATE]** and the federal laws of the United States, without regard to conflict-of-law rules. The United Nations Convention on Contracts for the International Sale of Goods does not apply.
+These Terms, and any dispute arising out of or relating to them, the Service or the App, are governed by the laws of the **Commonwealth of Pennsylvania** and the federal laws of the United States, without regard to conflict-of-law rules. The United Nations Convention on Contracts for the International Sale of Goods does not apply.
 
-Subject to Section 18, you and Farhold Labs consent to the exclusive jurisdiction of, and venue in, the state and federal courts located in **[COUNTY], [STATE]**.
+Subject to Section 18, you and Farhold Labs consent to the exclusive jurisdiction of, and venue in, the state and federal courts located in **[COUNTY] County, Pennsylvania**.
 
 ## 18. Dispute Resolution: Binding Arbitration and Class Action Waiver
 

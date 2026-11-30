@@ -1,6 +1,6 @@
 # Cortex Privacy Policy
 
-> **DRAFT for review by a licensed attorney before use.** Written by Claude for Farhold Labs LLC, 2026-11-30. Bracketed items, such as [STATE], must be filled in. Nothing here is legal advice. See `docs/legal/README.md` for what is still open.
+> **DRAFT for review by a licensed attorney before use.** Written by Claude for Farhold Labs LLC, 2026-11-30. Bracketed items, such as [CONTACT EMAIL], must be filled in. Governing law: Pennsylvania (decided 2026-11-30). Nothing here is legal advice. See `docs/legal/README.md` for what is still open.
 
 **Effective date:** [EFFECTIVE DATE]
 **Version:** 1.0
