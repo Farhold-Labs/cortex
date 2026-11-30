@@ -19,6 +19,14 @@ import { MapTab } from './MapPanel.jsx';
  * open sheet, the map's zoom, the scroll. The last tab and the open sheet are
  * remembered on this device for each wave.
  *
+ * The sheet beside the map (v2.170.0): on the Map tab, the open sheet shows
+ * too, so a player doesn't leave the map to take damage or roll. With room
+ * (a wide screen) it's a column beside the map; otherwise a drawer over the
+ * bottom of the map, which shows the top of the sheet (HP, AC, initiative)
+ * and opens to the whole sheet. It's the same sheet pane, moved, so it's
+ * never loaded twice. 📜 in the header turns it on and off, remembered.
+ * On a phone that leaves about 250 pixels of map on a 390×844 screen.
+ *
  * The GM screen (v2.160.0, docs/ttrpg/README.md phase 3): the server decides
  * who reads what; this only lays it out.
  */
@@ -26,6 +34,12 @@ const PLAYER_TABS = [['sheet', 'Character'], ['encounter', 'Encounter'], ['map',
 const GM_TABS = [['sheet', 'Sheets'], ['encounter', 'Encounter'], ['map', 'Map'], ['monsters', 'Monsters'], ['notes', 'Notes']];
 
 // Per person as well as per wave: two people sharing a device each come back to their own sheet.
+// The sheet beside the map: a column this wide when the screen has room for
+// it and a map, else a drawer this tall when folded (its name, HP and AC).
+const SIDE_WIDTH = 440;
+const DRAWER_HEIGHT = 285;
+const roomFor = (isMobile) => !isMobile && typeof window !== 'undefined' && window.innerWidth >= 1150;
+
 const PLACE_KEY = (userId, waveId) => `cortex-table-panel:${userId || ''}:${waveId}`;
 function readTablePlace(userId, waveId) {
   try { const v = JSON.parse(localStorage.getItem(PLACE_KEY(userId, waveId)) || 'null'); return v && typeof v === 'object' ? v : {}; } catch { return {}; }
@@ -66,21 +80,75 @@ export default function TablePanel(props) {
   const [gmRollVisibility, setGmRollVisibility] = useState('gm');
   const shared = { ...props, isGm, gmRollVisibility };
   const gmKey = useGmKey({ ...props, isGm });
-  const pane = (k, children) => seen.has(k) && (
-    <div key={k} role="tabpanel" id={`table-tab-${k}`} aria-labelledby={`table-tabbtn-${k}`} hidden={tab !== k}
-      style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 12px 12px', boxSizing: 'border-box', display: tab === k ? 'block' : 'none' }}>
-      {k !== 'sheet' && isGm && <GmKeyBanner gmKey={gmKey} names={props.names || {}} currentUser={props.currentUser} />}
-      {children}
-    </div>
-  );
+
+  // The sheet beside the map. On by default for players with a sheet open;
+  // GMs, who open others' sheets to look, turn it on themselves.
+  const [roomy, setRoomy] = useState(() => roomFor(isMobile));
+  useEffect(() => {
+    const on = () => setRoomy(roomFor(isMobile));
+    on(); window.addEventListener('resize', on);
+    return () => window.removeEventListener('resize', on);
+  }, [isMobile]);
+  const besideWanted = place.beside ?? !isGm;
+  const beside = tab === 'map' && besideWanted && !!place.sheetId;
+  const mode = !beside ? null : roomy ? 'side' : 'drawer';
+  const [drawerUp, setDrawerUp] = useState(false);
+  const sheetRef = useRef(null);
+  useEffect(() => { if (beside) setSeen(s => (s.has('sheet') ? s : new Set([...s, 'sheet']))); }, [beside]);
+  // Folded, the drawer shows the top of the sheet, whatever was scrolled to.
+  useEffect(() => { if (mode === 'drawer' && !drawerUp && sheetRef.current) sheetRef.current.scrollTop = 0; }, [mode, drawerUp]);
+  const toggleBeside = () => {
+    if (beside) { remember({ beside: false }); return; }
+    remember({ beside: true });
+    if (!place.sheetId) setTab('sheet'); // pick one first; it shows beside the map from then on
+  };
+
+  const pane = (k, children) => {
+    const shown = tab === k || (k === 'sheet' && !!mode);
+    const style = { flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 12px 12px', boxSizing: 'border-box', display: shown ? 'block' : 'none' };
+    if (k === 'sheet' && mode === 'side') Object.assign(style, { flex: `0 0 ${SIDE_WIDTH}px`, order: 2, borderLeft: '1px solid var(--border-secondary)' });
+    if (k === 'sheet' && mode === 'drawer') {
+      Object.assign(style, {
+        position: 'absolute', left: 0, right: 0, bottom: 0, zIndex: 2, height: drawerUp ? '75%' : `${DRAWER_HEIGHT}px`,
+        overflowY: drawerUp ? 'auto' : 'hidden', background: 'var(--bg-surface)',
+        borderTop: '2px solid var(--accent-purple)', boxShadow: '0 -8px 24px rgba(0,0,0,0.5)',
+      });
+    }
+    if (k === 'map' && mode === 'drawer') style.paddingBottom = `${DRAWER_HEIGHT + 12}px`;
+    return seen.has(k) && (
+      <div key={k} ref={k === 'sheet' ? sheetRef : undefined} role="tabpanel" id={`table-tab-${k}`} aria-labelledby={`table-tabbtn-${k}`} hidden={!shown}
+        {...(k === 'sheet' && mode ? { 'aria-label': 'Your sheet, beside the map' } : {})} style={style}>
+        {k === 'sheet' && mode === 'drawer' && (
+          // A slim bar, so the folded drawer still reaches HP, AC and initiative. 📜 turns it off.
+          <button type="button" aria-expanded={drawerUp} onClick={() => setDrawerUp(u => !u)}
+            style={{ position: 'sticky', top: 0, zIndex: 3, display: 'block', width: 'calc(100% + 24px)', margin: '0 -12px 6px', padding: '3px 0', minHeight: '24px', background: 'var(--bg-elevated)', border: 'none', borderBottom: '1px solid var(--border-secondary)', color: 'var(--text-secondary)', fontFamily: 'monospace', fontSize: '0.7rem', cursor: 'pointer' }}>
+            {drawerUp ? '▼ back to the map' : '▲ the whole sheet'}
+          </button>
+        )}
+        {k !== 'sheet' && isGm && <GmKeyBanner gmKey={gmKey} names={props.names || {}} currentUser={props.currentUser} />}
+        {children}
+      </div>
+    );
+  };
   return (
-    <Frame isMobile={isMobile} onClose={onClose} title={isGm ? 'GM screen' : 'Table'} label="Close the table" wide={tab === 'map'} scroll={false}
-      right={isGm && tab !== 'sheet' && (
-        <select aria-label="Who sees the GM's rolls" value={gmRollVisibility} onChange={(e) => setGmRollVisibility(e.target.value)} style={{ ...inputStyle, width: 'auto', fontSize: '0.72rem', padding: '4px' }}>
-          <option value="gm">My rolls: hidden</option>
-          <option value="gm_secret">My rolls: secret</option>
-          <option value="public">My rolls: public</option>
-        </select>
+    <Frame isMobile={isMobile} onClose={onClose} title={isGm ? 'GM screen' : 'Table'} label="Close the table" scroll={false}
+      wide={mode === 'side' ? 'min(1360px, 100vw)' : tab === 'map'}
+      right={(
+        <>
+          {tab === 'map' && (
+            <button type="button" onClick={toggleBeside} aria-pressed={beside}
+              aria-label={beside ? 'Hide the sheet beside the map' : 'Show a sheet beside the map'}
+              title={beside ? 'Hide the sheet beside the map' : 'Show a sheet beside the map'}
+              style={{ ...btn(beside), padding: '4px 8px' }}>📜</button>
+          )}
+          {isGm && tab !== 'sheet' && (
+            <select aria-label="Who sees the GM's rolls" value={gmRollVisibility} onChange={(e) => setGmRollVisibility(e.target.value)} style={{ ...inputStyle, width: 'auto', fontSize: '0.72rem', padding: '4px' }}>
+              <option value="gm">My rolls: hidden</option>
+              <option value="gm_secret">My rolls: secret</option>
+              <option value="public">My rolls: public</option>
+            </select>
+          )}
+        </>
       )}>
       <div role="tablist" aria-label="Table" style={{ display: 'flex', gap: '4px', padding: '10px 12px', overflowX: 'auto', flexShrink: 0 }}>
         {tabs.map(([k, l]) => (
@@ -88,15 +156,17 @@ export default function TablePanel(props) {
             style={{ ...btn(tab === k), flex: '1 0 auto', ...(isMobile ? { padding: '6px 6px', fontSize: '0.72rem' } : {}) }}>{l}</button>
         ))}
       </div>
+      <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: mode === 'side' ? 'row' : 'column', position: 'relative' }}>
       {pane('sheet', (
         <SheetsTab {...props} onRoll={onSheetRoll} openId={place.sheetId || null} setOpenId={(id) => remember({ sheetId: id || null })} />
       ))}
       {pane('encounter', <EncounterTab {...shared} />)}
-      {pane('map', <MapTab {...shared} />)}
+      {pane('map', <MapTab {...shared} mapHeight={mode === 'drawer' ? `max(200px, calc(100dvh - ${DRAWER_HEIGHT + 300}px))` : undefined} />)}
       {isGm && pane('monsters', (
         <MonsterLibrary {...shared} roll={(expression, label) => props.roll({ expression, label, visibility: gmRollVisibility })} />
       ))}
       {pane('notes', <Notes {...shared} />)}
+      </div>
     </Frame>
   );
 }

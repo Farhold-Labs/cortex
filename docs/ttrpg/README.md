@@ -135,7 +135,9 @@ The sheets and the GM screen were two panels, and each opened at its start, so a
 
 Also in v2.169.0: **a GM gives a sheet to a player** (the sheet's ⋮ menu, or WHO PLAYS IT when making one). Its tokens go with it (`tokenIds`, named by the GM's device) and so do the encounters listing it, so the player moves it and gets the turn notice. `POST /api/waves/:id/sheets/:sheetId/owner`, GMs only.
 
-Not yet: the map and the sheet on screen together (a sheet beside the map on a wide screen, a compact sheet in a drawer over the map on a phone), the GM bringing everyone to the map, and targeting in encounters.
+**The sheet beside the map (v2.170.0):** on the Map tab the open sheet shows too: a column beside the map with room (1150 pixels, not a phone), else a drawer over the map's bottom that folds to the sheet's top (HP, Damage/Heal, AC, initiative) and opens to the whole sheet. 📜 in the header turns it on and off; on for players by default, off for GMs. It's the sheet pane moved, not a second copy.
+
+Not yet: the GM bringing everyone to the map, and targeting in encounters.
 
 ### Phase 5: maps — built in v2.166.0
 
