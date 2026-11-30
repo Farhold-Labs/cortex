@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { GlowText } from '../ui/SimpleComponents.jsx';
 import { SYSTEM_LABELS } from '../../utils/rolls.js';
 import { plainText } from '../../utils/plainText.js';
@@ -10,15 +10,21 @@ import Dnd5eSheet from './Dnd5eSheet.jsx';
 import GenericSheet from './GenericSheet.jsx';
 
 /**
- * Character sheets at a table (v2.159.0, docs/ttrpg/README.md phase 2): a
- * panel beside the wave on a wide screen, the whole screen on a phone. The
+ * Character sheets at a table (v2.159.0, docs/ttrpg/README.md phase 2). Since
+ * v2.169.0 they're the first tab of the table panel (TablePanel.jsx), beside
+ * the encounter and the map, rather than a panel of their own. The
  * list shows your sheets and the others you may see (the server decides);
  * a sheet opens in place, and its rolls go into the wave.
  */
 
 const VIS_LABELS = { table: 'Everyone at the table', gm: 'Only me and the GMs' };
 
-export function Frame({ isMobile, onClose, title, left, right, children, label = "Close", wide = false }) {
+/**
+ * The side panel (the whole screen on a phone). With `scroll={false}` the
+ * body doesn't scroll and its children do, so each tab of the table panel
+ * keeps its own place.
+ */
+export function Frame({ isMobile, onClose, title, left, right, children, label = "Close", wide = false, scroll = true }) {
   return (
     <aside
       role="dialog" aria-label={title}
@@ -37,29 +43,33 @@ export function Frame({ isMobile, onClose, title, left, right, children, label =
         {right}
         <button type="button" onClick={onClose} aria-label={label} style={btn()}>✕</button>
       </div>
-      <div style={{ flex: 1, overflowY: 'auto', padding: '12px', boxSizing: 'border-box' }}>{children}</div>
+      {scroll
+        ? <div style={{ flex: 1, overflowY: 'auto', padding: '12px', boxSizing: 'border-box' }}>{children}</div>
+        : <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>{children}</div>}
     </aside>
   );
 }
 
-export default function SheetsPanel({ wave, table, participants, currentUser, fetchAPI, e2ee, isMobile, showToast, onRoll, onClose, initialSheetId = null }) {
-  const [openId, setOpenId] = useState(initialSheetId);
-  const names = useMemo(() => Object.fromEntries((participants || []).map(p => [p.id, plainText(p.name || p.handle || '')])), [participants]);
+/**
+ * The sheets tab: the list, or one sheet open. Which one is open belongs to
+ * the table panel, which remembers it for the wave.
+ */
+export function SheetsTab({ wave, table, names, currentUser, fetchAPI, e2ee, isMobile, showToast, onRoll, openId, setOpenId }) {
   if (openId) {
     return (
       <OpenSheet
-        key={openId} sheetId={openId} wave={wave} table={table} names={names} fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile}
-        showToast={showToast} onRoll={onRoll} onClose={onClose} onBack={() => setOpenId(null)} currentUser={currentUser}
+        key={openId} sheetId={openId} wave={wave} table={table} names={names || {}} fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile}
+        showToast={showToast} onRoll={onRoll} onBack={() => setOpenId(null)} currentUser={currentUser}
       />
     );
   }
   return (
-    <SheetList wave={wave} table={table} names={names} fetchAPI={fetchAPI} e2ee={e2ee} isMobile={isMobile} showToast={showToast}
-      currentUser={currentUser} onOpen={setOpenId} onClose={onClose} />
+    <SheetList wave={wave} table={table} names={names || {}} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast}
+      currentUser={currentUser} onOpen={setOpenId} />
   );
 }
 
-function SheetList({ wave, table, names, fetchAPI, e2ee, isMobile, showToast, currentUser, onOpen, onClose }) {
+function SheetList({ wave, table, names, fetchAPI, e2ee, showToast, currentUser, onOpen }) {
   const [rows, setRows] = useState(null);
   const [error, setError] = useState(null);
   const [creating, setCreating] = useState(false);
@@ -107,7 +117,7 @@ function SheetList({ wave, table, names, fetchAPI, e2ee, isMobile, showToast, cu
   );
 
   return (
-    <Frame isMobile={isMobile} onClose={onClose} title="Character sheets">
+    <>
       {error && <div style={{ color: 'var(--accent-orange)', marginBottom: '8px' }}>{error}</div>}
       {!rows && !error && <div style={{ color: 'var(--text-dim)' }}>Loading…</div>}
       {rows && (
@@ -129,7 +139,7 @@ function SheetList({ wave, table, names, fetchAPI, e2ee, isMobile, showToast, cu
           {wave.encrypted && <div style={{ color: 'var(--text-dim)', fontSize: '0.7rem', marginTop: '10px' }}>🔒 Sheets in this wave are end-to-end encrypted; the server can't read them.</div>}
         </div>
       )}
-    </Frame>
+    </>
   );
 }
 
@@ -181,7 +191,7 @@ function NewSheet({ table, wave, fetchAPI, e2ee, showToast, onDone }) {
   );
 }
 
-function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, showToast, onRoll, onClose, onBack, currentUser }) {
+function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, showToast, onRoll, onBack, currentUser }) {
   const { meta, data, error, saving, change } = useSheet({ fetchAPI, e2ee, wave, sheetId });
   const [menu, setMenu] = useState(false);
   const [last, setLast] = useState(null);
@@ -221,10 +231,11 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
   const title = data ? (plainText(data.name || '') || 'Unnamed') : 'Character sheet';
   const owner = meta && meta.ownerId !== currentUser?.id ? names[meta.ownerId] : null;
   return (
-    <Frame
-      isMobile={isMobile} onClose={onClose} title={title}
-      left={<button type="button" onClick={onBack} aria-label="All sheets" style={btn()}>◀</button>}
-      right={meta && (
+    <>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
+        <button type="button" onClick={onBack} aria-label="All sheets" style={btn()}>◀</button>
+        <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--accent-amber)', fontSize: '0.95rem' }}>{title}</div>
+      {meta && (
         <span style={{ position: 'relative' }}>
           {saving && <span style={{ color: 'var(--text-dim)', fontSize: '0.7rem', marginRight: '6px' }}>saving…</span>}
           <button type="button" onClick={() => setMenu(m => !m)} aria-label="Sheet menu" aria-expanded={menu} style={btn()}>⋮</button>
@@ -239,7 +250,7 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
           )}
         </span>
       )}
-    >
+      </div>
       {owner && <div style={{ color: 'var(--text-dim)', fontSize: '0.72rem', marginBottom: '6px' }}>{owner}'s character{meta.canEdit ? ' · you can change it as GM' : ''}</div>}
       {error === 'locked' && <div style={{ color: 'var(--text-dim)' }}>🔒 Unlock encryption to read this sheet.</div>}
       {error && error !== 'locked' && <div style={{ color: 'var(--accent-orange)', marginBottom: '8px' }}>{error}</div>}
@@ -252,7 +263,7 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
           <span style={{ color: 'var(--text-secondary)', fontSize: '0.78rem', minWidth: 0 }}>{plainText(last.label)} · {last.roll.expression}</span>
         </div>
       )}
-    </Frame>
+    </>
   );
 }
 

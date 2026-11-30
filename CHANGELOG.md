@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.169.0] - 2026-11-30
+
+The table in one panel. Web client only, no migration.
+
+### Changed
+- **Character sheets and the GM screen are one panel, a tab each:** Character (Sheets for GMs), Encounter, Map, Handouts (GMs: Monsters, and Notes). Until now they were two panels: opening one closed the other, and each opened at its start (the GM screen on Encounter, the sheets on the list). A player going between the map and their sheet took three or four taps every round. Now it's one tap.
+  - **Each tab keeps its place** while the panel is open: the open sheet and how far down it you were, the map's zoom and pan, the open encounter.
+  - **The panel remembers the last tab and the open sheet** on this device, for each wave and each person, so it reopens where you left it.
+  - On a wide screen the panel widens for the map and narrows for the other tabs, as the GM screen did.
+- **A 🎲 button in the wave's title bar opens the panel.** It's there only in a wave that is a table, and only with Tabletop games switched on. The ⋮ menu entries still work: **Character sheets** opens the sheets tab, and **GM screen** (players: **Encounter, map and handouts**) opens the last other tab. The message box's **Character Sheets** opens the sheets tab.
+- The GM's "My rolls" setting shows on every tab but the sheets, where it doesn't apply.
+
+### Verified
+- **Headless only** (Chrome, 390×844 phone and 1400×900 desktop), as zoe (a player) and mal (the GM) in a table wave:
+  - The 🎲 shows in the table wave and not in an ordinary wave.
+  - A player opened their sheet, scrolled it, went to the map and back: still the same sheet at the same place. Closing and reopening came back to the map; the sheets tab still had the sheet open.
+  - mal on the same browser started on the sheets list, not zoe's sheet.
+  - The GM's five tabs fit a 390-pixel phone. The desktop panel was 460 pixels wide on the sheets and 960 on the map.
+  - No errors in the console. 880 tests pass.
+- Not tried on a phone itself.
+
 ## [2.168.1] - 2026-11-26
 
 ### Fixed

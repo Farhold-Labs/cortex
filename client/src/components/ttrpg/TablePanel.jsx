@@ -2,45 +2,101 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, useTableDoc, resealGmDocs } from '../../utils/tableDocs.js';
 import { plainText } from '../../utils/plainText.js';
 import { btn, labelStyle, inputStyle, box, Field } from './sheetUi.jsx';
-import { Frame } from './SheetsPanel.jsx';
+import { Frame, SheetsTab } from './SheetsPanel.jsx';
 import { EncounterTab } from './EncounterView.jsx';
 import { MonsterLibrary } from './MonsterViews.jsx';
 import { MapTab } from './MapPanel.jsx';
 
 /**
- * The GM's screen (v2.160.0, docs/ttrpg/README.md phase 3). GMs get the
- * encounter, their monster stat blocks and their notes; players get the
- * encounter and the handouts the GMs have shared. The server decides who
- * reads what; this only lays it out.
+ * The table panel (v2.169.0): everything at a table in one place, a tab each:
+ * the character sheets, the encounter, the map, and the handouts (GMs also
+ * get their monsters, and see the handouts as their notes). Until v2.169.0
+ * the sheets and the GM screen were two panels, opening one closed the other
+ * and each opened at its start, so a player going between the map and their
+ * sheet took three or four taps every round.
+ *
+ * Every tab stays mounted once visited, so switching keeps where it was: the
+ * open sheet, the map's zoom, the scroll. The last tab and the open sheet are
+ * remembered on this device for each wave.
+ *
+ * The GM screen (v2.160.0, docs/ttrpg/README.md phase 3): the server decides
+ * who reads what; this only lays it out.
  */
-export default function GmPanel(props) {
-  const { table, isMobile, onClose } = props;
+const PLAYER_TABS = [['sheet', 'Character'], ['encounter', 'Encounter'], ['map', 'Map'], ['notes', 'Handouts']];
+const GM_TABS = [['sheet', 'Sheets'], ['encounter', 'Encounter'], ['map', 'Map'], ['monsters', 'Monsters'], ['notes', 'Notes']];
+
+// Per person as well as per wave: two people sharing a device each come back to their own sheet.
+const PLACE_KEY = (userId, waveId) => `cortex-table-panel:${userId || ''}:${waveId}`;
+function readTablePlace(userId, waveId) {
+  try { const v = JSON.parse(localStorage.getItem(PLACE_KEY(userId, waveId)) || 'null'); return v && typeof v === 'object' ? v : {}; } catch { return {}; }
+}
+function writeTablePlace(userId, waveId, place) {
+  try { localStorage.setItem(PLACE_KEY(userId, waveId), JSON.stringify(place)); } catch { /* private mode: not remembered */ }
+}
+
+/**
+ * `request` asks for a tab ({ tab, n }: n changes on every ask, so asking for
+ * the same tab twice still switches to it). 'other' means the last tab that
+ * isn't the sheets.
+ */
+export default function TablePanel(props) {
+  const { wave, table, isMobile, onClose, request, onSheetRoll, currentUser } = props;
+  const me = currentUser?.id;
   const isGm = !!table.isGm;
-  const tabs = isGm ? [['encounter', 'Encounter'], ['map', 'Map'], ['monsters', 'Monsters'], ['notes', 'Notes']] : [['encounter', 'Encounter'], ['map', 'Map'], ['notes', 'Handouts']];
-  const [tab, setTab] = useState('encounter');
+  const tabs = isGm ? GM_TABS : PLAYER_TABS;
+  const valid = (k) => tabs.some(([t]) => t === k);
+  const pick = (want, place) => {
+    if (want === 'other') return valid(place.other) ? place.other : 'encounter';
+    if (valid(want)) return want;
+    return valid(place.tab) ? place.tab : 'sheet';
+  };
+  const [place, setPlace] = useState(() => readTablePlace(me, wave.id));
+  const [tab, setTabState] = useState(() => pick(request?.tab, place));
+  const [seen, setSeen] = useState(() => new Set([tab]));
+  const remember = (next) => setPlace(p => { const v = { ...p, ...next }; writeTablePlace(me, wave.id, v); return v; });
+  const setTab = (k) => {
+    setTabState(k);
+    setSeen(s => (s.has(k) ? s : new Set([...s, k])));
+    remember(k === 'sheet' ? { tab: k } : { tab: k, other: k });
+  };
+  useEffect(() => { if (request) setTab(pick(request.tab, readTablePlace(me, wave.id))); }, [request?.n]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!valid(tab)) setTab('sheet'); }, [isGm]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // The GM's own rolls from stat blocks: for the GMs (dice shown, result hidden) or for everyone.
   const [gmRollVisibility, setGmRollVisibility] = useState('gm');
   const shared = { ...props, isGm, gmRollVisibility };
   const gmKey = useGmKey({ ...props, isGm });
+  const pane = (k, children) => seen.has(k) && (
+    <div key={k} role="tabpanel" id={`table-tab-${k}`} aria-labelledby={`table-tabbtn-${k}`} hidden={tab !== k}
+      style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 12px 12px', boxSizing: 'border-box', display: tab === k ? 'block' : 'none' }}>
+      {k !== 'sheet' && isGm && <GmKeyBanner gmKey={gmKey} names={props.names || {}} currentUser={props.currentUser} />}
+      {children}
+    </div>
+  );
   return (
-    <Frame isMobile={isMobile} onClose={onClose} title={isGm ? 'GM screen' : 'Encounter, map and handouts'} label="Close the GM screen" wide={tab === 'map'}
-      right={isGm && (
+    <Frame isMobile={isMobile} onClose={onClose} title={isGm ? 'GM screen' : 'Table'} label="Close the table" wide={tab === 'map'} scroll={false}
+      right={isGm && tab !== 'sheet' && (
         <select aria-label="Who sees the GM's rolls" value={gmRollVisibility} onChange={(e) => setGmRollVisibility(e.target.value)} style={{ ...inputStyle, width: 'auto', fontSize: '0.72rem', padding: '4px' }}>
           <option value="gm">My rolls: hidden</option>
           <option value="gm_secret">My rolls: secret</option>
           <option value="public">My rolls: public</option>
         </select>
       )}>
-      {isGm && <GmKeyBanner gmKey={gmKey} names={props.names || {}} currentUser={props.currentUser} />}
-      <div role="tablist" style={{ display: 'flex', gap: '4px', marginBottom: '10px' }}>
-        {tabs.map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} type="button" onClick={() => setTab(k)} style={{ ...btn(tab === k), flex: 1 }}>{l}</button>)}
+      <div role="tablist" aria-label="Table" style={{ display: 'flex', gap: '4px', padding: '10px 12px', overflowX: 'auto', flexShrink: 0 }}>
+        {tabs.map(([k, l]) => (
+          <button key={k} id={`table-tabbtn-${k}`} role="tab" aria-selected={tab === k} aria-controls={`table-tab-${k}`} type="button" onClick={() => setTab(k)}
+            style={{ ...btn(tab === k), flex: '1 0 auto', ...(isMobile ? { padding: '6px 6px', fontSize: '0.72rem' } : {}) }}>{l}</button>
+        ))}
       </div>
-      {tab === 'encounter' && <EncounterTab {...shared} />}
-      {tab === 'map' && <MapTab {...shared} />}
-      {tab === 'monsters' && isGm && (
+      {pane('sheet', (
+        <SheetsTab {...props} onRoll={onSheetRoll} openId={place.sheetId || null} setOpenId={(id) => remember({ sheetId: id || null })} />
+      ))}
+      {pane('encounter', <EncounterTab {...shared} />)}
+      {pane('map', <MapTab {...shared} />)}
+      {isGm && pane('monsters', (
         <MonsterLibrary {...shared} roll={(expression, label) => props.roll({ expression, label, visibility: gmRollVisibility })} />
-      )}
-      {tab === 'notes' && <Notes {...shared} />}
+      ))}
+      {pane('notes', <Notes {...shared} />)}
     </Frame>
   );
 }
