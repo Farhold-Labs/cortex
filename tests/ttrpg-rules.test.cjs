@@ -475,8 +475,28 @@ test('a stat block action\'s damage: from its Damage field or from its text, wit
   assert.deepEqual(actionDamage({ damage: '1d6+1' }), { dice: '1d6+1', average: 4 });
   assert.deepEqual(actionDamage({ text: 'Melee Attack Roll: +4, reach 5 ft. Hit: 5 (1d6 + 2) Slashing damage.' }), { dice: '1d6+2', average: 5 });
   assert.deepEqual(actionDamage({ text: 'Hit: 1 Piercing damage.' }), { dice: null, average: 1 }, 'a fixed amount, nothing to roll');
-  assert.deepEqual(actionDamage({ text: 'Hit: 7 (1d10 + 2) Piercing damage plus 3 (1d6) Poison damage.' }), { dice: '1d10+2', average: 7 }, 'the first damage only');
+  assert.deepEqual(actionDamage({ text: 'Hit: 7 (1d10 + 2) Piercing damage plus 3 (1d6) Poison damage.' }), { dice: '1d10+2+1d6', average: 10 }, 'a second damage that always applies is added (v2.176.0)');
   assert.deepEqual(actionDamage({ damage: '2d6+3', text: 'Hit: 10 (2d6 + 3)' }), { dice: '2d6+3', average: 10 });
   assert.deepEqual(actionDamage({ text: 'The dragon roars.' }), { dice: null, average: null });
   assert.deepEqual(actionDamage({ damage: 'lots', text: 'Hit: 4 (1d4 + 2)' }), { dice: '1d4+2', average: 4 }, 'a Damage field that isn\'t dice falls back to the text');
+});
+
+test('SRD damage: conditional extras, alternatives, saves and flat amounts (v2.176.0)', async () => {
+  const { actionDamage, srdCopy } = await import('../client/src/ttrpg/monster.js');
+  // The SRD data's Damage field adds the Advantage-only 1d4; the text says 5.
+  const goblin = { attack: 4, damage: '1d6+2+1d4', text: 'Melee Attack Roll: +4, reach 5 ft. Hit: 5 (1d6 + 2) Slashing damage, plus 2 (1d4) Slashing damage if the attack roll had Advantage.' };
+  assert.deepEqual(actionDamage(goblin), { dice: '1d6+2', average: 5 }, 'damage only on a condition is left out');
+  assert.deepEqual(actionDamage({ damage: '1d6+1+2d6', text: 'Hit: 4 (1d6 + 1) bludgeoning damage plus 7 (2d6) acid damage, and if the target is wearing metal armor, its armor is corroded.' }),
+    { dice: '1d6+1+2d6', average: 11 }, 'an "and if" clause after the damage does not make the damage conditional');
+  assert.deepEqual(actionDamage({ text: 'Hit: 5 (1d6 + 2) slashing damage, or 6 (1d8 + 2) slashing damage if used with two hands.' }), { dice: '1d6+2', average: 5 }, 'an alternative is not added');
+  assert.deepEqual(actionDamage({ text: 'Hit: 10 (2d6 + 3) piercing damage. The target must make a DC 11 save, taking 7 (2d6) poison damage on a failure.' }), { dice: '2d6+3', average: 10 }, 'a later save is not part of the hit');
+  assert.deepEqual(actionDamage({ damage: '1+3d4', text: 'Hit: 1 piercing damage plus 7 (3d4) poison damage.' }), { dice: '3d4+1', average: 8 }, 'a flat first amount');
+  assert.deepEqual(actionDamage({ text: 'Hit: The target must make a DC 15 Constitution saving throw, taking 45 (10d8) poison damage on a failed save.' }), { dice: null, average: null }, 'a save is not a hit\'s damage');
+  assert.deepEqual(actionDamage({ damage: '3d8', text: 'Hit: 5 (1d6 + 2) Slashing damage.' }), { dice: '3d8', average: 13 }, 'the GM\'s own Damage field wins over text it no longer matches');
+
+  const copy = srdCopy({ id: 'goblin', srd: '2014/goblin', name: 'Goblin', actions: [{ name: 'Scimitar', text: 'Hit: 5 (1d6 + 2)', attack: 4, damage: '1d6+2' }] });
+  assert.equal(copy.id, undefined, 'the SRD id is not the document\'s');
+  assert.equal(copy.srd, '2014/goblin', 'it remembers where it came from');
+  assert.ok(copy.actions[0].id, 'actions get ids');
+  assert.deepEqual(copy.traits, [], 'missing sections are empty lists');
 });
