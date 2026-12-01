@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ABILITIES, signed, mod, newId } from '../../ttrpg/dnd5e2024.js';
-import { blankMonster, averageOf, SECTIONS } from '../../ttrpg/monster.js';
+import { blankMonster, averageOf, SECTIONS, actionDamage } from '../../ttrpg/monster.js';
 import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, useTableDoc } from '../../utils/tableDocs.js';
 import { plainText } from '../../utils/plainText.js';
 import { editionOf } from '../../srd/index.js';
@@ -122,7 +122,7 @@ function MonsterEditor({ wave, docId, fetchAPI, e2ee, roll, isMobile, showToast,
  * A stat block, read-only, with roll buttons when `roll` is given. `who`
  * prefixes roll labels (e.g. "Goblin 2").
  */
-export function StatBlock({ m, roll, who }) {
+export function StatBlock({ m, roll, who, onApply, applyTo }) {
   const name = who || plainText(m.name || '') || 'Monster';
   const line = (label, value) => value ? <div><b style={{ color: 'var(--accent-purple)' }}>{label}</b> {value}</div> : null;
   return (
@@ -153,12 +153,24 @@ export function StatBlock({ m, roll, who }) {
           {(m[key] || []).map(a => (
             <div key={a.id || a.name} style={{ marginBottom: '6px' }}>
               <b style={{ color: 'var(--text-primary)' }}>{a.name}.</b> <span style={{ whiteSpace: 'pre-wrap', color: 'var(--text-secondary)' }}>{a.text}</span>
-              {roll && (a.attack != null && a.attack !== '' || a.damage) && (
-                <span style={{ display: 'inline-flex', gap: '4px', marginLeft: '6px', flexWrap: 'wrap' }}>
-                  {a.attack != null && a.attack !== '' && <button type="button" onClick={() => roll(`1d20${Number(a.attack) ? signed(Number(a.attack)) : ''}`, `${name}: ${a.name} (to hit)`, 'attack')} style={rollBtn}>Hit {signed(Number(a.attack) || 0)}</button>}
-                  {a.damage && <button type="button" onClick={() => roll(a.damage, `${name}: ${a.name} (damage)`, 'damage')} style={rollBtn}>{a.damage}</button>}
-                </span>
-              )}
+              {(() => {
+                // Damage from the Damage field, or read from the text (v2.175.0);
+                // and, in an encounter with a target, its usual amount applied straight.
+                const dmg = actionDamage(a);
+                const hasHit = a.attack != null && a.attack !== '';
+                if (!(roll && (hasHit || dmg.dice)) && !(onApply && dmg.average)) return null;
+                return (
+                  <span style={{ display: 'inline-flex', gap: '4px', marginLeft: '6px', flexWrap: 'wrap' }}>
+                    {roll && hasHit && <button type="button" onClick={() => roll(`1d20${Number(a.attack) ? signed(Number(a.attack)) : ''}`, `${name}: ${a.name} (to hit)`, 'attack')} style={rollBtn}>Hit {signed(Number(a.attack) || 0)}</button>}
+                    {roll && dmg.dice && <button type="button" onClick={() => roll(dmg.dice, `${name}: ${a.name} (damage)`, 'damage')} style={rollBtn}>{dmg.dice}</button>}
+                    {onApply && dmg.average && (
+                      <button type="button" onClick={() => onApply(dmg.average, `${name}: ${a.name}`)} title={`Take ${dmg.average} hit points from ${applyTo || 'the target'}`}
+                        aria-label={`Apply ${dmg.average} damage from ${a.name} to ${applyTo || 'the target'}`}
+                        style={{ ...rollBtn, color: 'var(--accent-orange)', borderColor: 'var(--accent-orange)' }}>−{dmg.average} → {applyTo || 'target'}</button>
+                    )}
+                  </span>
+                );
+              })()}
             </div>
           ))}
         </div>
