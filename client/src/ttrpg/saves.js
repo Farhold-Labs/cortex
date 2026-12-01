@@ -8,6 +8,7 @@
  * hit points, and applied there, once.
  */
 import { averageOf } from './monster.js';
+import { damageTypeOf } from './damage.js';
 
 export const SAVE_ABILITIES = [['str', 'Strength'], ['dex', 'Dexterity'], ['con', 'Constitution'], ['int', 'Intelligence'], ['wis', 'Wisdom'], ['cha', 'Charisma']];
 const ABILITY_BY_NAME = Object.fromEntries(SAVE_ABILITIES.map(([k, n]) => [n.toLowerCase(), k]));
@@ -48,11 +49,11 @@ export function saveEffectOf(text) {
   }
   const rest = t.slice(at);
   // The damage on a failure: 2024 "Failure: N (dice)", 2014 the first "N (dice) … damage" after the DC.
-  const fail = /Failure:\s*(\d+)\s*\(\s*([0-9dD+\-\s]+?)\s*\)\s*[A-Za-z]+\s+damage/i.exec(rest)
-    || /(\d+)\s*\(\s*([0-9dD+\-\s]+?)\s*\)\s*[A-Za-z]+\s+damage/i.exec(rest.split(/(?<=\.)\s+(?=[A-Z])/).slice(0, 2).join(' '));
+  const fail = /Failure:\s*(\d+)\s*\(\s*([0-9dD+\-\s]+?)\s*\)\s*([A-Za-z]+)\s+damage/i.exec(rest)
+    || /(\d+)\s*\(\s*([0-9dD+\-\s]+?)\s*\)\s*([A-Za-z]+)\s+damage/i.exec(rest.split(/(?<=\.)\s+(?=[A-Z])/).slice(0, 2).join(' '));
   const dice = fail && isDice(normDice(fail[2])) ? normDice(fail[2]) : null;
   const half = /Success:\s*Half damage|half as much damage/i.test(rest);
-  return { ability, dc, dice, average: dice ? (Number(fail[1]) || averageOf(dice)) : null, onSave: dice && half ? 'half' : 'none' };
+  return { ability, dc, dice, average: dice ? (Number(fail[1]) || averageOf(dice)) : null, onSave: dice && half ? 'half' : 'none', damageType: dice ? damageTypeOf(fail[3]) : null };
 }
 
 /** What a spell's success does, from its SRD text: "half as much damage" → half. */
@@ -80,7 +81,7 @@ export function cleanEffect(x) {
   const dice = isDice(normDice(x?.dice)) ? normDice(x.dice).slice(0, 40) : '';
   return {
     schema: 1, encounterId: String(x?.encounterId || ''), name: String(x?.name || '').slice(0, 80), by: x?.by ? String(x.by).slice(0, 40) : null,
-    ability, dc, dice, damageType: String(x?.damageType || '').slice(0, 30), onSave: x?.onSave === 'none' ? 'none' : 'half',
+    ability, dc, dice, damageType: damageTypeOf(x?.damageType) || '', onSave: x?.onSave === 'none' ? 'none' : 'half',
     targets: [...new Set((Array.isArray(x?.targets) ? x.targets : []).map(String))].slice(0, 30),
     createdAt: x?.createdAt || new Date().toISOString(),
   };

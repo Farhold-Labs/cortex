@@ -15,7 +15,8 @@ import { plainText } from '../../utils/plainText.js';
 import { btn, rollBtn, labelStyle, inputStyle, box } from './sheetUi.jsx';
 import { useMonsters, StatBlock, ensureSrdMonster, srdTaken } from './MonsterViews.jsx';
 import { SrdPicker } from './SrdBrowser.jsx';
-import { useEffects, startEffect, EffectForm, SaveEffects } from './SavingThrows.jsx';
+import { useEffects, startEffect, EffectForm, SaveEffects, adjusted, RuleSelect } from './SavingThrows.jsx';
+import { parseDefenses, sheetDefenses } from '../../ttrpg/damage.js';
 import { blankEffect } from '../../ttrpg/saves.js';
 import { editionOf } from '../../srd/index.js';
 
@@ -173,6 +174,14 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   }, [isGm, e.turn, e.active]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const stat = (id) => g?.stats?.[id] || null;
+  // A combatant's damage defenses (v2.178.0): a character's from their sheet, a monster's from its stat block.
+  const defensesOf = (c) => {
+    if (!c) return null;
+    const sh = c.sheetId ? sheets[c.sheetId]?.data : null;
+    if (sh) return sheetDefenses(sh);
+    const m = c.monsterId ? monsters?.find(x => x.id === c.monsterId)?.body : null;
+    return m ? parseDefenses(m.defenses) : null;
+  };
   const setHp = (c, delta) => {
     const st = stat(c.id); if (!st) return;
     const hp = Math.max(0, Math.min(st.maxHp, (Number(st.hp) || 0) + delta));
@@ -187,9 +196,14 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   // character's on their sheet. Negative is damage, positive healing.
   const aimedAt = targeting?.encounter?.id === encounterId && targeting.target ? all.find(c => c.id === targeting.target.id) || null : null;
   const canChange = (c) => !!c && ((!!g && !!stat(c.id)) || (c.kind === 'pc' && !!c.sheetId));
-  const applyToTarget = async (delta, what) => {
+  const applyToTarget = async (raw, what, type = null) => {
     const c = aimedAt;
-    if (!canChange(c) || !delta) return;
+    if (!canChange(c) || !raw) return;
+    // Damage of a known type meets the target's defenses (v2.178.0).
+    const adj = raw < 0 && type ? adjusted(-raw, type, defensesOf(c)) : null;
+    const delta = adj ? -adj.amount : raw;
+    if (adj && !adj.amount) { showToast?.(`${what ? `${what}: ` : ''}${plainText(c.name || '')} is ${adj.why}: no damage`, 'info'); return; }
+    if (adj?.why) what = `${what ? `${what}, ` : ''}${adj.why}`;
     try {
       if (stat(c.id)) setHp(c, delta);
       else await updateSheet(fetchAPI, e2ee, wave, c.sheetId, (sh) => applyHp(sh, delta));
@@ -270,7 +284,7 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
         </div>
       )}
       {isGm && e.active && (
-        <Attacks wave={wave} table={table} encounterId={encounterId} e={e} g={g} all={all} sheets={sheets} names={names}
+        <Attacks wave={wave} table={table} encounterId={encounterId} e={e} g={g} all={all} sheets={sheets} names={names} defensesOf={defensesOf}
           stat={stat} setHp={setHp} nowGm={nowGm} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast} onShare={onShare}
           aimedAt={canChange(aimedAt) ? aimedAt : null} applyToTarget={applyToTarget}
           targeting={targeting?.encounter?.id === encounterId ? targeting : null} />
@@ -288,7 +302,7 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
       )}
       <SaveEffects effects={effects.effects} rolls={effects.rolls} all={all} me={currentUser?.id} isGm={isGm} gms={table?.gms || []}
         sheets={sheets} monsters={monsters} g={g} stat={stat} setHp={setHp} nowGm={nowGm} fetchAPI={fetchAPI} e2ee={e2ee} wave={wave}
-        roll={roll} rollQuiet={rollQuiet} gmRollVisibility={gmRollVisibility} showToast={showToast} onShare={onShare} />
+        roll={roll} rollQuiet={rollQuiet} gmRollVisibility={gmRollVisibility} showToast={showToast} onShare={onShare} defensesOf={isGm ? defensesOf : null} />
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }} role="list" aria-label="Initiative order">
         {!all.length && <div style={{ color: 'var(--text-dim)' }}>{isGm ? 'Add characters and monsters below.' : 'Nobody in the order yet.'}</div>}
@@ -349,11 +363,11 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
               {isGm && block && openBlock === c.id && (
                 <StatBlock m={block} who={plainText(c.name)}
                   onSaveEffect={e.active ? (spec) => setNewEffect({ ...blankEffect(encounterId), ...spec, name: `${plainText(c.name)}: ${spec.name}`, by: c.id, targets: aimedAt && aimedAt.id !== c.id ? [aimedAt.id] : [], createdAt: new Date().toISOString() }) : undefined}
-                  onApply={canChange(aimedAt) && aimedAt.id !== c.id ? (n, what) => applyToTarget(-n, what) : undefined}
+                  onApply={canChange(aimedAt) && aimedAt.id !== c.id ? (n, what, type) => applyToTarget(-n, what, type) : undefined}
                   applyTo={aimedAt ? plainText(aimedAt.name || '') : null}
-                  roll={(expression, label, kind) => roll({
+                  roll={(expression, label, kind, damageType) => roll({
                   expression, visibility: gmRollVisibility,
-                  ...(kind && targeting?.encounter?.id === encounterId ? targeting.aim(kind, label) : { label }),
+                  ...(kind && targeting?.encounter?.id === encounterId ? targeting.aim(kind, label, null, damageType) : { label }),
                 })} />
               )}
             </div>
@@ -405,8 +419,9 @@ const OUTCOME = {
 };
 const ATTACKS_SHOWN = 8;
 
-function Attacks({ wave, table, encounterId, e, g, all, sheets, names, stat, setHp, nowGm, fetchAPI, e2ee, showToast, onShare, targeting, aimedAt, applyToTarget }) {
+function Attacks({ wave, table, encounterId, e, g, all, sheets, names, stat, setHp, nowGm, fetchAPI, e2ee, showToast, onShare, targeting, aimedAt, applyToTarget, defensesOf }) {
   const [rolls, setRolls] = useState([]);
+  const [choice, setChoice] = useState({}); // the GM's ×1 ½ ×2 0, by roll
   const [busy, setBusy] = useState(null);
   const load = useCallback(async () => {
     try {
@@ -422,10 +437,10 @@ function Attacks({ wave, table, encounterId, e, g, all, sheets, names, stat, set
   const sheetOf = (c) => (c?.sheetId && sheets[c.sheetId]?.data && isDnd5e(sheets[c.sheetId].data.system) ? sheets[c.sheetId].data : null);
   const acOf = (c) => { const st = stat(c.id); if (st?.ac != null && st.ac !== '') return Number(st.ac); const sh = sheetOf(c); return sh ? derive(sh).armorClass.value : null; };
   const canApply = (c) => !!g && (!!stat(c.id) || !!sheetOf(c));
-  const apply = async (r, c, sign) => {
+  const apply = async (r, c, sign, amount = null) => {
     setBusy(r.id);
     try {
-      const n = sign * (Number(r.total) || 0);
+      const n = sign * (amount ?? (Number(r.total) || 0));
       if (stat(c.id)) setHp(c, n);
       else await updateSheet(fetchAPI, e2ee, wave, c.sheetId, (s) => applyHp(s, n));
       nowGm(d => { d.applied = [...(d.applied || []), r.id].slice(-200); });
@@ -463,12 +478,17 @@ function Attacks({ wave, table, encounterId, e, g, all, sheets, names, stat, set
           );
         }
         const done = applied.has(r.id);
+        // Against the target's defenses (v2.178.0), when the roll says its type.
+        const adj = r.total != null ? adjusted(Number(r.total) || 0, ref.damageType, defensesOf?.(t), choice[r.id]) : null;
         return (
           <div key={r.id} style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }} data-aimed="damage">
-            <span style={{ flex: 1, minWidth: '10em' }}>{who} → {nameOf(t)}: <strong>{r.total}</strong></span>
+            <span style={{ flex: 1, minWidth: '10em' }}>{who} → {nameOf(t)}: <strong>{r.total}</strong>{ref.damageType ? <span style={{ color: 'var(--text-dim)' }}> {ref.damageType}</span> : ''}
+              {adj && adj.amount !== Number(r.total) && <span> → <strong>{adj.amount}</strong></span>}
+              {adj?.why && <span style={{ color: 'var(--accent-purple)' }}> · {adj.why}</span>}</span>
             {done ? <span style={{ color: 'var(--text-dim)' }}>✓ applied</span> : canApply(t) ? (
               <>
-                <button type="button" disabled={busy === r.id} onClick={() => apply(r, t, -1)} style={{ ...btn(), minHeight: '28px', padding: '2px 8px', color: 'var(--accent-orange)' }}>Apply as damage</button>
+                {adj && <RuleSelect value={choice[r.id] ?? adj.rule} label={`Damage multiplier for ${nameOf(t)}`} onChange={(v) => setChoice(cs => ({ ...cs, [r.id]: v }))} />}
+                <button type="button" disabled={busy === r.id} onClick={() => apply(r, t, -1, adj ? adj.amount : null)} style={{ ...btn(), minHeight: '28px', padding: '2px 8px', color: 'var(--accent-orange)' }}>Apply as damage</button>
                 <button type="button" disabled={busy === r.id} onClick={() => apply(r, t, 1)} style={{ ...btn(), minHeight: '28px', padding: '2px 8px', color: 'var(--accent-green)' }}>as healing</button>
               </>
             ) : <span style={{ color: 'var(--text-dim)', fontSize: '0.7rem' }}>no hit points to change</span>}

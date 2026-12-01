@@ -3,6 +3,7 @@
  * action can carry an attack bonus and damage dice, which become roll buttons.
  */
 import { newId, mod } from './dnd5e2024.js';
+import { damageTypeOf } from './damage.js';
 
 export function blankMonster(name = '') {
   return {
@@ -53,12 +54,12 @@ export function hitDamage(text) {
   const parts = [...sentence.matchAll(/(\d+)\s*\(\s*([0-9dD+\-\s]+?)\s*\)/g)];
   if (!parts.length) {
     const flat = /^(\d+)\b/.exec(sentence);
-    return flat ? { dice: null, all: null, average: Number(flat[1]) || null } : null;
+    return flat ? { dice: null, all: null, average: Number(flat[1]) || null, type: damageTypeOf(sentence.slice(flat[0].length, flat[0].length + 30)) } : null;
   }
-  const dice = []; const all = []; let average = 0;
+  const dice = []; const all = []; let average = 0; let type = null;
   // "Hit: 1 Piercing damage plus 7 (3d4) Poison damage": a flat first amount.
   const flat = parts[0].index > 0 ? /^(\d+)\s+[a-z]+\s+damage\b/i.exec(sentence) : null;
-  if (flat) average += Number(flat[1]);
+  if (flat) { average += Number(flat[1]); type = damageTypeOf(flat[0]); }
   parts.forEach((p, i) => {
     if (i > 0 || flat) {
       const before = sentence.slice(i > 0 ? parts[i - 1].index + parts[i - 1][0].length : 0, p.index);
@@ -70,10 +71,11 @@ export function hitDamage(text) {
     all.push(d);
     if ((i > 0 || flat) && /^\s*[a-z]+\s+damage\s+if\b/i.test(after)) return; // only on a condition
     dice.push(d); average += Number(p[1]) || 0;
+    if (!type) type = damageTypeOf(after.slice(0, 30)); // the first damage's type stands for the whole roll
   });
-  if (!dice.length) return flat ? { dice: null, all: null, average } : null;
+  if (!dice.length) return flat ? { dice: null, all: null, average, type } : null;
   const plusFlat = flat ? `+${flat[1]}` : '';
-  return { dice: dice.join('+') + plusFlat, all: all.join('+') + plusFlat, average: average || null };
+  return { dice: dice.join('+') + plusFlat, all: all.join('+') + plusFlat, average: average || null, type };
 }
 
 /**
@@ -87,9 +89,11 @@ export function actionDamage(a) {
   const own = normDice(a?.damage);
   const hit = hitDamage(a?.text);
   const ownOk = isDice(own);
-  if (hit && (!ownOk || own === hit.dice || own === hit.all)) return { dice: hit.dice, average: hit.average };
-  if (ownOk) return { dice: own, average: averageOf(own) };
-  return { dice: null, average: null };
+  // The type (v2.178.0): the action's own, else the text's first.
+  const type = damageTypeOf(a?.damageType) || hit?.type || null;
+  if (hit && (!ownOk || own === hit.dice || own === hit.all)) return { dice: hit.dice, average: hit.average, type };
+  if (ownOk) return { dice: own, average: averageOf(own), type };
+  return { dice: null, average: null, type };
 }
 
 /** A copy of an SRD stat block for the GM's library: theirs to change, each action with an id. */

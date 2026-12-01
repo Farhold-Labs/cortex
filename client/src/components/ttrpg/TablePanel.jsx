@@ -97,13 +97,13 @@ export default function TablePanel(props) {
     setTarget: (combatantId) => setAim(combatantId ? { encounterId: running.id, combatantId } : null),
     // An initiative roll from a sheet counts for that sheet's place in the
     // running encounter, if it hasn't one yet (v2.173.0).
-    aim: (kind, label, sheetId = null) => {
+    aim: (kind, label, sheetId = null, damageType = null) => {
       if (kind === 'initiative') {
         const c = unrolledFor(running.data, me, sheetId);
         return c ? { label, ref: initiativeRef(running.id, c.id) } : { label };
       }
       return target
-        ? { label: `${label} → ${plainText(target.name || '')}`, ref: targetRef(kind, running.id, target.id) }
+        ? { label: `${label} → ${plainText(target.name || '')}`, ref: targetRef(kind, running.id, target.id, damageType) }
         : { label };
     },
   } : null;
@@ -196,7 +196,7 @@ export default function TablePanel(props) {
       {pane('encounter', <EncounterTab {...shared} />)}
       {pane('map', <MapTab {...shared} arrive={arrive} mapHeight={mode === 'drawer' ? `max(200px, calc(100dvh - ${DRAWER_HEIGHT + 300}px))` : undefined} />)}
       {isGm && pane('monsters', (
-        <MonsterLibrary {...shared} roll={(expression, label, kind) => props.roll({ expression, visibility: gmRollVisibility, ...(kind && targeting ? targeting.aim(kind, label) : { label }) })} />
+        <MonsterLibrary {...shared} roll={(expression, label, kind, damageType) => props.roll({ expression, visibility: gmRollVisibility, ...(kind && targeting ? targeting.aim(kind, label, null, damageType) : { label }) })} />
       ))}
       {pane('notes', <Notes {...shared} />)}
       </div>
