@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.175.1] - 2026-12-01
+
+A dependency fix and the rebuilt standby recorded. No migration.
+
 ### Security
 
 - **`cross-spawn` forced to 7.1.x in the client** (npm `overrides`). GHSA-ghv9-86vm-4v8m (critical, published 2026-12-01): command injection when spawning batch files on Windows, fixed in 7.1.0. It came in only through `@capacitor/cli` → `@ionic/utils-subprocess` (7.0.6), a build tool that neither the servers nor the app run, and the bug is Windows-only. It still failed the dependency audit on every pull request. The audit gate passes with 7.1.2; `npx cap --version` and the client build still work.
