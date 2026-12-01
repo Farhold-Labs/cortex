@@ -13,7 +13,9 @@ import { listSheets, openSheet, onSheetUpdated, updateSheet } from '../../utils/
 import { currentEncounter } from '../../ttrpg/map.js';
 import { plainText } from '../../utils/plainText.js';
 import { btn, rollBtn, labelStyle, inputStyle, box } from './sheetUi.jsx';
-import { useMonsters, StatBlock } from './MonsterViews.jsx';
+import { useMonsters, StatBlock, ensureSrdMonster, srdTaken } from './MonsterViews.jsx';
+import { SrdPicker } from './SrdBrowser.jsx';
+import { editionOf } from '../../srd/index.js';
 
 /**
  * Initiative and encounters (v2.160.0). The GM runs it; everyone at the table
@@ -340,6 +342,7 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
 
       {isGm && e.active && (
         <AddCombatants adding={adding} setAdding={setAdding} sheets={sheets} names={names} monsters={monsters} e={e} g={g}
+          wave={wave} edition={editionOf(table?.system)} fetchAPI={fetchAPI} e2ee={e2ee} showToast={showToast}
           rollQuiet={rollQuiet} onAdd={(list, stats, hidden) => {
             if (stats && Object.keys(stats).length) nowGm(d => { d.stats = { ...(d.stats || {}), ...stats }; if (hidden) d.hidden = [...(d.hidden || []), ...list]; });
             else if (hidden) nowGm(d => { d.hidden = [...(d.hidden || []), ...list]; });
@@ -488,8 +491,21 @@ function HpRow({ c, st, setHp }) {
   );
 }
 
-function AddCombatants({ adding, setAdding, sheets, names, monsters, e, g, rollQuiet, onAdd }) {
+function AddCombatants({ adding, setAdding, sheets, names, monsters: library, e, g, rollQuiet, onAdd, wave, edition, fetchAPI, e2ee, showToast }) {
   const [monsterId, setMonsterId] = useState('');
+  // An SRD monster chosen here goes into the library first (v2.176.0); until
+  // the library reloads, the new stat block is kept here so it can be added.
+  const [fromSrd, setFromSrd] = useState(false);
+  const [fresh, setFresh] = useState(null);
+  const monsters = fresh && !(library || []).some(m => m.id === fresh.id) ? [...(library || []), fresh] : library;
+  const pickSrd = async (m) => {
+    try {
+      const { doc, added } = await ensureSrdMonster({ fetchAPI, e2ee, wave, monsters, m });
+      if (added) { setFresh(doc); showToast?.(`${m.name} added to your stat blocks`, 'success'); }
+      setMonsterId(doc.id);
+      setFromSrd(false);
+    } catch (err) { showToast?.(err.message || 'Could not add the monster', 'error'); }
+  };
   const [count, setCount] = useState(1);
   const [hpMode, setHpMode] = useState('average');
   const [hidden, setHidden] = useState(false);
@@ -542,9 +558,15 @@ function AddCombatants({ adding, setAdding, sheets, names, monsters, e, g, rollQ
           ))}
         </div>
       )}
-      {adding === 'monster' && (
+      {adding === 'monster' && fromSrd && (
+        <SrdPicker edition={edition} kind="monsters" title="Monsters from the SRD" pickLabel="Use this one"
+          taken={srdTaken(monsters, edition)} takenLabel="Already in your stat blocks"
+          onClose={() => setFromSrd(false)} onPick={pickSrd} />
+      )}
+      {adding === 'monster' && !fromSrd && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          {!monsters?.length && <div style={{ color: 'var(--text-dim)' }}>No stat blocks yet: make some in Monsters.</div>}
+          <button type="button" onClick={() => setFromSrd(true)} style={{ ...btn(), alignSelf: 'flex-start' }}>+ From the SRD</button>
+          {!monsters?.length && <div style={{ color: 'var(--text-dim)' }}>No stat blocks yet: pick one from the SRD, or make your own in Monsters.</div>}
           {monsters?.length > 0 && (
             <>
               <select aria-label="Monster" value={monsterId} onChange={(ev) => setMonsterId(ev.target.value)} style={inputStyle}>

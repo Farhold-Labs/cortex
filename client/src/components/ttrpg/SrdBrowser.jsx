@@ -64,7 +64,7 @@ export function SrdEntry({ kind, x, roll }) {
  * A searchable list. With `onPick`, each open entry has a button to take it
  * (into a sheet or the GM's stat blocks).
  */
-export function SrdList({ edition, kind, onPick, pickLabel = 'Add', roll, filter: fixedFilter, onPickMany, taken }) {
+export function SrdList({ edition, kind, onPick, pickLabel = 'Add', roll, filter: fixedFilter, onPickMany, taken, takenLabel = 'Already on the sheet' }) {
   const [selected, setSelected] = useState([]);
   const [all, setAll] = useState(null);
   const [error, setError] = useState(null);
@@ -115,7 +115,7 @@ export function SrdList({ edition, kind, onPick, pickLabel = 'Add', roll, filter
         <div key={x.id}>
           <div style={{ display: 'flex', gap: '6px', alignItems: 'stretch' }}>
             {onPickMany && (
-              <label style={{ ...box, display: 'flex', alignItems: 'center', padding: '0 8px' }} title={taken?.has(x.id) ? 'Already on the sheet' : undefined}>
+              <label style={{ ...box, display: 'flex', alignItems: 'center', padding: '0 8px' }} title={taken?.has(x.id) ? takenLabel : undefined}>
                 <input type="checkbox" aria-label={`Choose ${x.name}`} disabled={taken?.has(x.id)} checked={taken?.has(x.id) || selected.includes(x.id)}
                   onChange={(e) => setSelected(sel => (e.target.checked ? [...sel, x.id] : sel.filter(y => y !== x.id)))} />
               </label>
@@ -138,7 +138,7 @@ export function SrdList({ edition, kind, onPick, pickLabel = 'Add', roll, filter
       {onPickMany && selected.length > 0 && (
         <div style={{ position: 'sticky', bottom: 0, padding: '8px 0', background: 'var(--bg-surface)', display: 'flex', gap: '6px' }}>
           <button type="button" onClick={() => { onPickMany(all.filter(x => selected.includes(x.id))); setSelected([]); }} style={btn(true)}>
-            Add {selected.length} {kind === 'spells' ? `spell${selected.length === 1 ? '' : 's'}` : ''}
+            Add {selected.length} {kind === 'spells' ? `spell${selected.length === 1 ? '' : 's'}` : kind === 'monsters' ? `monster${selected.length === 1 ? '' : 's'}` : ''}
           </button>
           <button type="button" onClick={() => setSelected([])} style={btn()}>Clear</button>
         </div>
@@ -148,7 +148,7 @@ export function SrdList({ edition, kind, onPick, pickLabel = 'Add', roll, filter
 }
 
 /** A picker that takes over a panel's body, with a way back. */
-export function SrdPicker({ edition, kind, onPick, onClose, pickLabel, title, filter, onPickMany, taken, extra }) {
+export function SrdPicker({ edition, kind, onPick, onClose, pickLabel, title, filter, onPickMany, taken, takenLabel, extra }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
       <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
@@ -158,7 +158,7 @@ export function SrdPicker({ edition, kind, onPick, onClose, pickLabel, title, fi
         <span style={{ color: 'var(--text-dim)', fontSize: '0.7rem' }}>SRD {edition === '2014' ? '5.1 (2014)' : '5.2 (2024)'}</span>
       </div>
       {extra}
-      <SrdList edition={edition} kind={kind} onPick={onPick} pickLabel={pickLabel} filter={filter} onPickMany={onPickMany} taken={taken} />
+      <SrdList edition={edition} kind={kind} onPick={onPick} pickLabel={pickLabel} filter={filter} onPickMany={onPickMany} taken={taken} takenLabel={takenLabel} />
     </div>
   );
 }
