@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ABILITIES, signed, mod, newId } from '../../ttrpg/dnd5e2024.js';
-import { blankMonster, averageOf, SECTIONS, actionDamage } from '../../ttrpg/monster.js';
+import { blankMonster, averageOf, SECTIONS, actionDamage, srdCopy } from '../../ttrpg/monster.js';
 import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, useTableDoc } from '../../utils/tableDocs.js';
 import { plainText } from '../../utils/plainText.js';
 import { editionOf } from '../../srd/index.js';
@@ -23,6 +23,26 @@ export function useMonsters({ fetchAPI, e2ee, wave }) {
   useEffect(() => { load(); }, [load]);
   useEffect(() => onTableDocUpdated(({ waveId, kind }) => { if (waveId === wave.id && kind === 'monster') load(); }), [wave.id, load]);
   return monsters;
+}
+
+/**
+ * SRD monsters already in the library (v2.176.0), as the SRD list's ids for
+ * one edition: a copy remembers where it came from in `srd` ("2014/goblin").
+ */
+export function srdTaken(monsters, edition) {
+  return new Set((monsters || []).map(d => d.body?.srd).filter(s => typeof s === 'string' && s.startsWith(`${edition}/`)).map(s => s.slice(edition.length + 1)));
+}
+
+/**
+ * An SRD monster's stat block in the library (v2.176.0): the copy already
+ * there, or a new one. { doc: { id, body }, added }.
+ */
+export async function ensureSrdMonster({ fetchAPI, e2ee, wave, monsters, m }) {
+  const have = (monsters || []).find(d => d.body?.srd && d.body.srd === m.srd);
+  if (have) return { doc: have, added: false };
+  const body = srdCopy(m);
+  const doc = await createTableDoc(fetchAPI, e2ee, wave, { kind: 'monster', data: body });
+  return { doc: { ...doc, body }, added: true };
 }
 
 export function MonsterLibrary({ wave, table, fetchAPI, e2ee, showToast, roll, isMobile }) {
@@ -58,14 +78,30 @@ export function MonsterLibrary({ wave, table, fetchAPI, e2ee, showToast, roll, i
   };
 
   if (picking) {
+    const edition = editionOf(table?.system);
+    // A copy: the GM can change it without touching the reference. One
+    // already in the library opens instead of being copied again (v2.176.0).
+    const addMany = async (list) => {
+      let n = 0;
+      for (const m of list) {
+        try { if ((await ensureSrdMonster({ fetchAPI, e2ee, wave, monsters, m })).added) n++; }
+        catch (err) { showToast?.(err.message || `Could not add ${m.name}`, 'error'); break; }
+      }
+      if (n) showToast?.(`Added ${n} stat block${n === 1 ? '' : 's'}`, 'success');
+      setPicking(false);
+    };
     return (
-      <SrdPicker edition={editionOf(table?.system)} kind="monsters" title="Monsters from the SRD" pickLabel="Add to my stat blocks"
+      <SrdPicker edition={edition} kind="monsters" title="Monsters from the SRD" pickLabel="Add to my stat blocks"
+        taken={srdTaken(monsters, edition)} takenLabel="Already in your stat blocks"
         onClose={() => setPicking(false)}
+        onPickMany={addMany}
         onPick={async (m) => {
-          // A copy: the GM can change it without touching the reference.
-          const { id: _srdId, ...copy } = m;
-          await create(JSON.parse(JSON.stringify(copy)));
-          setPicking(false);
+          try {
+            const { doc, added } = await ensureSrdMonster({ fetchAPI, e2ee, wave, monsters, m });
+            if (!added) showToast?.(`${m.name} is already in your stat blocks`, 'info');
+            setPicking(false);
+            setOpenId(doc.id);
+          } catch (err) { showToast?.(err.message || 'Could not add the monster', 'error'); }
         }} />
     );
   }

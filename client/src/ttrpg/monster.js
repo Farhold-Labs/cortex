@@ -30,20 +30,73 @@ export function averageOf(formula) {
   return ok ? Math.max(1, Math.floor(total)) : null;
 }
 
+const normDice = (d) => String(d || '').replace(/\s+/g, '').toLowerCase();
+const isDice = (d) => /^\d*d\d+([+-]\d*d?\d+)*$/i.test(d);
+
 /**
- * An action's damage (v2.175.0): its dice, from the Damage field or else
- * from the text as the stat block prints it ("Hit: 5 (1d6 + 2) Slashing
- * damage"), and its usual amount (the number printed, or the dice's
- * average). Only the first damage in the text; "plus 3 (1d6) Poison" is the
- * GM's to add. { dice, average }, each null if there is none.
+ * The damage a hit does, read from the text as the stat block prints it
+ * (v2.176.0): the first sentence after "Hit:", its first amount and every
+ * "plus N (dice)" after it, except one that applies only on a condition
+ * ("plus 2 (1d4) Slashing damage if the attack roll had Advantage"). An
+ * alternative ("or 6 (1d8 + 2) … with two hands") and later sentences
+ * (a save's damage) are not part of it. `all` is the dice with the
+ * conditional extras included, which is how the SRD data's Damage field
+ * was generated. Null when the text has no hit.
+ */
+export function hitDamage(text) {
+  const t = String(text || '');
+  const at = /Hit:\s*/.exec(t);
+  if (!at) return null;
+  const rest = t.slice(at.index + at[0].length);
+  const sentence = rest.slice(0, (/\.(\s|$)/.exec(rest) || { index: rest.length }).index);
+  if (!/^\d/.test(sentence)) return null; // "Hit: The target must make a … saving throw": a save, not a hit's damage
+  const parts = [...sentence.matchAll(/(\d+)\s*\(\s*([0-9dD+\-\s]+?)\s*\)/g)];
+  if (!parts.length) {
+    const flat = /^(\d+)\b/.exec(sentence);
+    return flat ? { dice: null, all: null, average: Number(flat[1]) || null } : null;
+  }
+  const dice = []; const all = []; let average = 0;
+  // "Hit: 1 Piercing damage plus 7 (3d4) Poison damage": a flat first amount.
+  const flat = parts[0].index > 0 ? /^(\d+)\s+[a-z]+\s+damage\b/i.exec(sentence) : null;
+  if (flat) average += Number(flat[1]);
+  parts.forEach((p, i) => {
+    if (i > 0 || flat) {
+      const before = sentence.slice(i > 0 ? parts[i - 1].index + parts[i - 1][0].length : 0, p.index);
+      if (!/\bplus\b/i.test(before)) return; // "or …": an alternative
+    }
+    const after = sentence.slice(p.index + p[0].length, parts[i + 1]?.index ?? sentence.length);
+    const d = normDice(p[2]);
+    if (!isDice(d)) return;
+    all.push(d);
+    if ((i > 0 || flat) && /^\s*[a-z]+\s+damage\s+if\b/i.test(after)) return; // only on a condition
+    dice.push(d); average += Number(p[1]) || 0;
+  });
+  if (!dice.length) return flat ? { dice: null, all: null, average } : null;
+  const plusFlat = flat ? `+${flat[1]}` : '';
+  return { dice: dice.join('+') + plusFlat, all: all.join('+') + plusFlat, average: average || null };
+}
+
+/**
+ * An action's damage (v2.175.0): its dice and its usual amount, for the roll
+ * button and for applying it straight to a target. The text wins when the
+ * Damage field says the same thing or nothing (the SRD's Damage field adds
+ * in conditional extras, v2.176.0); a Damage field of the GM's own wins
+ * otherwise. { dice, average }, each null if there is none.
  */
 export function actionDamage(a) {
-  const own = String(a?.damage || '').replace(/\s+/g, '');
-  const m = /Hit:\s*(\d+)\s*(?:\(\s*([0-9dD+\-\s]+?)\s*\))?/.exec(String(a?.text || ''));
-  const fromText = m?.[2] ? m[2].replace(/\s+/g, '').toLowerCase() : '';
-  const dice = [own, fromText].find(d => /^\d*d\d+([+-]\d*d?\d+)*$/i.test(d)) || null;
-  const average = own && dice === own ? averageOf(own) : (m ? Number(m[1]) || null : (dice ? averageOf(dice) : null));
-  return { dice, average };
+  const own = normDice(a?.damage);
+  const hit = hitDamage(a?.text);
+  const ownOk = isDice(own);
+  if (hit && (!ownOk || own === hit.dice || own === hit.all)) return { dice: hit.dice, average: hit.average };
+  if (ownOk) return { dice: own, average: averageOf(own) };
+  return { dice: null, average: null };
+}
+
+/** A copy of an SRD stat block for the GM's library: theirs to change, each action with an id. */
+export function srdCopy(m) {
+  const { id: _srdId, ...copy } = JSON.parse(JSON.stringify(m || {}));
+  for (const [key] of SECTIONS) copy[key] = (copy[key] || []).map(a => ({ id: newId(), ...a }));
+  return { ...blankMonster(), ...copy, schema: 1 };
 }
 
 export const SECTIONS = [['traits', 'Traits'], ['actions', 'Actions'], ['bonusActions', 'Bonus actions'], ['reactions', 'Reactions'], ['legendary', 'Legendary actions']];

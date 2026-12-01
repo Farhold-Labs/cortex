@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.176.0] - 2026-12-01
+
+SRD monsters for the GM, quicker, and the right damage. Web client only, no migration.
+
+### Added
+
+- **Add SRD monsters from inside an encounter.** Add → Monsters has **+ From the SRD**: search, tap **Use this one**, and the monster goes into the GM's stat blocks (if it isn't there already) and is chosen, ready to add with a count and average or rolled HP. Until now an empty library said "make some in Monsters", and the GM had to leave the encounter to do it.
+- **Several at once in the Monsters tab.** The SRD picker has check boxes and **Add N monsters**.
+
+### Fixed
+
+- **No more duplicate copies.** A copy remembers its SRD id (`srd`, as it always has); the picker now marks those as "Already in your stat blocks", and picking one opens the copy instead of making another. Dev's test table had three Goblin Warriors from repeat picks.
+- **Damage only on a condition is no longer counted.** The SRD data's Damage field adds every damage dice in an action, so the 2024 Goblin Warrior and Goblin Boss read `1d6+2+1d4`, including the 1d4 that applies only with Advantage. Their roll button rolled it every time, and v2.175.0's **−N → target** took 8 instead of 5. `actionDamage()` now reads the text first (`hitDamage()`): the first sentence after "Hit:", each "plus N (dice)" that always applies, not one followed by "damage if", not an alternative ("or … with two hands"), not a save in a later sentence. The 2014 Flying Snake's "Hit: 1 piercing damage plus 7 (3d4) poison damage" now gives `3d4+1` and 8 (it was `1+3d4`, which isn't dice, and read as 1). A Damage field of the GM's own still wins when it no longer matches the text. Measured across both SRDs (1,990 actions): exactly those five change, none loses its damage, and none gains damage it shouldn't (the Guardian Naga's "Hit: The target must make a … saving throw" is left alone). Because it's read at display time, stat blocks already copied into a library are fixed too.
+
+Verified headlessly on dev as the GM, desktop and phone: two goblins added at once, the third already there marked and opened instead of copied, its Scimitar rolling `1d6+2`; two wolves added to a running encounter straight from the SRD. Dev's table was put back afterwards.
+
 ## [2.175.1] - 2026-12-01
 
 A dependency fix and the rebuilt standby recorded. No migration.
