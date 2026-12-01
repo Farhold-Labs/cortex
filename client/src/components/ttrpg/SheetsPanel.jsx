@@ -212,8 +212,8 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
   useEffect(() => () => clearTimeout(lastTimer.current), []);
 
   // An attack or damage roll goes at the target, if one is chosen (v2.172.0).
-  const roll = useCallback(async (expression, label, kind) => {
-    const aimed = kind && targeting ? targeting.aim(kind, label, sheetId) : { label };
+  const roll = useCallback(async (expression, label, kind, damageType) => {
+    const aimed = kind && targeting ? targeting.aim(kind, label, sheetId, damageType) : { label };
     const r = await onRoll({ expression, ...aimed });
     if (r) {
       setLast({ label: aimed.label, roll: r });

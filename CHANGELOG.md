@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.178.0] - 2026-12-01
+
+Resistances, vulnerabilities and immunities. Web client only, no migration.
+
+### Added
+
+- **Damage meets the target's defenses.** On the GM's screen, damage of a known type is halved for a resistance (rounded down), doubled for a vulnerability, halved then doubled for both, and made nothing for an immunity, with the reason beside it ("Kaylee Frye → Skeleton: 1 bludgeoning → 2 · vulnerable bludgeoning"). A **×1 ½ ×2 0** choice beside each changes it: for a magic weapon against "nonmagical" resistance, or a type nobody wrote down. It applies to aimed damage rolls in 🎯 Attacks, to saving throws (each target's "takes 9 (of 19) · resists fire"), and to a stat block's **−N → target** button. An immune target takes nothing and gets no Apply button.
+- **Where the defenses come from.** A monster's: its stat block's defenses line, read as the SRD writes it ("Resistances: cold, bludgeoning, piercing, and slashing from nonmagical weapons; Immunities: fire, poison"; `parseDefenses()`). 158 of the 2024 SRD's monsters and 165 of the 2014 SRD's have damage defenses, and every one is read except the Half-Dragon's, whose resistance is chosen. The 2014 "from nonmagical weapons" is kept and shown, so the GM can decide. A GM's own stat block takes the same form (the field now shows it as a hint). A character's: new **Damage resistances, vulnerabilities and immunities** in About on the sheet, shown under conditions ("Resists fire").
+- **Where the type comes from.** A sheet attack's type, a spell's (kept when it's taken from the SRD; looked up for spells taken before), a stat-block action's text ("Hit: 5 (1d6 + 2) Slashing damage"; `actionDamage().type`), a saving throw's (read from the stat block, the spell, or chosen in the form). An aimed damage roll carries its type in its ref, `dmg:<encounter>:<combatant>:fire`; refs without one still work. A roll with several types (a bite plus poison) counts as its first.
+
+Verified headlessly on dev, a GM on desktop and a player on a phone: the player's warhammer (1 bludgeoning) against a Skeleton showed and applied 2 (vulnerable); a 4d6 fire trap rolled 19, Kaylee (resists fire, set on her sheet) took 9, and the skeleton, set to ½ by the GM, took 9 ("set by you"); poison gas against the skeleton showed "takes 0 (of 12) · immune poison" with nothing to apply. Not tried: the stat block's −N button with a type (the same calculation). Dev's table and sheet were put back.
+
 ## [2.177.0] - 2026-12-01
 
 Saving throws for spells and monsters' effects, and a security update to the WebSocket library. No migration; a new kind of table document (`effect`).
