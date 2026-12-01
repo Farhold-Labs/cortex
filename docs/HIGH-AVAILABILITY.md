@@ -170,7 +170,7 @@ HTTP challenges only work on the box the name currently points at, so a standby 
 
 ## 7. Where the standby lives
 
-**One new box, `201.79.38.210`** (see *Current state*), outside Bluehost, hosting both nodes as two users the way the Bluehost box does. That's cheaper than one per node, but a standby failure is shared too.
+**One new box, `167.99.171.170`** (see *Current state*), outside Bluehost, hosting both nodes as two users the way the Bluehost box does. That's cheaper than one per node, but a standby failure is shared too.
 
 **Considered and not used:** the two old DigitalOcean droplets, `147.182.175.15` (farhold's old box) and `137.184.55.252` (PMP's). They're still running, with their APIs stopped and nginx forwarding to Bluehost, and remain on the decommission list.
 
@@ -192,13 +192,18 @@ HTTP challenges only work on the box the name currently points at, so a standby 
 
 ## Current state
 
-**Standby box: `201.79.38.210`** (hostname `Cortex`; region `mkc1` in its metadata). Set up 2026-10-26 to match the Bluehost primary:
+**Standby box: `167.99.171.170`** (DigitalOcean droplet, hostname `cortex-standby`, region `sfo2`, 1 vCPU and 2 GB). Rebuilt on 2026-12-01 to match the Bluehost primary.
+
+**Why it was rebuilt:** the first standby, `201.79.38.210`, was a 2 vCPU / 4 GB droplet (`s5-2vcpu-4gb-30gb`) and cost $37.38 for November. DigitalOcean charges a droplet's flat rate whether it is busy or idle, and the standby was 99.8% idle. Both sites together use about 630 MB on the primary, so 2 GB plus 2 GB of swap is enough for a takeover.
+
+**The box has:**
 - Ubuntu 24.04, Node 24, pm2 7, nginx, ffmpeg, Litestream 0.5.17 (installed, its service disabled), 2 GB swap, UTC;
 - users `cortex` (farhold, ports 3000/3001) and `pmp` (PMP, 3010/3011), key-only and without sudo, each with a pm2 boot unit and an empty process list;
 - the same firewall as the primary: 22 rate-limited (the home IP exempt), 80 and 443, plus fail2ban for sshd; root login key-only;
-- the current release (v2.130.0, re-installed with every release) in each user's `~/cortex`, prebuilt `dist`. Nothing running. `~/.config/cortex/ha-role` records `role=standby`.
+- npm pinned to the primary's version (11.19.0);
+- the current release (re-installed with every release) in each user's `~/cortex`, prebuilt `dist`. Nothing running. `~/.config/cortex/ha-role` records `role=standby`.
 
-**Copied from the primary on 2026-10-26** (sha256 matches):
+**Copied from the primary** (sha256 matches; first on 2026-10-26, again on 2026-12-01 for the new box):
 - both `server/.env` files, both `ecosystem.config.cjs` files, farhold's `firebase-service-account.json`;
 - both `~/.config/cortex` offsite configs;
 - `/etc/letsencrypt`, the three nginx sites with `conf.d/websocket-upgrade.conf`, and `/var/www/farhold-landing`.
@@ -207,7 +212,7 @@ The sites are enabled, and certbot's timer is on: farhold's certificates renew h
 - `cortex.farhold.com` and `cortex.pottermckeanplayers.org` return **502** for `/api/health`, because the API is stopped. That is the "not ready" a health check should see.
 - `farhold.com` returns 200 (the static landing page).
 
-The standby can also list both offsite buckets: the newest backups are `farhold-20261026-031501` and `pmp-20261026-033501`.
+The standby can also list both offsite buckets: on 2026-12-01 the newest were `farhold-20261201-031501` and `pmp-20261201-033501`.
 
 **Still to do, and what each step waits on:**
 
