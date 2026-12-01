@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ABILITIES, signed, mod, newId } from '../../ttrpg/dnd5e2024.js';
 import { blankMonster, averageOf, SECTIONS, actionDamage, srdCopy } from '../../ttrpg/monster.js';
+import { saveEffectOf } from '../../ttrpg/saves.js';
 import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, useTableDoc } from '../../utils/tableDocs.js';
 import { plainText } from '../../utils/plainText.js';
 import { editionOf } from '../../srd/index.js';
@@ -158,7 +159,7 @@ function MonsterEditor({ wave, docId, fetchAPI, e2ee, roll, isMobile, showToast,
  * A stat block, read-only, with roll buttons when `roll` is given. `who`
  * prefixes roll labels (e.g. "Goblin 2").
  */
-export function StatBlock({ m, roll, who, onApply, applyTo }) {
+export function StatBlock({ m, roll, who, onApply, applyTo, onSaveEffect }) {
   const name = who || plainText(m.name || '') || 'Monster';
   const line = (label, value) => value ? <div><b style={{ color: 'var(--accent-purple)' }}>{label}</b> {value}</div> : null;
   return (
@@ -194,9 +195,16 @@ export function StatBlock({ m, roll, who, onApply, applyTo }) {
                 // and, in an encounter with a target, its usual amount applied straight.
                 const dmg = actionDamage(a);
                 const hasHit = a.attack != null && a.attack !== '';
-                if (!(roll && (hasHit || dmg.dice)) && !(onApply && dmg.average)) return null;
+                // A saving throw in the text (v2.177.0): ask the targets for it.
+                const save = onSaveEffect ? saveEffectOf(a.text) : null;
+                if (!(roll && (hasHit || dmg.dice)) && !(onApply && dmg.average) && !save) return null;
                 return (
                   <span style={{ display: 'inline-flex', gap: '4px', marginLeft: '6px', flexWrap: 'wrap' }}>
+                    {save && (
+                      <button type="button" onClick={() => onSaveEffect({ name: a.name, ability: save.ability, dc: save.dc, dice: save.dice || '', onSave: save.onSave })}
+                        aria-label={`Saving throw for ${a.name}: DC ${save.dc} ${save.ability.toUpperCase()}`}
+                        style={{ ...rollBtn, color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }}>🛡 DC {save.dc} {save.ability.toUpperCase()}</button>
+                    )}
                     {roll && hasHit && <button type="button" onClick={() => roll(`1d20${Number(a.attack) ? signed(Number(a.attack)) : ''}`, `${name}: ${a.name} (to hit)`, 'attack')} style={rollBtn}>Hit {signed(Number(a.attack) || 0)}</button>}
                     {roll && dmg.dice && <button type="button" onClick={() => roll(dmg.dice, `${name}: ${a.name} (damage)`, 'damage')} style={rollBtn}>{dmg.dice}</button>}
                     {onApply && dmg.average && (

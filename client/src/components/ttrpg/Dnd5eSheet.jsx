@@ -9,6 +9,7 @@ import FillFromSrd from './FillFromSrd.jsx';
 import ScoreGenerator from './ScoreGenerator.jsx';
 import { asiKind, itemEntries } from '../../ttrpg/fill.js';
 import { levelForXp, XP_FOR_LEVEL } from '../../ttrpg/encounter.js';
+import { spellOnSave } from '../../ttrpg/saves.js';
 import { btn, rollBtn, labelStyle, inputStyle, box, sectionTitle, Field, Counter, Pips, ListRows } from './sheetUi.jsx';
 
 /**
@@ -21,7 +22,7 @@ const TABS = [
   ['main', 'Abilities'], ['actions', 'Actions'], ['spells', 'Spells'], ['gear', 'Gear'], ['features', 'Features'], ['about', 'About'],
 ];
 
-export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile }) {
+export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile, onSaveSpell }) {
   const d = useMemo(() => derive(data), [data]);
   const [tab, setTab] = useState('main');
   const [mode, setMode] = useState('normal'); // the next d20 roll: normal, adv, dis
@@ -269,7 +270,7 @@ export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile }) {
         </div>
       )}
 
-      {!fill && !picker && tab === 'spells' && <Spells data={data} d={d} canEdit={canEdit} set={set} now={now} roll={roll} test={test} name={name} edition={edition} onPick={() => setPicker('spells')} />}
+      {!fill && !picker && tab === 'spells' && <Spells data={data} d={d} canEdit={canEdit} set={set} now={now} roll={roll} test={test} name={name} edition={edition} onPick={() => setPicker('spells')} onSaveSpell={onSaveSpell} />}
 
       {!fill && !picker && tab === 'gear' && (
         <div>
@@ -438,7 +439,7 @@ function AttackRow({ a, i, d, canEdit, set, test, roll, name }) {
   );
 }
 
-function Spells({ data, d, canEdit, set, now, roll, test, name, edition, onPick }) {
+function Spells({ data, d, canEdit, set, now, roll, test, name, edition, onPick, onSaveSpell }) {
   const used = data.spellcasting?.slotsUsed || {};
   const levels = d.slotsMax.map((max, i) => ({ level: i + 1, max })).filter(x => x.max > 0);
   const spells = data.spells || [];
@@ -491,13 +492,13 @@ function Spells({ data, d, canEdit, set, now, roll, test, name, edition, onPick 
           const id = shown[shownIndex]?.id;
           now(s => { s.spells = s.spells.filter(sp => sp.id !== id); });
         }}
-        render={(sp) => <SpellRow sp={sp} d={d} canEdit={canEdit} set={set} now={now} roll={roll} test={test} name={name} edition={edition} />}
+        render={(sp) => <SpellRow sp={sp} d={d} canEdit={canEdit} set={set} now={now} roll={roll} test={test} name={name} edition={edition} onSaveSpell={onSaveSpell} />}
       />
     </div>
   );
 }
 
-function SpellRow({ sp, d, canEdit, set, now, roll, test, name, edition }) {
+function SpellRow({ sp, d, canEdit, set, now, roll, test, name, edition, onSaveSpell }) {
   const [editing, setEditing] = useState(!sp.name);
   const [details, setDetails] = useState(null); // the SRD entry, once asked for
   const showDetails = async () => {
@@ -536,6 +537,13 @@ function SpellRow({ sp, d, canEdit, set, now, roll, test, name, edition }) {
         {sp.attack && d.spellAttack != null && <button type="button" onClick={() => test(d.spellAttack, `${sp.name || 'Spell'} attack`, 'attack')} style={rollBtn}>Hit {signed(d.spellAttack)}</button>}
         {sp.save && d.spellDC != null && <span style={{ color: 'var(--accent-amber)', fontSize: '0.72rem' }}>DC {d.spellDC} {sp.save.toUpperCase()}</span>}
         {dice && <button type="button" onClick={() => roll(dice, `${name}: ${sp.name || 'Spell'}`, 'damage')} style={rollBtn}>{dice}</button>}
+        {sp.save && d.spellDC != null && onSaveSpell && (
+          // Saving throws (v2.177.0): ask the targets in the running encounter for their saves.
+          <button type="button" onClick={async () => {
+            const srd = sp.srd ? await findSrd(edition, 'spells', sp.srd).catch(() => null) : null;
+            onSaveSpell({ name: sp.name || 'Spell', ability: sp.save, dc: d.spellDC, dice: dice || '', onSave: srd ? spellOnSave(srd.text) : (level === 0 ? 'none' : 'half') });
+          }} aria-label={`Cast ${sp.name || 'the spell'} at targets: DC ${d.spellDC} ${String(sp.save).toUpperCase()} save`} style={{ ...rollBtn, color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }}>🛡 At targets</button>
+        )}
         {sp.srd && <button type="button" onClick={showDetails} aria-expanded={!!details} style={{ ...btn(!!details), minHeight: '28px', padding: '2px 8px' }}>Details</button>}
         {canEdit && level > 0 && <button type="button" onClick={cast} style={{ ...btn(), minHeight: '28px', padding: '2px 8px' }}>Cast</button>}
         {canEdit && <button type="button" onClick={() => setEditing(e => !e)} style={{ ...btn(editing), minHeight: '28px', padding: '2px 8px' }}>Edit</button>}

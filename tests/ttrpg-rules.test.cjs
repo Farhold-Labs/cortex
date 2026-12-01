@@ -500,3 +500,50 @@ test('SRD damage: conditional extras, alternatives, saves and flat amounts (v2.1
   assert.ok(copy.actions[0].id, 'actions get ids');
   assert.deepEqual(copy.traits, [], 'missing sections are empty lists');
 });
+
+test('saving throws: reading effects, bonuses and outcomes (v2.177.0)', async () => {
+  const s = await import('../client/src/ttrpg/saves.js');
+  assert.deepEqual(s.saveEffectOf('Dexterity Saving Throw: DC 18, each creature in a 60-foot-long, 5-footwide Line. Failure: 54 (12d8) Acid damage. Success: Half damage.'),
+    { ability: 'dex', dc: 18, dice: '12d8', average: 54, onSave: 'half' }, '2024 layout');
+  assert.deepEqual(s.saveEffectOf('Each creature in that line must make a DC 18 Dexterity saving throw, taking 54 (12d8) acid damage on a failed save, or half as much damage on a successful one.'),
+    { ability: 'dex', dc: 18, dice: '12d8', average: 54, onSave: 'half' }, '2014 layout');
+  assert.deepEqual(s.saveEffectOf('Each creature within 10 ft. of the dragon must succeed on a DC 19 Dexterity saving throw or take 13 (2d6 + 6) bludgeoning damage and be knocked prone.'),
+    { ability: 'dex', dc: 19, dice: '2d6+6', average: 13, onSave: 'none' }, 'damage only on a failure');
+  assert.deepEqual(s.saveEffectOf('Wisdom Saving Throw: DC 16, one creature. Failure: The target has the Charmed condition.'),
+    { ability: 'wis', dc: 16, dice: null, average: null, onSave: 'none' }, 'a save with no damage');
+  assert.equal(s.saveEffectOf('If the dragon fails a saving throw, it can choose to succeed instead.'), null, 'no DC, no effect');
+  assert.equal(s.spellOnSave('A creature takes 8d6 Fire damage on a failed save or half as much damage on a successful one.'), 'half');
+  assert.equal(s.spellOnSave('The target must succeed on a Dexterity saving throw or take 1d8 Radiant damage.'), 'none');
+
+  assert.equal(s.monsterSaveBonus({ saves: 'DEX +5, WIS +3', abilities: { dex: 14 } }, 'dex'), 5, 'from the saves line');
+  assert.equal(s.monsterSaveBonus({ saves: 'DEX +5', abilities: { con: 16 } }, 'con'), 3, 'else the ability modifier');
+  assert.equal(s.monsterSaveBonus({}, 'str'), 0);
+
+  const id = 'doc-11111111-2222-3333-4444-555555555555';
+  assert.equal(s.effectSaveRef(id, 'abc12345'), `fx:${id}:abc12345`);
+  assert.deepEqual(s.parseEffectRef(s.effectDamageRef(id)), { effectId: id, what: 'damage', combatantId: null });
+  assert.deepEqual(s.parseEffectRef(s.effectSaveRef(id, 'abc12345')), { effectId: id, what: 'save', combatantId: 'abc12345' });
+  assert.equal(s.parseEffectRef('hit:x:y'), null);
+
+  const effect = s.cleanEffect({ encounterId: 'e1', name: 'Fireball', ability: 'dex', dc: 15, dice: '8d6', onSave: 'half', targets: ['p1', 'm1', 'm2', 'p1'] });
+  assert.deepEqual(effect.targets, ['p1', 'm1', 'm2'], 'targets once each');
+  const owners = { p1: 'zoe', m1: null, m2: null };
+  const r = (over) => ({ id: Math.random().toString(36).slice(2), hidden: false, createdAt: '2026-12-01T00:00:0' + (over.t || 0) + 'Z', ...over });
+  const rolls = [
+    r({ ref: s.effectDamageRef(id), rollerId: 'mallory', total: 99, t: 0 }), // not the caster or a GM: doesn't count
+    r({ ref: s.effectDamageRef(id), rollerId: 'kaylee', total: 28, t: 1 }),
+    r({ ref: s.effectSaveRef(id, 'p1'), rollerId: 'kaylee', total: 20, t: 2 }), // not p1's owner: doesn't count
+    r({ ref: s.effectSaveRef(id, 'p1'), rollerId: 'zoe', total: 15, t: 3 }),
+    r({ ref: s.effectSaveRef(id, 'p1'), rollerId: 'zoe', total: 2, t: 4 }), // a re-roll: ignored
+    r({ ref: s.effectSaveRef(id, 'm1'), rollerId: 'gm', total: 9, t: 5 }),
+    r({ ref: s.effectSaveRef(id, 'm2'), rollerId: 'gm', total: null, hidden: true, t: 6 }),
+  ];
+  const out = s.effectOutcome(effect, rolls, { ownerOf: (c) => owners[c], gms: ['gm'], effectOwner: 'kaylee' });
+  assert.deepEqual(out.damage.total, 28, 'the caster\'s roll');
+  assert.deepEqual(out.targets.map(t => [t.id, t.save?.total ?? null, t.save?.passed ?? null, t.takes]),
+    [['p1', 15, true, 14], ['m1', 9, false, 28], ['m2', null, null, null]], 'meeting the DC passes; half rounded down; unknown stays unknown');
+  const none = s.effectOutcome({ ...effect, onSave: 'none' }, rolls, { ownerOf: (c) => owners[c], gms: ['gm'], effectOwner: 'kaylee' });
+  assert.equal(none.targets[0].takes, 0, 'a pass takes nothing when a success does nothing');
+  const noDamage = s.effectOutcome({ ...effect, dice: '' }, rolls, { ownerOf: (c) => owners[c], gms: ['gm'], effectOwner: 'kaylee' });
+  assert.equal(noDamage.targets[1].takes, 0, 'an effect with no damage only tells who failed');
+});

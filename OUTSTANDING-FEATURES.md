@@ -253,6 +253,7 @@ Full-featured TTRPG support for running campaigns directly in Cortex.
 - Upload and share battle maps
 - Token placement and movement
 - Fog of war / line of sight
+  - **Self-clearing fog (asked 2026-12-01, low priority):** fog that clears by itself from each token's line of sight and how far it can see, not just where the GM paints. Needs walls first: the GM marks where walls and doors are on a map, and sight is cast from each token against them. Today fog is only drawn on players' devices, so it would also want server-side secrecy (players' devices shouldn't receive what's under it).
 - Grid overlay (square/hex)
 - Real-time synchronized movement for all players
 

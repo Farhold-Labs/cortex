@@ -337,6 +337,27 @@ test('the GM tools against a disposable server', { timeout: 60000 }, async (t) =
       assert.equal((await call('gm', 'DELETE', url(waves.table, pile))).status, 200);
     });
 
+    await t.test('saving-throw effects (v2.177.0): anyone at the table makes one; its maker and the GMs change or remove it', async () => {
+      const fx = docId();
+      assert.equal((await call('outsider', 'POST', url(waves.table), { id: docId(), kind: 'effect', ...plain({ name: 'Nope' }) })).status, 403, 'not at the table');
+      assert.equal((await call('ann', 'POST', url(waves.table), { id: docId(), kind: 'effect', audience: 'gm', ...gmSealed(2) })).status, 403, 'a player can\'t hide one');
+      assert.equal((await call('ann', 'POST', url(waves.table), { id: docId(), kind: 'effect', ownerId: 'bob', ...plain({}) })).status, 403, 'nor make one in someone else\'s name');
+      let r = await call('ann', 'POST', url(waves.table), { id: fx, kind: 'effect', ...plain({ name: 'Fireball', ability: 'dex', dc: 15 }) });
+      assert.equal(r.status, 201); assert.equal(r.body.doc.ownerId, 'ann'); assert.equal(r.body.doc.audience, 'table');
+      assert.ok((await call('bob', 'GET', url(waves.table))).body.docs.some(d => d.id === fx), 'the table sees it');
+      assert.equal((await call('bob', 'PUT', url(waves.table, fx), { baseVersion: 1, ...plain({ name: 'Mine now', dc: 1 }) })).status, 403, 'another player can\'t change it');
+      assert.equal((await call('bob', 'DELETE', url(waves.table, fx))).status, 403, 'or remove it');
+      assert.equal((await call('ann', 'PUT', url(waves.table, fx), { baseVersion: 1, ...plain({ name: 'Fireball', dc: 15, targets: ['x'] }) })).status, 200, 'its maker can');
+      assert.equal((await call('gm', 'PUT', url(waves.table, fx), { baseVersion: 2, ...plain({ name: 'Fireball', dc: 15, targets: [] }) })).status, 200, 'a GM can');
+      // Making effects opens nothing else: the encounter stays the GMs'.
+      assert.equal((await call('ann', 'PUT', url(waves.table, enc), { baseVersion: 1, ...plain({ name: 'Ours now' }) })).status, 403);
+      assert.equal((await call('ann', 'DELETE', url(waves.table, fx))).status, 200, 'its maker removes it');
+      const gmFx = docId();
+      assert.equal((await call('gm', 'POST', url(waves.table), { id: gmFx, kind: 'effect', ...plain({ name: 'Breath' }) })).status, 201);
+      assert.equal((await call('ann', 'DELETE', url(waves.table, gmFx))).status, 403, 'a player can\'t remove the GM\'s');
+      assert.equal((await call('gm', 'DELETE', url(waves.table, gmFx))).status, 200);
+    });
+
     await t.test('deleting: GMs only', async () => {
       assert.equal((await call('gm', 'DELETE', url(waves.table, enc))).status, 200);
       assert.equal((await call('gm', 'GET', url(waves.table, enc))).status, 404);

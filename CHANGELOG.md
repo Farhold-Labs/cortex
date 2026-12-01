@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.177.0] - 2026-12-01
+
+Saving throws for spells and monsters' effects, and a security update to the WebSocket library. No migration; a new kind of table document (`effect`).
+
+### Security
+
+- **`ws` 8.23.1 (GHSA-37g9-w4hg-h9qr, high).** Cortex's WebSocket server ran `ws` 8.21.3, in which a client can exhaust the server's memory through unbounded automatic pong replies: a denial of service against every node's live connections. The direct dependency is now `^8.23.1`. Published 2026-12-01; it failed the dependency audit on the next pull request.
+- **`websocket-driver` 0.8.3 by override** (GHSA-v36f-rjg3-3v46 critical, GHSA-c4gv-fww2-jp3r and GHSA-9g4r-f5gq-qjrr high: message corruption and denials of service). It comes in only through `firebase-admin`'s Realtime Database client (`faye-websocket`), which Cortex never uses (it uses Firebase only for push), so it was never reachable; overridden so the audit passes. `firebase-admin` and its messaging still load.
+
+Verified: all 889 tests pass (they drive real WebSocket connections), and a live WebSocket on dev authenticates with the new `ws`.
+
+### Added
+
+- **Saving throws.** A spell or a monster's effect asks its targets for a save: the ability, the DC, the damage, and half or nothing on a success. Three ways to start one:
+  - **🛡 At targets** beside a save spell on a character sheet, during an encounter. The DC is the sheet's spell save DC; the dice are the spell's (cantrips grow with level); half or nothing is read from the spell's SRD text ("half as much damage"), else half for levelled spells and nothing for cantrips.
+  - **🛡 DC 14 DEX** beside a stat-block action whose text has a saving throw (`saveEffectOf()` reads both SRD layouts: "Dexterity Saving Throw: DC 18 … Failure: 54 (12d8) … Success: Half damage." and "a DC 18 Dexterity saving throw, taking 54 (12d8) … or half as much damage on a successful one"). Measured: 205 of the 2024 SRD's actions and 252 of the 2014 SRD's are read, 121 and 110 of them with damage; the ones not read are Legendary Resistance (no DC) and a few that need the GM (a zombie's DC that depends on the damage, the bulette's "Strength or Dexterity").
+  - **🛡 Saving throw** in the GM's encounter toolbar, filled in by hand.
+  Each one is a form: name, DC, ability, damage dice, half or nothing, and who must save (ticks, with "all monsters" and "all characters"). Starting it rolls the damage.
+- **Rolling the save.** A player sees the save they owe on their character's sheet and above the map ("🛡 Fireball: Kaylee Frye, Dexterity save, DC 15 · 🎲 Roll +3", their sheet's save bonus) and in the Encounter tab. A GM rolls monsters' saves in secret, one at a time or **Roll for the monsters**, with the bonus from the stat block's saves line ("DEX +5") or else the ability modifier; a GM can roll for a character too.
+- **The outcome, on the GM's device.** Each target shows SAVED or FAILED and what they take (all of it, half rounded down, or nothing); **Apply** or **Apply all** takes it off monsters' HP and characters' sheets, once each. **Say** posts who saved and who failed. **Done** clears it (the GM, or whoever cast it).
+
+### How it's kept honest
+
+The numbers are server rolls, never values a device writes: the damage roll carries `fx:<effect>:dmg` and each save `fx:<effect>:<combatant>`. A damage roll counts only from whoever made the effect or a GM, a save only from the target's owner or a GM, and only the first that counts (a re-roll is ignored). 5e saves have no automatic success on a natural 20. A monster's save rolled in secret stays hidden from players ("the GM rolls this one"). The DC is shown to the table.
+
+### Server
+
+- `table_docs` kind `effect`, audience `table` only. Anyone at the table may create one and owns it (`ownerId` is always the creator; naming another is 403); its owner and the GMs change or delete it; a player can't make one GM-only. Tested, with the encounter still the GMs' alone.
+
+Verified headlessly on dev, a GM on desktop and a player on a phone: a GM's Rockfall (2d6, half) against a character and a goblin (the goblin's secret save failed and took 9; the player rolled from the prompt on her sheet, saved, took half, 4; **Apply all** changed both); a player's Sacred Flame from her sheet (DC 10 from her sheet, nothing on a save from the SRD text; the goblin saved and took 0, with no Apply offered); a Young Black Dragon's Acid Breath from its stat block (DC 14 DEX, 14d6, half: filled in from the text), the prompt above the player's map, and her save showing on both screens. A crash found on the way (the Spells tab didn't get the new button's handler) was fixed. Dev's table and sheet were put back.
+
+### Roadmap
+
+- Self-clearing fog of war from each token's sight and distance, which needs walls marked on the map, is on OUTSTANDING-FEATURES.md as a low-priority item.
+
 ## [2.176.0] - 2026-12-01
 
 SRD monsters for the GM, quicker, and the right damage. Web client only, no migration.
