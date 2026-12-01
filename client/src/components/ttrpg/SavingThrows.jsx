@@ -6,6 +6,7 @@ import {
 } from '../../ttrpg/saves.js';
 import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, onTableRoll } from '../../utils/tableDocs.js';
 import { updateSheet } from '../../utils/sheets.js';
+import { DAMAGE_TYPES, defenseFor, applyRule, RULE_WORDS, RULE_CHOICES } from '../../ttrpg/damage.js';
 import { plainText } from '../../utils/plainText.js';
 import { btn, rollBtn, labelStyle, inputStyle, box } from './sheetUi.jsx';
 
@@ -17,6 +18,31 @@ import { btn, rollBtn, labelStyle, inputStyle, box } from './sheetUi.jsx';
  */
 
 const small = { ...btn(), minHeight: '28px', padding: '2px 8px' };
+
+/**
+ * Damage against a target's defenses (v2.178.0): the rule its defenses give
+ * for the type, which the GM can change (a magic weapon against "nonmagical"
+ * resistance, a type the stat block doesn't know). { rule, why, amount }.
+ */
+export function adjusted(amount, type, defenses, override) {
+  const found = defenseFor(defenses, type);
+  const rule = override ?? found.rule;
+  const why = override != null && override !== found.rule
+    ? 'set by you'
+    : found.rule ? `${RULE_WORDS[found.rule]} ${type}${found.qualifier ? ` (${found.qualifier})` : ''}` : '';
+  return { rule: rule || 'normal', why, amount: applyRule(amount, rule) };
+}
+
+/** ×1 ½ ×2 0, for one damage roll or one target. */
+export function RuleSelect({ value, onChange, label }) {
+  return (
+    <select aria-label={label || 'Damage multiplier'} value={value === 'both' ? 'both' : value || 'normal'} onChange={(ev) => onChange(ev.target.value)}
+      style={{ ...inputStyle, width: 'auto', padding: '2px 4px', fontSize: '0.75rem' }}>
+      {RULE_CHOICES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+      {value === 'both' && <option value="both">½×2</option>}
+    </select>
+  );
+}
 const d20 = (bonus) => `1d20${bonus ? signed(bonus) : ''}`;
 
 /** The running encounter's effects, newest first, with their rolls. */
@@ -103,6 +129,10 @@ export function EffectForm({ initial, combatants, onCreate, onCancel }) {
           {SAVE_ABILITIES.map(([k, n]) => <option key={k} value={k}>{n}</option>)}
         </select>
         <input aria-label="Damage dice" value={x.dice} placeholder="damage, e.g. 8d6" onChange={(ev) => set('dice', ev.target.value.replace(/[^0-9dD+\-]/g, '').slice(0, 30))} style={{ ...inputStyle, width: '8em' }} />
+        <select aria-label="Damage type" value={x.damageType || ''} onChange={(ev) => set('damageType', ev.target.value)} style={{ ...inputStyle, width: 'auto' }}>
+          <option value="">type?</option>
+          {DAMAGE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+        </select>
         <select aria-label="On a success" value={x.onSave} onChange={(ev) => set('onSave', ev.target.value)} style={{ ...inputStyle, width: 'auto' }}>
           <option value="half">Half damage on a success</option>
           <option value="none">Nothing on a success</option>
@@ -122,8 +152,9 @@ export function EffectForm({ initial, combatants, onCreate, onCancel }) {
  * in. A player rolls for their own characters; a GM rolls for monsters (in
  * secret) or anyone, and applies the damage.
  */
-export function SaveEffects({ effects, rolls, all, me, isGm, gms, sheets, monsters, g, stat, setHp, nowGm, fetchAPI, e2ee, wave, roll, rollQuiet, gmRollVisibility, showToast, onShare }) {
+export function SaveEffects({ effects, rolls, all, me, isGm, gms, sheets, monsters, g, stat, setHp, nowGm, fetchAPI, e2ee, wave, roll, rollQuiet, gmRollVisibility, showToast, onShare, defensesOf }) {
   const [busy, setBusy] = useState(null);
+  const [choice, setChoice] = useState({}); // the GM's ×1 ½ ×2 0, by effect and target
   if (!effects.length) return null;
   const byId = Object.fromEntries(all.map(c => [c.id, c]));
   const nameOf = (id) => plainText(byId[id]?.name || '') || 'someone gone';
@@ -146,14 +177,19 @@ export function SaveEffects({ effects, rolls, all, me, isGm, gms, sheets, monste
       else await roll({ expression, label: `${plainText(c.name || '')}: ${abilityName(fx.data.ability)} save vs ${fx.data.name || 'an effect'}`, visibility: 'public', ref });
     } finally { setBusy(null); }
   };
+  // What a target takes after their defenses (v2.178.0).
+  const finalFor = (fx, t) => (t.takes == null ? null : isGm && defensesOf
+    ? adjusted(t.takes, fx.data.damageType, defensesOf(byId[t.id]), choice[`${fx.id}:${t.id}`])
+    : { rule: 'normal', why: '', amount: t.takes });
   const applyOne = async (fx, t) => {
     const c = byId[t.id];
-    if (!c || t.takes == null) return;
+    const f = finalFor(fx, t);
+    if (!c || !f) return;
     const key = appliedKey(fx.id, c.id);
     if (applied.has(key)) return;
-    if (t.takes > 0) {
-      if (stat(c.id)) setHp(c, -t.takes);
-      else if (c.sheetId) await updateSheet(fetchAPI, e2ee, wave, c.sheetId, (sh) => applyHp(sh, -t.takes));
+    if (f.amount > 0) {
+      if (stat(c.id)) setHp(c, -f.amount);
+      else if (c.sheetId) await updateSheet(fetchAPI, e2ee, wave, c.sheetId, (sh) => applyHp(sh, -f.amount));
       else return;
     }
     nowGm(d => { d.applied = [...(d.applied || []), key].slice(-200); });
@@ -165,8 +201,8 @@ export function SaveEffects({ effects, rolls, all, me, isGm, gms, sheets, monste
         const out = effectOutcome(fx.data, rolls[fx.id] || [], { ownerOf: (id) => byId[id]?.ownerId || null, gms, effectOwner: fx.ownerId });
         const mayRollDamage = (isGm || fx.ownerId === me) && fx.data.dice && !out.damage;
         const pendingMonsters = isGm ? out.targets.filter(t => !t.save && byId[t.id] && byId[t.id].kind !== 'pc' && bonusFor(byId[t.id], fx.data.ability) != null) : [];
-        const toApply = isGm ? out.targets.filter(t => t.takes > 0 && !applied.has(appliedKey(fx.id, t.id)) && byId[t.id] && (stat(t.id) || byId[t.id].sheetId)) : [];
-        const what = `DC ${fx.data.dc} ${abilityName(fx.data.ability)}${fx.data.dice ? `, ${fx.data.dice}${fx.data.onSave === 'half' ? ', half on a success' : ''}` : ''}`;
+        const toApply = isGm ? out.targets.filter(t => (finalFor(fx, t)?.amount || 0) > 0 && !applied.has(appliedKey(fx.id, t.id)) && byId[t.id] && (stat(t.id) || byId[t.id].sheetId)) : [];
+        const what = `DC ${fx.data.dc} ${abilityName(fx.data.ability)}${fx.data.dice ? `, ${fx.data.dice}${fx.data.damageType ? ` ${fx.data.damageType}` : ''}${fx.data.onSave === 'half' ? ', half on a success' : ''}` : ''}`;
         return (
           <div key={fx.id} style={{ ...box, display: 'flex', flexDirection: 'column', gap: '6px', borderColor: 'var(--accent-amber)' }} data-effect={fx.id}>
             <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -180,6 +216,7 @@ export function SaveEffects({ effects, rolls, all, me, isGm, gms, sheets, monste
               const c = byId[t.id];
               const mine = c && c.ownerId && c.ownerId === me;
               const done = applied.has(appliedKey(fx.id, t.id));
+              const f = finalFor(fx, t);
               const bonus = c ? bonusFor(c, fx.data.ability) : null;
               return (
                 <div key={t.id} style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }} data-save-row={nameOf(t.id)}>
@@ -197,8 +234,16 @@ export function SaveEffects({ effects, rolls, all, me, isGm, gms, sheets, monste
                     // A monster's save is the GM's, often in secret: players learn it when the GM says.
                     <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>{c && c.kind === 'pc' ? 'waiting for their save' : 'the GM rolls this one'}</span>
                   )}
-                  {t.takes != null && fx.data.dice && <span style={{ color: 'var(--text-secondary)' }}>takes {t.takes}</span>}
-                  {isGm && t.takes > 0 && (done ? <span style={{ color: 'var(--text-dim)' }}>✓ applied</span>
+                  {f && fx.data.dice && (
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      takes {f.amount}{f.amount !== t.takes ? <span style={{ color: 'var(--text-dim)' }}> (of {t.takes})</span> : ''}{f.why ? <span style={{ color: 'var(--accent-purple)' }}> · {f.why}</span> : ''}
+                    </span>
+                  )}
+                  {isGm && f && fx.data.dice && t.takes > 0 && !done && (
+                    <RuleSelect value={choice[`${fx.id}:${t.id}`] ?? f.rule} label={`Damage multiplier for ${nameOf(t.id)}`}
+                      onChange={(v) => setChoice(cs => ({ ...cs, [`${fx.id}:${t.id}`]: v }))} />
+                  )}
+                  {isGm && f && f.amount > 0 && (done ? <span style={{ color: 'var(--text-dim)' }}>✓ applied</span>
                     : c && (stat(t.id) || c.sheetId) && (fx.data.dice ? <button type="button" onClick={() => applyOne(fx, t).catch(err => showToast?.(err.message || 'Could not apply it', 'error'))} style={{ ...small, color: 'var(--accent-orange)' }}>Apply</button> : null))}
                 </div>
               );

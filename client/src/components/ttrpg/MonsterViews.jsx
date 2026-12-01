@@ -201,14 +201,14 @@ export function StatBlock({ m, roll, who, onApply, applyTo, onSaveEffect }) {
                 return (
                   <span style={{ display: 'inline-flex', gap: '4px', marginLeft: '6px', flexWrap: 'wrap' }}>
                     {save && (
-                      <button type="button" onClick={() => onSaveEffect({ name: a.name, ability: save.ability, dc: save.dc, dice: save.dice || '', onSave: save.onSave })}
+                      <button type="button" onClick={() => onSaveEffect({ name: a.name, ability: save.ability, dc: save.dc, dice: save.dice || '', onSave: save.onSave, damageType: save.damageType || '' })}
                         aria-label={`Saving throw for ${a.name}: DC ${save.dc} ${save.ability.toUpperCase()}`}
                         style={{ ...rollBtn, color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }}>🛡 DC {save.dc} {save.ability.toUpperCase()}</button>
                     )}
                     {roll && hasHit && <button type="button" onClick={() => roll(`1d20${Number(a.attack) ? signed(Number(a.attack)) : ''}`, `${name}: ${a.name} (to hit)`, 'attack')} style={rollBtn}>Hit {signed(Number(a.attack) || 0)}</button>}
-                    {roll && dmg.dice && <button type="button" onClick={() => roll(dmg.dice, `${name}: ${a.name} (damage)`, 'damage')} style={rollBtn}>{dmg.dice}</button>}
+                    {roll && dmg.dice && <button type="button" onClick={() => roll(dmg.dice, `${name}: ${a.name} (damage${dmg.type ? `, ${dmg.type}` : ''})`, 'damage', dmg.type)} style={rollBtn}>{dmg.dice}</button>}
                     {onApply && dmg.average && (
-                      <button type="button" onClick={() => onApply(dmg.average, `${name}: ${a.name}`)} title={`Take ${dmg.average} hit points from ${applyTo || 'the target'}`}
+                      <button type="button" onClick={() => onApply(dmg.average, `${name}: ${a.name}`, dmg.type)} title={`Take ${dmg.average} hit points from ${applyTo || 'the target'}`}
                         aria-label={`Apply ${dmg.average} damage from ${a.name} to ${applyTo || 'the target'}`}
                         style={{ ...rollBtn, color: 'var(--accent-orange)', borderColor: 'var(--accent-orange)' }}>−{dmg.average} → {applyTo || 'target'}</button>
                     )}
@@ -224,8 +224,8 @@ export function StatBlock({ m, roll, who, onApply, applyTo, onSaveEffect }) {
 }
 
 function MonsterForm({ m, set, now, isMobile }) {
-  const text = (label, key, max = 120) => (
-    <div><div style={labelStyle}>{label}</div><Field value={m[key]} onChange={(v) => set(s => { s[key] = v.slice(0, max); })} /></div>
+  const text = (label, key, max = 120, placeholder) => (
+    <div><div style={labelStyle}>{label}</div><Field value={m[key]} placeholder={placeholder} onChange={(v) => set(s => { s[key] = v.slice(0, max); })} /></div>
   );
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '0.8rem' }}>
@@ -247,7 +247,7 @@ function MonsterForm({ m, set, now, isMobile }) {
           </div>
         ))}
       </div>
-      {text('ARMOR', 'acNote', 80)}{text('SAVING THROWS', 'saves')}{text('SKILLS', 'skills')}{text('RESISTANCES AND IMMUNITIES', 'defenses', 300)}{text('SENSES', 'senses')}{text('LANGUAGES', 'languages')}
+      {text('ARMOR', 'acNote', 80)}{text('SAVING THROWS', 'saves')}{text('SKILLS', 'skills')}{text('RESISTANCES AND IMMUNITIES', 'defenses', 300, 'Resistances: fire, cold; Vulnerabilities: radiant; Immunities: poison')}{text('SENSES', 'senses')}{text('LANGUAGES', 'languages')}
       {SECTIONS.map(([key, title]) => (
         <div key={key}>
           <div style={sectionTitle}>{title.toUpperCase()}</div>

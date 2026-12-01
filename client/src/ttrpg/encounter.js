@@ -98,14 +98,15 @@ export function applyInitiativeRolls(e, rolls, encounterId) {
 // an initiative roll; the GM's device, which alone holds monsters' AC and hit
 // points, works out hit or miss and offers to apply the damage.
 
-export const targetRef = (kind, encounterId, combatantId) => `${kind === 'attack' ? 'hit' : 'dmg'}:${encounterId}:${combatantId}`;
+// A damage roll can carry its type (v2.178.0): `dmg:<encounter>:<combatant>:fire`.
+export const targetRef = (kind, encounterId, combatantId, damageType = null) => `${kind === 'attack' ? 'hit' : 'dmg'}:${encounterId}:${combatantId}${kind !== 'attack' && /^[a-z]{3,12}$/.test(damageType || '') ? `:${damageType}` : ''}`;
 export const targetRefPrefixes = (encounterId) => [`hit:${encounterId}:`, `dmg:${encounterId}:`];
 
 /** { kind: 'attack' | 'damage', encounterId, combatantId }, or null if the ref isn't a target (for this encounter). */
 export function parseTargetRef(ref, encounterId = null) {
-  const m = /^(hit|dmg):([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(typeof ref === 'string' ? ref : '');
+  const m = /^(hit|dmg):([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)(?::([a-z]{3,12}))?$/.exec(typeof ref === 'string' ? ref : '');
   if (!m || (encounterId && m[2] !== encounterId)) return null;
-  return { kind: m[1] === 'hit' ? 'attack' : 'damage', encounterId: m[2], combatantId: m[3] };
+  return { kind: m[1] === 'hit' ? 'attack' : 'damage', encounterId: m[2], combatantId: m[3], damageType: m[1] === 'dmg' ? (m[4] || null) : null };
 }
 
 /**
