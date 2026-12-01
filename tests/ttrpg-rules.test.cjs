@@ -366,7 +366,7 @@ test('targeting: refs, hit or miss against AC, naturals, and who attacked (v2.17
   const ref = e.targetRef('attack', enc, 'a1b2c3d4');
   assert.equal(ref, `hit:${enc}:a1b2c3d4`);
   assert.ok(ref.length <= 100 && /^[A-Za-z0-9:_-]+$/.test(ref), 'fits the server\'s ref rule');
-  assert.deepEqual(e.parseTargetRef(ref, enc), { kind: 'attack', encounterId: enc, combatantId: 'a1b2c3d4' });
+  assert.deepEqual(e.parseTargetRef(ref, enc), { kind: 'attack', encounterId: enc, combatantId: 'a1b2c3d4', damageType: null });
   assert.equal(e.parseTargetRef(e.targetRef('damage', enc, 'x'), enc).kind, 'damage');
   assert.equal(e.parseTargetRef(ref, 'doc-other'), null);
   assert.equal(e.parseTargetRef(`enc:${enc}:a1b2c3d4`), null); // an initiative roll isn't a target
@@ -471,7 +471,8 @@ test('bringing everyone to a map: the newest fresh summons on a shown map, and t
 });
 
 test('a stat block action\'s damage: from its Damage field or from its text, with the usual amount (v2.175.0)', async () => {
-  const { actionDamage } = await import('../client/src/ttrpg/monster.js');
+  const { actionDamage: full } = await import('../client/src/ttrpg/monster.js');
+  const actionDamage = (a) => { const { type: _t, ...rest } = full(a); return rest; }; // the type has its own test (v2.178.0)
   assert.deepEqual(actionDamage({ damage: '1d6+1' }), { dice: '1d6+1', average: 4 });
   assert.deepEqual(actionDamage({ text: 'Melee Attack Roll: +4, reach 5 ft. Hit: 5 (1d6 + 2) Slashing damage.' }), { dice: '1d6+2', average: 5 });
   assert.deepEqual(actionDamage({ text: 'Hit: 1 Piercing damage.' }), { dice: null, average: 1 }, 'a fixed amount, nothing to roll');
@@ -482,7 +483,8 @@ test('a stat block action\'s damage: from its Damage field or from its text, wit
 });
 
 test('SRD damage: conditional extras, alternatives, saves and flat amounts (v2.176.0)', async () => {
-  const { actionDamage, srdCopy } = await import('../client/src/ttrpg/monster.js');
+  const { actionDamage: full, srdCopy } = await import('../client/src/ttrpg/monster.js');
+  const actionDamage = (a) => { const { type: _t, ...rest } = full(a); return rest; };
   // The SRD data's Damage field adds the Advantage-only 1d4; the text says 5.
   const goblin = { attack: 4, damage: '1d6+2+1d4', text: 'Melee Attack Roll: +4, reach 5 ft. Hit: 5 (1d6 + 2) Slashing damage, plus 2 (1d4) Slashing damage if the attack roll had Advantage.' };
   assert.deepEqual(actionDamage(goblin), { dice: '1d6+2', average: 5 }, 'damage only on a condition is left out');
@@ -504,13 +506,13 @@ test('SRD damage: conditional extras, alternatives, saves and flat amounts (v2.1
 test('saving throws: reading effects, bonuses and outcomes (v2.177.0)', async () => {
   const s = await import('../client/src/ttrpg/saves.js');
   assert.deepEqual(s.saveEffectOf('Dexterity Saving Throw: DC 18, each creature in a 60-foot-long, 5-footwide Line. Failure: 54 (12d8) Acid damage. Success: Half damage.'),
-    { ability: 'dex', dc: 18, dice: '12d8', average: 54, onSave: 'half' }, '2024 layout');
+    { ability: 'dex', dc: 18, dice: '12d8', average: 54, onSave: 'half', damageType: 'acid' }, '2024 layout');
   assert.deepEqual(s.saveEffectOf('Each creature in that line must make a DC 18 Dexterity saving throw, taking 54 (12d8) acid damage on a failed save, or half as much damage on a successful one.'),
-    { ability: 'dex', dc: 18, dice: '12d8', average: 54, onSave: 'half' }, '2014 layout');
+    { ability: 'dex', dc: 18, dice: '12d8', average: 54, onSave: 'half', damageType: 'acid' }, '2014 layout');
   assert.deepEqual(s.saveEffectOf('Each creature within 10 ft. of the dragon must succeed on a DC 19 Dexterity saving throw or take 13 (2d6 + 6) bludgeoning damage and be knocked prone.'),
-    { ability: 'dex', dc: 19, dice: '2d6+6', average: 13, onSave: 'none' }, 'damage only on a failure');
+    { ability: 'dex', dc: 19, dice: '2d6+6', average: 13, onSave: 'none', damageType: 'bludgeoning' }, 'damage only on a failure');
   assert.deepEqual(s.saveEffectOf('Wisdom Saving Throw: DC 16, one creature. Failure: The target has the Charmed condition.'),
-    { ability: 'wis', dc: 16, dice: null, average: null, onSave: 'none' }, 'a save with no damage');
+    { ability: 'wis', dc: 16, dice: null, average: null, onSave: 'none', damageType: null }, 'a save with no damage');
   assert.equal(s.saveEffectOf('If the dragon fails a saving throw, it can choose to succeed instead.'), null, 'no DC, no effect');
   assert.equal(s.spellOnSave('A creature takes 8d6 Fire damage on a failed save or half as much damage on a successful one.'), 'half');
   assert.equal(s.spellOnSave('The target must succeed on a Dexterity saving throw or take 1d8 Radiant damage.'), 'none');
@@ -546,4 +548,37 @@ test('saving throws: reading effects, bonuses and outcomes (v2.177.0)', async ()
   assert.equal(none.targets[0].takes, 0, 'a pass takes nothing when a success does nothing');
   const noDamage = s.effectOutcome({ ...effect, dice: '' }, rolls, { ownerOf: (c) => owners[c], gms: ['gm'], effectOwner: 'kaylee' });
   assert.equal(noDamage.targets[1].takes, 0, 'an effect with no damage only tells who failed');
+});
+
+test('damage types and defenses: resistance, vulnerability, immunity (v2.178.0)', async () => {
+  const d = await import('../client/src/ttrpg/damage.js');
+  const { actionDamage } = await import('../client/src/ttrpg/monster.js');
+  const e = await import('../client/src/ttrpg/encounter.js');
+  assert.deepEqual(d.parseDefenses('Resistances: cold, bludgeoning, piercing, and slashing from nonmagical weapons that aren\'t silvered; Immunities: fire, poison; Condition immunities: Poisoned'),
+    { resist: { cold: '', bludgeoning: 'nonmagical', piercing: 'nonmagical', slashing: 'nonmagical' }, vulnerable: {}, immune: { fire: '', poison: '' } }, '2014, with the nonmagical qualifier');
+  assert.deepEqual(d.parseDefenses('Vulnerabilities: bludgeoning; Immunities: poison'), { resist: {}, vulnerable: { bludgeoning: '' }, immune: { poison: '' } });
+  assert.deepEqual(d.parseDefenses('Condition immunities: Charmed'), { resist: {}, vulnerable: {}, immune: {} }, 'conditions aren\'t damage');
+  const sheet = d.sheetDefenses({ defenses: { resist: ['Fire', 'nonsense'], immune: ['poison'] } });
+  assert.deepEqual(sheet, { resist: { fire: '' }, vulnerable: {}, immune: { poison: '' } });
+
+  const both = { resist: { fire: '' }, vulnerable: { fire: '' }, immune: {} };
+  assert.equal(d.defenseFor(sheet, 'fire').rule, 'resist');
+  assert.equal(d.defenseFor(sheet, 'POISON').rule, 'immune');
+  assert.equal(d.defenseFor(sheet, 'cold').rule, null);
+  assert.equal(d.defenseFor(sheet, null).rule, null, 'an unknown type changes nothing');
+  assert.equal(d.defenseFor(both, 'fire').rule, 'both');
+  assert.deepEqual([15, 15, 15, 15, 15].map((n, i) => d.applyRule(n, [null, 'resist', 'vulnerable', 'both', 'immune'][i])), [15, 7, 30, 14, 0], 'halved down; doubled; resistance first, then vulnerability; nothing');
+
+  assert.equal(d.damageTypeOf('Slashing damage'), 'slashing');
+  assert.equal(actionDamage({ text: 'Hit: 5 (1d6 + 2) Slashing damage.' }).type, 'slashing');
+  assert.equal(actionDamage({ text: 'Hit: 7 (1d10 + 2) Piercing damage plus 3 (1d6) Poison damage.' }).type, 'piercing', 'the first type stands for the roll');
+  assert.equal(actionDamage({ text: 'Hit: 1 piercing damage plus 7 (3d4) poison damage.' }).type, 'piercing');
+  assert.equal(actionDamage({ damage: '1d8', damageType: 'Fire' }).type, 'fire', 'the action\'s own type');
+
+  const enc = 'doc-11111111-2222-3333-4444-555555555555';
+  const ref = e.targetRef('damage', enc, 'a1b2c3d4', 'fire');
+  assert.equal(ref, `dmg:${enc}:a1b2c3d4:fire`);
+  assert.deepEqual(e.parseTargetRef(ref, enc), { kind: 'damage', encounterId: enc, combatantId: 'a1b2c3d4', damageType: 'fire' });
+  assert.equal(e.targetRef('attack', enc, 'a1b2c3d4', 'fire'), `hit:${enc}:a1b2c3d4`, 'an attack roll has no type');
+  assert.equal(e.targetRef('damage', enc, 'a1b2c3d4', 'Fire; drop'), `dmg:${enc}:a1b2c3d4`, 'only a plain word travels');
 });

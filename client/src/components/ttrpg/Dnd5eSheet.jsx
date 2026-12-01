@@ -10,6 +10,7 @@ import ScoreGenerator from './ScoreGenerator.jsx';
 import { asiKind, itemEntries } from '../../ttrpg/fill.js';
 import { levelForXp, XP_FOR_LEVEL } from '../../ttrpg/encounter.js';
 import { spellOnSave } from '../../ttrpg/saves.js';
+import { DAMAGE_TYPES, damageTypeOf } from '../../ttrpg/damage.js';
 import { btn, rollBtn, labelStyle, inputStyle, box, sectionTitle, Field, Counter, Pips, ListRows } from './sheetUi.jsx';
 
 /**
@@ -55,7 +56,7 @@ export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile, onSa
   // and the SRD id, so its full text can be shown without storing it.
   const spellEntry = (x) => ({
     id: newId(), name: x.name, level: x.level, prepared: true, concentration: x.concentration, ritual: x.ritual,
-    damage: x.damage || x.heal || '', scales: x.scales || null, attack: x.attack || null, save: x.save || null,
+    damage: x.damage || x.heal || '', damageType: x.heal ? '' : damageTypeOf(x.damageType) || '', scales: x.scales || null, attack: x.attack || null, save: x.save || null,
     notes: [x.time, x.range, x.duration].filter(Boolean).join(' · '), srd: x.id,
   });
   // Several spells at once (v2.163.0), from the class's list up to the highest slot level.
@@ -173,6 +174,7 @@ export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile, onSa
           </div>
         )}
         <Conditions data={data} canEdit={canEdit} now={now} d={d} />
+        <DefensesLine data={data} />
       </div>
 
       <div role="tablist" style={{ display: 'flex', gap: '4px', overflowX: 'auto', paddingBottom: '2px' }}>
@@ -377,6 +379,44 @@ export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile, onSa
   );
 }
 
+/** Resistances, vulnerabilities and immunities (v2.178.0), at a glance; changed in About. */
+const DEFENSE_KINDS = [['resist', 'Resists'], ['vulnerable', 'Vulnerable to'], ['immune', 'Immune to']];
+function DefensesLine({ data }) {
+  const parts = DEFENSE_KINDS.map(([k, l]) => [l, data.defenses?.[k] || []]).filter(([, list]) => list.length);
+  if (!parts.length) return null;
+  return <div style={{ color: 'var(--text-secondary)', fontSize: '0.75rem' }} aria-label="Damage defenses">{parts.map(([l, list]) => `${l} ${list.join(', ')}`).join(' · ')}</div>;
+}
+function DefensesEditor({ data, canEdit, now }) {
+  return (
+    <div>
+      <div style={labelStyle}>DAMAGE RESISTANCES, VULNERABILITIES AND IMMUNITIES</div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+        {DEFENSE_KINDS.map(([k, l]) => {
+          const list = data.defenses?.[k] || [];
+          return (
+            <div key={k} style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
+              <span style={{ color: 'var(--text-dim)', minWidth: '7.5em' }}>{l}</span>
+              {list.map(t => (
+                <button key={t} type="button" disabled={!canEdit} aria-label={`${l} ${t}: remove`}
+                  onClick={() => now(s => { s.defenses = { ...s.defenses, [k]: (s.defenses?.[k] || []).filter(x => x !== t) }; })}
+                  style={{ ...btn(), minHeight: '26px', padding: '1px 8px' }}>{t}{canEdit ? ' ✕' : ''}</button>
+              ))}
+              {canEdit && (
+                <select aria-label={`${l}: add a damage type`} value="" style={{ ...inputStyle, width: 'auto' }}
+                  onChange={(e) => { const t = e.target.value; if (t) now(s => { s.defenses = { ...s.defenses, [k]: [...new Set([...(s.defenses?.[k] || []), t])] }; }); }}>
+                  <option value="">+ type…</option>
+                  {DAMAGE_TYPES.filter(t => !list.includes(t)).map(t => <option key={t} value={t}>{t}</option>)}
+                </select>
+              )}
+              {!canEdit && !list.length && <span style={{ color: 'var(--text-dim)' }}>none</span>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function Conditions({ data, canEdit, now, d }) {
   const [adding, setAdding] = useState(false);
   const list = data.conditions || [];
@@ -414,8 +454,8 @@ function AttackRow({ a, i, d, canEdit, set, test, roll, name }) {
       <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
         <span style={{ flex: '1 1 100px', color: 'var(--text-primary)' }}>{a.name || 'Attack'}</span>
         <button type="button" onClick={() => test(bonus, `${a.name || 'Attack'} attack`, 'attack')} style={rollBtn}>Hit {signed(bonus)}</button>
-        {dmg && <button type="button" onClick={() => roll(dmg, `${name}: ${a.name || 'Attack'} damage${a.damageType ? ` (${a.damageType})` : ''}`, 'damage')} style={rollBtn}>{dmg}</button>}
-        {dmg && <button type="button" onClick={() => roll(damageRoll(a, d, true), `${name}: ${a.name || 'Attack'} critical damage`, 'damage')} style={{ ...rollBtn, color: 'var(--accent-green)' }}>Crit</button>}
+        {dmg && <button type="button" onClick={() => roll(dmg, `${name}: ${a.name || 'Attack'} damage${a.damageType ? ` (${a.damageType})` : ''}`, 'damage', damageTypeOf(a.damageType))} style={rollBtn}>{dmg}</button>}
+        {dmg && <button type="button" onClick={() => roll(damageRoll(a, d, true), `${name}: ${a.name || 'Attack'} critical damage`, 'damage', damageTypeOf(a.damageType))} style={{ ...rollBtn, color: 'var(--accent-green)' }}>Crit</button>}
         {canEdit && <button type="button" onClick={() => setEditing(e => !e)} style={{ ...btn(editing), minHeight: '28px', padding: '2px 8px' }}>Edit</button>}
       </div>
       {a.notes && !editing && <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>{a.notes}</div>}
@@ -536,12 +576,16 @@ function SpellRow({ sp, d, canEdit, set, now, roll, test, name, edition, onSaveS
         </span>
         {sp.attack && d.spellAttack != null && <button type="button" onClick={() => test(d.spellAttack, `${sp.name || 'Spell'} attack`, 'attack')} style={rollBtn}>Hit {signed(d.spellAttack)}</button>}
         {sp.save && d.spellDC != null && <span style={{ color: 'var(--accent-amber)', fontSize: '0.72rem' }}>DC {d.spellDC} {sp.save.toUpperCase()}</span>}
-        {dice && <button type="button" onClick={() => roll(dice, `${name}: ${sp.name || 'Spell'}`, 'damage')} style={rollBtn}>{dice}</button>}
+        {dice && <button type="button" onClick={async () => {
+          // Its damage type (v2.178.0): the sheet's, or the SRD's for spells taken before types were kept.
+          const type = damageTypeOf(sp.damageType) || (sp.srd ? damageTypeOf((await findSrd(edition, 'spells', sp.srd).catch(() => null))?.damageType) : null);
+          roll(dice, `${name}: ${sp.name || 'Spell'}`, 'damage', type);
+        }} style={rollBtn}>{dice}</button>}
         {sp.save && d.spellDC != null && onSaveSpell && (
           // Saving throws (v2.177.0): ask the targets in the running encounter for their saves.
           <button type="button" onClick={async () => {
             const srd = sp.srd ? await findSrd(edition, 'spells', sp.srd).catch(() => null) : null;
-            onSaveSpell({ name: sp.name || 'Spell', ability: sp.save, dc: d.spellDC, dice: dice || '', onSave: srd ? spellOnSave(srd.text) : (level === 0 ? 'none' : 'half') });
+            onSaveSpell({ name: sp.name || 'Spell', ability: sp.save, dc: d.spellDC, dice: dice || '', onSave: srd ? spellOnSave(srd.text) : (level === 0 ? 'none' : 'half'), damageType: damageTypeOf(sp.damageType) || damageTypeOf(srd?.damageType) || '' });
           }} aria-label={`Cast ${sp.name || 'the spell'} at targets: DC ${d.spellDC} ${String(sp.save).toUpperCase()} save`} style={{ ...rollBtn, color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }}>🛡 At targets</button>
         )}
         {sp.srd && <button type="button" onClick={showDetails} aria-expanded={!!details} style={{ ...btn(!!details), minHeight: '28px', padding: '2px 8px' }}>Details</button>}
@@ -682,6 +726,7 @@ function About({ data, d, canEdit, set, now, isMobile, onFill, onLevelUp, onAddC
           </div>
         </>
       )}
+      <DefensesEditor data={data} canEdit={canEdit} now={now} />
       <div style={sectionTitle}>NOTES</div>
       <Field multiline rows={6} disabled={!canEdit} ariaLabel="Notes" value={data.notes} onChange={(v) => set(s => { s.notes = v.slice(0, 20000); })} />
     </div>
