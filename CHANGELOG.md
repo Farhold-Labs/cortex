@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.175.0] - 2026-11-30
+
+Damage straight to the target, from the GM screen. Web client only, no migration.
+
+### Added
+- **Apply a stat block's damage to the target.** In an encounter, with a target chosen (🎯 in the Attacks box, or a token tapped on the map), each action in a monster's or NPC's stat block gets a **−5 → Kaylee Frye** button. It applies the action's usual damage at once: a character's hit points on their sheet, or a monster's in the GMs' half (and so Bloodied and Down). A toast confirms it ("Goblin Warrior 1: Attack: 4 damage → Kaylee Frye"). There's no button for the monster's own entry, so it can't hit itself.
+- **Damage read from the action's text.** Before, a damage button appeared only when the stat block's Damage field was filled in. An action written the way stat blocks print it ("Hit: 5 (1d6 + 2) Slashing damage") now gets the roll button (1d6+2) and the apply button (5) from its text.
+  - A fixed amount ("Hit: 1 Piercing damage") gets just the apply button.
+  - Only the first damage counts: "plus 3 (1d6) Poison damage" is still the GM's to add.
+- **A typed amount for the target.** Under the 🎯 target in the Attacks box: an amount with **Damage** and **Heal** (Enter is Damage). It's the same thing the monster rows' HP controls do, but it works on characters too, so the GM no longer switches to Sheets to change a player's hit points.
+
+### Verified
+- `ttrpg-rules`: damage from the Damage field, from the text, a fixed amount, the first of two damages, no damage, and a Damage field that isn't dice.
+- **Headless on dev** (mal, GM on desktop, in the running encounter):
+  - With Kaylee as the target, Goblin Warrior 1's stat block showed `Hit +3`, `1d6+1` and `−4 → Kaylee Frye`. The last took her from 3/10 to 0/10.
+  - Typing 3 and Heal put her back to 3/10.
+  - With the goblin as the target, typing 2 and Damage took it from 5/11 to 3/11, and Heal 2 restored it.
+  - No console errors. Dev's goblin and Kaylee, including her death saves, are as they were.
+- **Not tried:** a real phone, or two GMs applying at the same moment. A monster's HP is the GMs' document, version-checked; a character's goes through the sheet's conflict retry.
+
 ## [2.174.0] - 2026-11-30
 
 The GM brings everyone to the map. Web client only, no migration.

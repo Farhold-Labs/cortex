@@ -30,4 +30,20 @@ export function averageOf(formula) {
   return ok ? Math.max(1, Math.floor(total)) : null;
 }
 
+/**
+ * An action's damage (v2.175.0): its dice, from the Damage field or else
+ * from the text as the stat block prints it ("Hit: 5 (1d6 + 2) Slashing
+ * damage"), and its usual amount (the number printed, or the dice's
+ * average). Only the first damage in the text; "plus 3 (1d6) Poison" is the
+ * GM's to add. { dice, average }, each null if there is none.
+ */
+export function actionDamage(a) {
+  const own = String(a?.damage || '').replace(/\s+/g, '');
+  const m = /Hit:\s*(\d+)\s*(?:\(\s*([0-9dD+\-\s]+?)\s*\))?/.exec(String(a?.text || ''));
+  const fromText = m?.[2] ? m[2].replace(/\s+/g, '').toLowerCase() : '';
+  const dice = [own, fromText].find(d => /^\d*d\d+([+-]\d*d?\d+)*$/i.test(d)) || null;
+  const average = own && dice === own ? averageOf(own) : (m ? Number(m[1]) || null : (dice ? averageOf(dice) : null));
+  return { dice, average };
+}
+
 export const SECTIONS = [['traits', 'Traits'], ['actions', 'Actions'], ['bonusActions', 'Bonus actions'], ['reactions', 'Reactions'], ['legendary', 'Legendary actions']];
