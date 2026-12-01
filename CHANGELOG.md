@@ -9,7 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.177.0] - 2026-12-01
 
-Saving throws for spells and monsters' effects. No migration; a new kind of table document (`effect`).
+Saving throws for spells and monsters' effects, and a security update to the WebSocket library. No migration; a new kind of table document (`effect`).
+
+### Security
+
+- **`ws` 8.23.1 (GHSA-37g9-w4hg-h9qr, high).** Cortex's WebSocket server ran `ws` 8.21.3, in which a client can exhaust the server's memory through unbounded automatic pong replies: a denial of service against every node's live connections. The direct dependency is now `^8.23.1`. Published 2026-12-01; it failed the dependency audit on the next pull request.
+- **`websocket-driver` 0.8.3 by override** (GHSA-v36f-rjg3-3v46 critical, GHSA-c4gv-fww2-jp3r and GHSA-9g4r-f5gq-qjrr high: message corruption and denials of service). It comes in only through `firebase-admin`'s Realtime Database client (`faye-websocket`), which Cortex never uses (it uses Firebase only for push), so it was never reachable; overridden so the audit passes. `firebase-admin` and its messaging still load.
+
+Verified: all 889 tests pass (they drive real WebSocket connections), and a live WebSocket on dev authenticates with the new `ws`.
 
 ### Added
 
