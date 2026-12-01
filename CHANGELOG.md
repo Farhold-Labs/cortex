@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### CI
+
+- **tar advisory excused until 2026-12-15** (GHSA-25mm-r35j-6hgm, high: `UnpackSync` can hang after a failing entry, tar 7.5.22 to 8). Only build tools pull it in (the Capacitor CLI; electron-builder's node-gyp); no server or app contains it. The fix is tar 8, which those tools don't use yet, and forcing it under them risks the Android and desktop builds. On the review date the gate fails again unless upstream has moved.
+
 ## [2.178.0] - 2026-12-01
 
 Resistances, vulnerabilities and immunities. Web client only, no migration.
