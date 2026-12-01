@@ -251,7 +251,14 @@ The instance operator (whoever runs the server) can see:
   at the table may take from, encrypted like the rest of the table, which
   records who took what. Experience given is written into the characters'
   sheets. Since v2.174.0 a GM can bring everyone to a map: when, by whom
-  and the part of the map in view are stored in the map, encrypted like it. "It's your turn" notifications are stored
+  and the part of the map in view are stored in the map, encrypted like it.
+  Since v2.177.0 a **saving throw** (a spell or a monster's effect) is a
+  document for the table, encrypted like the rest: its name, DC, ability,
+  damage dice and which entries in the encounter must save. Anyone at the
+  table may make one; its damage and each save are rolls with codes like
+  `fx:<id>:dmg` and `fx:<id>:<id>`, so the server knows a roll was a save
+  for that effect and which entry made it, but not by name. A monster's DC
+  in it is visible to the table. "It's your turn" notifications are stored
   like other notifications.
 
 ---

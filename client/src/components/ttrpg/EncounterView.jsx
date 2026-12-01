@@ -15,6 +15,8 @@ import { plainText } from '../../utils/plainText.js';
 import { btn, rollBtn, labelStyle, inputStyle, box } from './sheetUi.jsx';
 import { useMonsters, StatBlock, ensureSrdMonster, srdTaken } from './MonsterViews.jsx';
 import { SrdPicker } from './SrdBrowser.jsx';
+import { useEffects, startEffect, EffectForm, SaveEffects } from './SavingThrows.jsx';
+import { blankEffect } from '../../ttrpg/saves.js';
 import { editionOf } from '../../srd/index.js';
 
 /**
@@ -126,6 +128,9 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
   const [openBlock, setOpenBlock] = useState(null);
   const [notify, setNotify] = useState(true);
   const [rolled, setRolled] = useState({}); // this device's initiative rolls waiting for the GM
+  // Saving throws (v2.177.0): effects in this encounter, and one being made.
+  const effects = useEffects({ fetchAPI, e2ee, wave, encounterId });
+  const [newEffect, setNewEffect] = useState(null);
   const now = (fn) => pub.change(fn, { now: true });
   const nowGm = (fn) => gm?.change(fn, { now: true });
 
@@ -257,6 +262,7 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
           <button type="button" disabled={!e.active || !e.combatants.length} onClick={() => advance()} style={btn(true)}>{e.round ? 'Next turn ▶' : 'Start ▶'}</button>
           {e.round > 0 && <button type="button" onClick={() => advance(true)} style={btn()} aria-label="Previous turn">◀ Back</button>}
           <button type="button" onClick={rollMonsters} style={btn()}>Roll for monsters</button>
+          {e.active && <button type="button" onClick={() => setNewEffect({ ...blankEffect(encounterId), targets: aimedAt ? [aimedAt.id] : [] })} style={btn(!!newEffect)}>🛡 Saving throw</button>}
           <button type="button" onClick={() => now(d => { d.combatants = sortByInitiative(d.combatants); })} style={btn()}>Sort</button>
           <label style={{ display: 'flex', gap: '4px', alignItems: 'center', color: 'var(--text-dim)', fontSize: '0.72rem' }}>
             <input type="checkbox" checked={notify} onChange={(ev) => setNotify(ev.target.checked)} />Tell players it's their turn
@@ -269,6 +275,20 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
           aimedAt={canChange(aimedAt) ? aimedAt : null} applyToTarget={applyToTarget}
           targeting={targeting?.encounter?.id === encounterId ? targeting : null} />
       )}
+
+      {isGm && e.active && newEffect && (
+        <EffectForm key={newEffect.createdAt} initial={{ ...newEffect, encounterId }} combatants={all}
+          onCancel={() => setNewEffect(null)}
+          onCreate={async (x) => {
+            try {
+              await startEffect({ fetchAPI, e2ee, wave, data: x, rollDamage: (expression, label, ref) => roll({ expression, label, visibility: gmRollVisibility, ref }) });
+              setNewEffect(null);
+            } catch (err) { showToast?.(err.message || 'Could not start it', 'error'); }
+          }} />
+      )}
+      <SaveEffects effects={effects.effects} rolls={effects.rolls} all={all} me={currentUser?.id} isGm={isGm} gms={table?.gms || []}
+        sheets={sheets} monsters={monsters} g={g} stat={stat} setHp={setHp} nowGm={nowGm} fetchAPI={fetchAPI} e2ee={e2ee} wave={wave}
+        roll={roll} rollQuiet={rollQuiet} gmRollVisibility={gmRollVisibility} showToast={showToast} onShare={onShare} />
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }} role="list" aria-label="Initiative order">
         {!all.length && <div style={{ color: 'var(--text-dim)' }}>{isGm ? 'Add characters and monsters below.' : 'Nobody in the order yet.'}</div>}
@@ -328,6 +348,7 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
               )}
               {isGm && block && openBlock === c.id && (
                 <StatBlock m={block} who={plainText(c.name)}
+                  onSaveEffect={e.active ? (spec) => setNewEffect({ ...blankEffect(encounterId), ...spec, name: `${plainText(c.name)}: ${spec.name}`, by: c.id, targets: aimedAt && aimedAt.id !== c.id ? [aimedAt.id] : [], createdAt: new Date().toISOString() }) : undefined}
                   onApply={canChange(aimedAt) && aimedAt.id !== c.id ? (n, what) => applyToTarget(-n, what) : undefined}
                   applyTo={aimedAt ? plainText(aimedAt.name || '') : null}
                   roll={(expression, label, kind) => roll({

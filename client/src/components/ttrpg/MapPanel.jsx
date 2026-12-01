@@ -10,6 +10,7 @@ import {
 import { onSheetUpdated } from '../../utils/sheets.js';
 import { btn, labelStyle, inputStyle, box, rollBtn } from './sheetUi.jsx';
 import { unrolledFor, initiativeRef, initiativeExpression } from '../../ttrpg/encounter.js';
+import { useEffects, PendingSaves } from './SavingThrows.jsx';
 
 /**
  * Maps (v2.166.0, docs/ttrpg/README.md phase 5). The GM uploads a map, sets
@@ -155,6 +156,8 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
     } catch (err) { showToast?.(err.message || 'Could not move the token', 'error'); loadTokens(); }
   };
 
+  // A player's saves still to make (v2.177.0), above the map like initiative.
+  const effects = useEffects({ fetchAPI, e2ee, wave, encounterId: !isGm && encounter?.active ? encounterId : null });
   if (!map) return <div style={{ color: 'var(--text-dim)' }}>Loading the map…</div>;
   const shown = mapDoc?.audience === 'table';
   // Bring everyone here (v2.174.0): every device at the table opens this map,
@@ -248,6 +251,10 @@ function MapView({ mapId, wave, table, isGm, names, currentUser, fetchAPI, e2ee,
           </div>
         );
       })()}
+      {!isGm && roll && encounter?.active && (
+        <PendingSaves effects={effects.effects} rolls={effects.rolls} combatants={encounter.combatants} me={currentUser?.id} gms={table?.gms || []}
+          sheetFor={(c) => (c.sheetId ? sheetData[c.sheetId] : null)} roll={roll} />
+      )}
       {encounter && (
         <TurnOrder encounter={encounter} order={order} me={currentUser?.id} tokenFor={tokenFor}
           onFocus={(t) => setFocus(f => ({ tokenId: t.doc.id, n: (f?.n || 0) + 1 }))} />

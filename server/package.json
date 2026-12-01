@@ -1,6 +1,6 @@
 {
   "name": "cortex-server",
-  "version": "2.176.0",
+  "version": "2.177.0",
   "description": "Cortex - Privacy-First Federated Communication Platform",
   "type": "module",
   "scripts": {
@@ -29,7 +29,7 @@
     "sharp": "^0.35.4",
     "uuid": "^11.1.1",
     "web-push": "^3.6.7",
-    "ws": "^8.18.0"
+    "ws": "^8.23.1"
   },
   "keywords": [
     "communication",
@@ -41,6 +41,7 @@
   "license": "MIT",
   "overrides": {
     "qs": "^6.16.0",
-    "uuid": "^11.1.1"
+    "uuid": "^11.1.1",
+    "websocket-driver": "^0.8.3"
   }
 }

@@ -4916,7 +4916,7 @@ At a table only (409 `NOT_A_TABLE`), on one server (409 `TTRPG_LOCAL_ONLY`). A s
 
 ### The GM's tools (v2.160.0)
 
-Same gates as sheets (a table, on one server). **Only GMs create, change or delete documents** (403 `GM_ONLY`), except that a player may create a `token` for the table that they own, and a token's owner may change or delete it (but not hide it); and anyone at the table may change a `loot` pile (v2.173.0: taking from it, checked by `baseVersion`, so two people can't take the same thing), though only GMs create, hide or delete one. A document for the `table` is a blob like a sheet (JSON in a plain wave; ciphertext bound to `"cortex-tabledoc-v1" ‖ origin wave id ‖ doc id ‖ kind` in an encrypted one, else 400 `ENCRYPTION_REQUIRED`). **A `gm` one (v2.162.0) must be sealed with the GM key in every wave:** `{ keyScope: 'gm', encrypted: true, data, nonce, keyVersion }` with `keyVersion` a GM key version that exists, bound to `"cortex-gmdoc-v1" ‖ origin wave id ‖ doc id ‖ kind`, else 400 `GM_KEY_REQUIRED`; a `table` one with `keyScope: 'gm'` is 400. Documents carry `keyScope`.
+Same gates as sheets (a table, on one server). **Only GMs create, change or delete documents** (403 `GM_ONLY`), except that a player may create a `token` for the table that they own, and a token's owner may change or delete it (but not hide it); and anyone at the table may change a `loot` pile (v2.173.0: taking from it, checked by `baseVersion`, so two people can't take the same thing), though only GMs create, hide or delete one. Anyone at the table may create an `effect` (v2.177.0); it is owned by its creator (`ownerId` is always the creator; naming someone else is 403), and only its owner and the GMs change or delete it; a player can't make one GM-only. A document for the `table` is a blob like a sheet (JSON in a plain wave; ciphertext bound to `"cortex-tabledoc-v1" ‖ origin wave id ‖ doc id ‖ kind` in an encrypted one, else 400 `ENCRYPTION_REQUIRED`). **A `gm` one (v2.162.0) must be sealed with the GM key in every wave:** `{ keyScope: 'gm', encrypted: true, data, nonce, keyVersion }` with `keyVersion` a GM key version that exists, bound to `"cortex-gmdoc-v1" ‖ origin wave id ‖ doc id ‖ kind`, else 400 `GM_KEY_REQUIRED`; a `table` one with `keyScope: 'gm'` is 400. Documents carry `keyScope`.
 
 | Kind | Audiences | |
 |---|---|---|
@@ -4927,6 +4927,7 @@ Same gates as sheets (a table, on one server). **Only GMs create, change or dele
 | `map` | `gm` (while prepared) or `table` | a map: picture, grid, fog (v2.166.0) |
 | `token` | `table` or `gm` (hidden) | a token on a map; has an `ownerId` (v2.166.0) |
 | `loot` | `table` | a pile of loot from an encounter: a fallen monster's or the spoils; anyone at the table may take from it (v2.173.0) |
+| `effect` | `table` | a saving throw in an encounter (v2.177.0): name, ability, DC, damage dice, half or nothing on a success, the combatants who must save. Its damage roll carries the ref `fx:<effect id>:dmg` and each save `fx:<effect id>:<combatant id>`; the outcome is worked out from those rolls on a GM's device |
 
 | Method | Path | Notes |
 |---|---|---|

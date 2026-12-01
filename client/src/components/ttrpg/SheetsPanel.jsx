@@ -7,6 +7,7 @@ import { blankSheet, isDnd5e } from '../../ttrpg/dnd5e2024.js';
 import { blankGenericSheet, GENERIC_PRESETS } from '../../ttrpg/generic.js';
 import { btn, labelStyle, inputStyle, box } from './sheetUi.jsx';
 import Dnd5eSheet from './Dnd5eSheet.jsx';
+import { useEffects, startEffect, EffectForm, PendingSaves } from './SavingThrows.jsx';
 import GenericSheet from './GenericSheet.jsx';
 
 /**
@@ -222,6 +223,14 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
     return r;
   }, [onRoll, targeting, sheetId]);
 
+  // Saving throws (v2.177.0): this character's saves still to make, and a
+  // save spell cast at targets in the running encounter.
+  const encounter = targeting?.encounter || null;
+  const effects = useEffects({ fetchAPI, e2ee, wave, encounterId: encounter?.id || null });
+  const [casting, setCasting] = useState(null);
+  const mine = (encounter?.data?.combatants || []).find(c => c.sheetId === sheetId) || null;
+  const sendRoll = useCallback(({ expression, label, ref }) => onRoll({ expression, label, ref }), [onRoll]);
+
   const exportJson = () => {
     const blob = new Blob([JSON.stringify({ format: 'cortex-sheet', version: 1, system: meta.system, sheet: data }, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
@@ -293,7 +302,25 @@ function OpenSheet({ sheetId, wave, table, names, fetchAPI, e2ee, isMobile, show
       {error && error !== 'locked' && <div style={{ color: 'var(--accent-orange)', marginBottom: '8px' }}>{error}</div>}
       {!data && !error && <div style={{ color: 'var(--text-dim)' }}>Loading…</div>}
       {data && isDnd5e(meta.system) && targeting?.encounter && <TargetBar targeting={targeting} />}
-      {data && isDnd5e(meta.system) && <Dnd5eSheet data={data} canEdit={meta.canEdit} change={change} roll={roll} isMobile={isMobile} />}
+      {data && encounter && (
+        <PendingSaves effects={effects.effects} rolls={effects.rolls} combatants={encounter.data?.combatants} me={currentUser?.id} gms={table?.gms || []}
+          sheetFor={() => data} roll={sendRoll} only={(c) => c.sheetId === sheetId} />
+      )}
+      {data && encounter && casting && (
+        <EffectForm key={casting.createdAt} initial={casting} combatants={encounter.data?.combatants || []}
+          onCancel={() => setCasting(null)}
+          onCreate={async (x) => {
+            try {
+              await startEffect({ fetchAPI, e2ee, wave, data: x, rollDamage: (expression, label, ref) => sendRoll({ expression, label: `${plainText(data.name || '')}: ${label}`, ref }) });
+              setCasting(null);
+            } catch (err) { showToast?.(err.message || 'Could not cast it', 'error'); }
+          }} />
+      )}
+      {data && isDnd5e(meta.system) && <Dnd5eSheet data={data} canEdit={meta.canEdit} change={change} roll={roll} isMobile={isMobile}
+        onSaveSpell={encounter && meta.canEdit ? (spec) => setCasting({
+          schema: 1, encounterId: encounter.id, by: mine?.id || null, damageType: '', ...spec,
+          targets: targeting?.target ? [targeting.target.id] : [], createdAt: new Date().toISOString(),
+        }) : undefined} />}
       {data && meta.system === 'generic' && <GenericSheet data={data} canEdit={meta.canEdit} change={change} roll={roll} showToast={showToast} />}
       {last && (
         <div role="status" style={{ position: 'sticky', bottom: 0, marginTop: '10px', ...box, borderColor: 'var(--accent-amber)', display: 'flex', gap: '10px', alignItems: 'baseline' }}>
