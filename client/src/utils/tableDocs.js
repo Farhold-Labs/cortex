@@ -13,7 +13,7 @@ import { currentEncounter } from '../ttrpg/map.js';
  * Either way bound to the wave, the id and the kind.
  */
 
-export const DEFAULT_AUDIENCE = { encounter: 'table', encounter_gm: 'gm', monster: 'gm', note: 'gm', map: 'gm', token: 'table', loot: 'table' };
+export const DEFAULT_AUDIENCE = { encounter: 'table', encounter_gm: 'gm', monster: 'gm', note: 'gm', map: 'gm', token: 'table', loot: 'table', effect: 'table' };
 
 const base = (waveId) => `/waves/${encodeURIComponent(waveId)}/table-docs`;
 

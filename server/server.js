@@ -28250,7 +28250,7 @@ app.delete('/api/waves/:id/sheets/:sheetId', authenticateToken, (req, res) => {
 // changing its audience. Since v2.162.0 GM-only documents are sealed with the
 // GM key (below), in every wave, so not even a player who also runs the server
 // can read them.
-const TABLE_DOC_KINDS = { encounter: ['table'], encounter_gm: ['gm'], monster: ['gm'], note: ['gm', 'table'], map: ['gm', 'table'], token: ['table', 'gm'], loot: ['table'] };
+const TABLE_DOC_KINDS = { encounter: ['table'], encounter_gm: ['gm'], monster: ['gm'], note: ['gm', 'table'], map: ['gm', 'table'], token: ['table', 'gm'], loot: ['table'], effect: ['table'] };
 const TABLE_DOC_MAX = 1000;
 
 function tableDocReadable(doc, viewerId, table) {
@@ -28259,8 +28259,11 @@ function tableDocReadable(doc, viewerId, table) {
 // v2.166.0: a token's owner may move it (and delete it) as well as the GMs.
 // v2.173.0: anyone at the table may take from a pile of loot, which writes
 // it (version-checked); only the GMs make or remove one.
+// v2.177.0: anyone at the table may make a saving-throw effect (casting a
+// spell); its maker and the GMs change or remove it. Nobody's numbers live in
+// it: the damage and the saves are server rolls, checked on the GM's device.
 function tableDocWritable(doc, userId, table) {
-  return table.gms.includes(userId) || (doc.kind === 'token' && !!doc.ownerId && doc.ownerId === userId) || doc.kind === 'loot';
+  return table.gms.includes(userId) || ((doc.kind === 'token' || doc.kind === 'effect') && !!doc.ownerId && doc.ownerId === userId) || doc.kind === 'loot';
 }
 function tableDocView(doc, viewerId, table) {
   return { ...doc, canEdit: tableDocWritable(doc, viewerId, table) };
@@ -28297,10 +28300,11 @@ app.post('/api/waves/:id/table-docs', authenticateToken, sheetLimiter, (req, res
   if (!t) return;
   // A player may put their own token on a map (for the table to see); everything else is the GMs'.
   const isGm = t.table.gms.includes(req.user.userId);
-  const ownToken = req.body.kind === 'token' && (req.body.audience == null || req.body.audience === 'table')
+  const ownToken = (req.body.kind === 'token' || req.body.kind === 'effect') && (req.body.audience == null || req.body.audience === 'table')
     && (req.body.ownerId == null || req.body.ownerId === req.user.userId);
   if (!isGm && !ownToken) return res.status(403).json({ error: 'Only the table\'s GMs can do that', code: 'GM_ONLY' });
   let ownerId = null;
+  if (req.body.kind === 'effect') ownerId = req.user.userId;
   if (req.body.kind === 'token') {
     ownerId = isGm ? (req.body.ownerId || null) : req.user.userId;
     if (ownerId && (!db.findUserById(ownerId) || !canAccessWaveFromCache(t.wave.id, ownerId))) {
