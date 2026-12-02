@@ -582,3 +582,76 @@ test('damage types and defenses: resistance, vulnerability, immunity (v2.178.0)'
   assert.equal(e.targetRef('attack', enc, 'a1b2c3d4', 'fire'), `hit:${enc}:a1b2c3d4`, 'an attack roll has no type');
   assert.equal(e.targetRef('damage', enc, 'a1b2c3d4', 'Fire; drop'), `dmg:${enc}:a1b2c3d4`, 'only a plain word travels');
 });
+
+test('saves (v2.179.0): the condition a failed save gives, read from the SRD', async () => {
+  const s = await import('../client/src/ttrpg/saves.js');
+  const spells14 = require('../client/src/srd/2014/spells.json');
+  const spells24 = require('../client/src/srd/2024/spells.json');
+  const byName = (list, n) => list.find(x => x.name === n);
+  assert.equal(s.failCondition(byName(spells14, 'Hold Person').text), 'Paralyzed');
+  assert.equal(s.failCondition(byName(spells24, 'Hold Person').text), 'Paralyzed');
+  assert.equal(s.failCondition(byName(spells24, 'Web').text), 'Restrained');
+  assert.equal(s.failCondition(byName(spells14, 'Fireball').text), '');
+  // "can't benefit from the Invisible condition" is no condition given.
+  assert.equal(s.failCondition(byName(spells24, 'Faerie Fire').text), '');
+  assert.equal(s.failCondition('Strength Saving Throw: DC 15. Failure: 7 (2d6) Bludgeoning damage, and the target has the Prone condition. Success: Half damage.'), 'Prone');
+  assert.equal(s.failCondition('The target must succeed on a DC 13 Constitution saving throw or be poisoned for 1 minute.'), 'Poisoned');
+  assert.equal(s.failCondition('No save here, just the Poisoned condition.'), '');
+  // Kept by cleanEffect only when it's a condition.
+  assert.equal(s.cleanEffect({ condition: 'paralyzed' }).condition, 'Paralyzed');
+  assert.equal(s.cleanEffect({ condition: 'Sleepy' }).condition, '');
+  assert.equal(s.cleanEffect({ magical: 'yes' }).magical, false);
+  assert.equal(s.cleanEffect({ magical: true }).magical, true);
+});
+
+test('saves (v2.179.0): advantage, disadvantage and automatic failure', async () => {
+  const s = await import('../client/src/ttrpg/saves.js');
+  const mr = { name: 'Magic Resistance', text: 'The lich has Advantage on saving throws against spells and other magical effects.' };
+  const brave = { name: 'Brave', text: 'The knight has advantage on saving throws against being frightened.' };
+  const dex = { ability: 'dex', magical: true, condition: '' };
+  assert.deepEqual(s.saveMode(dex, { traits: [mr] }), { mode: 'adv', why: 'Magic Resistance' });
+  assert.equal(s.saveMode({ ...dex, magical: false }, { traits: [mr] }).mode, 'normal');
+  assert.equal(s.saveMode({ ability: 'wis', condition: 'Frightened' }, { traits: [brave] }).mode, 'adv');
+  assert.equal(s.saveMode({ ability: 'wis', condition: 'Charmed' }, { traits: [brave] }).mode, 'normal');
+  assert.deepEqual(s.saveMode({ ability: 'dex' }, { conditions: ['Restrained'] }), { mode: 'dis', why: 'Restrained' });
+  assert.equal(s.saveMode({ ability: 'str' }, { conditions: ['Restrained'] }).mode, 'normal');
+  assert.equal(s.saveMode({ ability: 'con' }, { exhaustion2014: 3 }).mode, 'dis');
+  assert.equal(s.saveMode({ ability: 'con' }, { exhaustion2014: 2 }).mode, 'normal');
+  // Both cancel out.
+  assert.equal(s.saveMode(dex, { conditions: ['Restrained'], traits: [mr] }).mode, 'normal');
+  assert.equal(s.saveDice(3, 'adv'), '2d20kh1+3');
+  assert.equal(s.saveDice(-1, 'dis'), '2d20kl1-1');
+  assert.equal(s.saveDice(0), '1d20');
+  assert.equal(s.autoFailWhy(['Paralyzed'], 'dex'), 'Paralyzed');
+  assert.equal(s.autoFailWhy(['Stunned'], 'str'), 'Stunned');
+  assert.equal(s.autoFailWhy(['Paralyzed'], 'wis'), null);
+  assert.equal(s.autoFailWhy(['Prone'], 'dex'), null);
+
+  // An automatic failure needs no roll, and takes the full damage.
+  const effect = { dc: 15, dice: '8d6', onSave: 'half', targets: ['a', 'b'] };
+  const rolls = [
+    { id: 'r1', ref: 'fx:doc-00000000-0000-4000-8000-000000000001:dmg', rollerId: 'gm', total: 28, createdAt: '1' },
+    { id: 'r2', ref: 'fx:doc-00000000-0000-4000-8000-000000000001:b', rollerId: 'gm', total: 16, createdAt: '2' },
+  ];
+  const out = s.effectOutcome(effect, rolls, { gms: ['gm'], autoFail: (id) => (id === 'a' ? 'Paralyzed' : null) });
+  assert.deepEqual(out.targets.map(t => [t.id, t.save.passed, t.save.auto || null, t.takes]), [['a', false, 'Paralyzed', 28], ['b', true, null, 14]]);
+  // A save already rolled stands.
+  const rolled = s.effectOutcome(effect, rolls, { gms: ['gm'], autoFail: () => 'Stunned' });
+  assert.equal(rolled.targets[1].save.passed, true);
+});
+
+test('saves (v2.179.0): casting at a higher slot', async () => {
+  const s = await import('../client/src/ttrpg/saves.js');
+  const spells14 = require('../client/src/srd/2014/spells.json');
+  const spells24 = require('../client/src/srd/2024/spells.json');
+  const fb14 = spells14.find(x => x.name === 'Fireball'); const fb24 = spells24.find(x => x.name === 'Fireball');
+  assert.equal(s.spellUpcast(fb14.higher), '1d6');
+  assert.equal(s.spellUpcast(fb24.higher), '1d6');
+  assert.equal(s.spellUpcast(spells14.find(x => x.name === 'Moonbeam').higher), '1d10'); // the SRD's "1dl0"
+  assert.equal(s.spellUpcast(spells14.find(x => x.name === 'Shatter').higher), '1d8');
+  assert.equal(s.spellUpcast(spells14.find(x => x.name === 'Magic Missile').higher), ''); // more darts, not more dice
+  assert.equal(s.upcastDice('8d6', '1d6', 2), '10d6');
+  assert.equal(s.upcastDice('8d6', '1d6', 0), '8d6');
+  assert.equal(s.upcastDice('2d8+3', '1d6', 2), '2d8+3+2d6');
+  assert.equal(s.upcastDice('3d8', 'nonsense', 2), '3d8');
+});
