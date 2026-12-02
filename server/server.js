@@ -29,6 +29,7 @@ import * as waveParticipationCrypto from './lib/wave-participation-crypto.js';
 import * as pushSubscriptionCrypto from './lib/push-subscription-crypto.js';
 import * as crawlSecrets from './lib/crawl-secret-crypto.js';
 import { encryptMediaToken, decryptMediaToken, convertLegacy as convertLegacyMediaTokens } from './lib/media-token-crypto.js';
+import { redactUrl, redactSecrets } from './lib/redact.js';
 import { pickConnection } from './lib/plex-connection-pick.js';
 import { rollDice, DiceError } from './lib/dice.js';
 import * as crewMembershipCrypto from './lib/crew-membership-crypto.js';
@@ -2127,7 +2128,8 @@ async function fetchNewsFromRSS() {
         provider: 'RSS',
       }));
     } catch (err) {
-      console.error(`RSS feed error (${src.url}):`, err.message);
+      // A feed URL can carry a key, and a fetch error can quote the URL.
+      console.error(`RSS feed error (${redactUrl(src.url)}):`, redactSecrets(err.message));
       return [];
     }
   }));
@@ -29103,7 +29105,9 @@ const deprecatedEndpoint = (req, res, next) => {
   res.set('X-Deprecated', 'true');
   res.set('X-Deprecated-Message', 'This endpoint is deprecated. Use /api/pings/* instead.');
   res.set('Sunset', 'Sat, 01 Mar 2026 00:00:00 GMT');
-  console.warn(`⚠️ DEPRECATED: ${req.method} ${req.originalUrl} called by user ${req.user?.userId || 'unknown'}`);
+  // Redacted (CORTEX-SEC-001): authenticateToken accepts `?token=`, so the raw
+  // URL can carry the caller's session token.
+  console.warn(`⚠️ DEPRECATED: ${req.method} ${redactUrl(req.originalUrl)} called by user ${req.user?.userId || 'unknown'}`);
   next();
 };
 

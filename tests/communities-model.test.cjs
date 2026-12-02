@@ -47,8 +47,9 @@ test('Communities Phase 1 domain model', async (t) => {
 
   try {
     await t.test('the migration actually added the wave container columns', () => {
-      // generate-schema --check compares object COUNTS, so it cannot detect a
-      // missing column (CLAUDE.md records this). Checked explicitly here.
+      // generate-schema --check compares each table's normalised definition, so
+      // it does notice a column missing from schema.sql. Checked explicitly here
+      // as well so that a failure names the column (CORTEX-QA-001).
       const cols = db.db.prepare('PRAGMA table_info(waves)').all().map(c => c.name);
       assert.ok(cols.includes('community_id'), 'waves.community_id missing');
       assert.ok(cols.includes('channel_id'), 'waves.channel_id missing');

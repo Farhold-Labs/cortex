@@ -274,7 +274,10 @@ const Message = ({
         } : {})}
         style={{
           transform: swipe.offset ? `translateX(${swipe.offset}px)` : undefined,
-          transition: swipe.settling ? 'transform 180ms ease-out' : undefined,
+          // One transition for both (CORTEX-QUAL-002): a second `transition` key
+          // further down used to override this one, so a released swipe snapped
+          // back instead of settling. Nothing animates transform while dragging.
+          transition: swipe.settling ? 'transform 180ms ease-out, background 0.1s ease' : 'background 0.1s ease',
           position: 'relative',
           display: 'flex',
           gap: '8px',
@@ -303,7 +306,6 @@ const Message = ({
             : (isUnread || (autoFocusMessages && hasChildren && onOpenThread && !isDeleted)) ? 'pointer'
             : 'default',
           opacity: isDeleted ? 0.5 : isMoving ? 0.6 : 1,
-          transition: 'background 0.1s ease',
           outline: isMoveTarget && isHovered ? '1px solid var(--accent-amber)' : 'none',
         }}
       >

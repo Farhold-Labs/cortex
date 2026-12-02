@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.179.1] - unreleased (audit remediation, batch 1)
+
+The first corrections from the independent audit of 2026-12-02 (`docs/audits/`). Finding IDs are the audit's. No migration, no change to what users see except a swipe that settles again.
+
+### Security
+- **The dependency gate no longer calls a failed audit clean (CORTEX-SUP-001).** `tools/audit-gate.mjs` printed "audit clean" and exited 0 in four failure cases:
+  - npm could not be started;
+  - npm printed nothing;
+  - the report was `{}`, or any object without a `vulnerabilities` key;
+  - npm was killed after printing.
+
+  A pass now needs positive evidence: a complete npm 7+ report (`auditReportVersion` 2, the vulnerabilities map, the metadata counts) whose counts match its entries, from an npm run that ended on its own with exit 0 or 1. Anything else exits 2, with the reason. The severity policy and the dated excuses are unchanged.
+
+  `tests/audit-gate.test.cjs` covers the cases end to end against a fake `npm`:
+  - a clean report and real findings;
+  - npm missing, a registry failure, empty output, malformed and incomplete JSON;
+  - counts that disagree, an npm killed by a signal, and one that hangs.
+
+  Its fixtures are real npm 11 output. The counterfactual is the old decision copied into the test, and the old gate from git run by hand: it exits 0 for empty output, `{}`, a killed npm and a missing npm.
+
+  Verified: the real audits of `server/` and `client/` still pass (461 and 627 dependencies).
+- **Session tokens are kept out of the deprecated routes' log line (CORTEX-SEC-001).** `authenticateToken` accepts `?token=`, and the `/api/messages*` deprecation warning logged `req.originalUrl`. A legacy call authenticated that way therefore wrote the caller's session token into the PM2 log.
+
+  A new `server/lib/redact.js` (`redactUrl`, `redactSecrets`) does two things:
+  - replaces the value of any credential-named query parameter;
+  - replaces anything shaped like a JWT, wherever it appears.
+
+  The warning and the RSS feed error (whose URL can carry a key, and whose error text can quote it) go through it.
+
+  `tests/log-redaction.test.cjs` boots a server and calls a legacy route with only `?token=`. It checks that:
+  - the post still succeeds with the deprecation headers;
+  - the warning is still logged with the route;
+  - the token appears nowhere in the output.
+
+  Counterfactual: with the old line restored, the token is in the log. URL authentication itself is unchanged; replacing session tokens in media URLs is a separate, later change.
+
+  nginx is not covered by this fix: its default log format records query strings, and the template sets no other. See `docs/audits/claude/independent-review/06-NGINX-EXPOSURE-ASSESSMENT.md`. Nothing on any server was changed or inspected.
+
+### Fixed
+- **A released swipe on a ping settles again instead of snapping back (CORTEX-QUAL-002).** The row's style object had `transition` twice, and the second (`background 0.1s ease`) replaced the swipe's `transform 180ms ease-out`. Now there is one key that carries both.
+
+  `tests/client-source-warnings.test.cjs` compiles every file under `client/src` with esbuild and fails on any warning. Vite had printed this one on every build. The test also checks that the row has a single transition. Counterfactual: the old `Message.jsx` fails the test.
+
+  Verified by build and test only, not by a swipe on a device or in a browser.
+
+### Changed
+- The comment in `tests/communities-model.test.cjs` claimed the schema check compares only object counts. It compares definitions; the comment now says so (CORTEX-QA-001, now Informational).
+
 ## [2.179.0] - 2026-12-02
 
 Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot; and a security update to the server's XML parser. No migration.
