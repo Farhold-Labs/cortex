@@ -9,7 +9,7 @@ import FillFromSrd from './FillFromSrd.jsx';
 import ScoreGenerator from './ScoreGenerator.jsx';
 import { asiKind, itemEntries } from '../../ttrpg/fill.js';
 import { levelForXp, XP_FOR_LEVEL } from '../../ttrpg/encounter.js';
-import { spellOnSave } from '../../ttrpg/saves.js';
+import { spellOnSave, failCondition, spellUpcast, upcastDice } from '../../ttrpg/saves.js';
 import { DAMAGE_TYPES, damageTypeOf } from '../../ttrpg/damage.js';
 import { btn, rollBtn, labelStyle, inputStyle, box, sectionTitle, Field, Counter, Pips, ListRows } from './sheetUi.jsx';
 
@@ -57,6 +57,7 @@ export default function Dnd5eSheet({ data, canEdit, change, roll, isMobile, onSa
   const spellEntry = (x) => ({
     id: newId(), name: x.name, level: x.level, prepared: true, concentration: x.concentration, ritual: x.ritual,
     damage: x.damage || x.heal || '', damageType: x.heal ? '' : damageTypeOf(x.damageType) || '', scales: x.scales || null, attack: x.attack || null, save: x.save || null,
+    upcast: Number(x.level) > 0 ? spellUpcast(x.higher) : '',
     notes: [x.time, x.range, x.duration].filter(Boolean).join(' · '), srd: x.id,
   });
   // Several spells at once (v2.163.0), from the class's list up to the highest slot level.
@@ -545,24 +546,38 @@ function SpellRow({ sp, d, canEdit, set, now, roll, test, name, edition, onSaveS
     if (details) { setDetails(null); return; }
     setDetails((await findSrd(edition, 'spells', sp.srd).catch(() => null)) || false);
   };
-  // A cantrip's dice grow with character level.
-  const dice = sp.damage && Number(sp.level) === 0 && sp.scales === 'character' ? cantripDice(sp.damage, d.level) : sp.damage;
+  const level = Number(sp.level) || 0;
+  // Casting at a higher slot (v2.179.0): the extra dice per level, the sheet's
+  // own or read from the SRD for spells taken before they were kept.
+  const [srdUpcast, setSrdUpcast] = useState('');
+  useEffect(() => {
+    if (sp.upcast || !sp.srd || level === 0 || !sp.damage) return undefined;
+    let live = true;
+    findSrd(edition, 'spells', sp.srd).then(x => { if (live) setSrdUpcast(spellUpcast(x?.higher)); }).catch(() => {});
+    return () => { live = false; };
+  }, [sp.srd, sp.upcast, level, edition, sp.damage]);
+  const perSlot = sp.upcast || srdUpcast;
+  const slotLevels = level > 0 ? [...new Set([...d.slotsMax.map((n, i) => (n > 0 ? i + 1 : 0)), d.pact?.level || 0])].filter(l => l >= level).sort((a, b) => a - b) : [];
+  const [castAt, setCastAt] = useState(level);
+  const atLevel = slotLevels.includes(castAt) ? castAt : level;
+  // A cantrip's dice grow with character level; a levelled spell's with the slot.
+  const dice = sp.damage && level === 0 && sp.scales === 'character' ? cantripDice(sp.damage, d.level)
+    : sp.damage && perSlot && atLevel > level ? upcastDice(sp.damage, perSlot, atLevel - level) : sp.damage;
   const at = (s) => s.spells.findIndex(x => x.id === sp.id);
   const edit = (fn) => set(s => { const i = at(s); if (i >= 0) fn(s.spells[i]); });
-  const level = Number(sp.level) || 0;
   const cast = () => {
     if (level === 0) return;
-    // Uses the lowest slot of the spell's level or higher that's left.
+    // Uses the lowest slot left of the level it's cast at, or higher.
     now(s => {
       const dd = derive(s);
       const usedNow = s.spellcasting?.slotsUsed || {};
-      for (let l = level; l <= 9; l++) {
+      for (let l = atLevel; l <= 9; l++) {
         if ((Number(usedNow[l]) || 0) < dd.slotsMax[l - 1]) {
           s.spellcasting = { ...s.spellcasting, slotsUsed: { ...usedNow, [l]: (Number(usedNow[l]) || 0) + 1 } };
           return;
         }
       }
-      if (dd.pact && dd.pact.level >= level && (Number(s.spellcasting?.pactUsed) || 0) < dd.pact.count) {
+      if (dd.pact && dd.pact.level >= atLevel && (Number(s.spellcasting?.pactUsed) || 0) < dd.pact.count) {
         s.spellcasting = { ...s.spellcasting, pactUsed: (Number(s.spellcasting.pactUsed) || 0) + 1 };
       }
     });
@@ -576,6 +591,12 @@ function SpellRow({ sp, d, canEdit, set, now, roll, test, name, edition, onSaveS
         </span>
         {sp.attack && d.spellAttack != null && <button type="button" onClick={() => test(d.spellAttack, `${sp.name || 'Spell'} attack`, 'attack')} style={rollBtn}>Hit {signed(d.spellAttack)}</button>}
         {sp.save && d.spellDC != null && <span style={{ color: 'var(--accent-amber)', fontSize: '0.72rem' }}>DC {d.spellDC} {sp.save.toUpperCase()}</span>}
+        {perSlot && slotLevels.length > 1 && (
+          <select aria-label={`Cast ${sp.name || 'the spell'} at level`} value={atLevel} onChange={(ev) => setCastAt(Number(ev.target.value))}
+            title={`+${perSlot} for each level above ${level}`} style={{ ...inputStyle, width: 'auto', padding: '2px 4px', fontSize: '0.75rem' }}>
+            {slotLevels.map(l => <option key={l} value={l}>Lv {l}</option>)}
+          </select>
+        )}
         {dice && <button type="button" onClick={async () => {
           // Its damage type (v2.178.0): the sheet's, or the SRD's for spells taken before types were kept.
           const type = damageTypeOf(sp.damageType) || (sp.srd ? damageTypeOf((await findSrd(edition, 'spells', sp.srd).catch(() => null))?.damageType) : null);
@@ -585,7 +606,11 @@ function SpellRow({ sp, d, canEdit, set, now, roll, test, name, edition, onSaveS
           // Saving throws (v2.177.0): ask the targets in the running encounter for their saves.
           <button type="button" onClick={async () => {
             const srd = sp.srd ? await findSrd(edition, 'spells', sp.srd).catch(() => null) : null;
-            onSaveSpell({ name: sp.name || 'Spell', ability: sp.save, dc: d.spellDC, dice: dice || '', onSave: srd ? spellOnSave(srd.text) : (level === 0 ? 'none' : 'half'), damageType: damageTypeOf(sp.damageType) || damageTypeOf(srd?.damageType) || '' });
+            onSaveSpell({
+              name: `${sp.name || 'Spell'}${atLevel > level ? ` (level ${atLevel})` : ''}`, ability: sp.save, dc: d.spellDC, dice: dice || '',
+              onSave: srd ? spellOnSave(srd.text) : (level === 0 ? 'none' : 'half'), damageType: damageTypeOf(sp.damageType) || damageTypeOf(srd?.damageType) || '',
+              condition: srd ? failCondition(srd.text) : '', magical: true,
+            });
           }} aria-label={`Cast ${sp.name || 'the spell'} at targets: DC ${d.spellDC} ${String(sp.save).toUpperCase()} save`} style={{ ...rollBtn, color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }}>🛡 At targets</button>
         )}
         {sp.srd && <button type="button" onClick={showDetails} aria-expanded={!!details} style={{ ...btn(!!details), minHeight: '28px', padding: '2px 8px' }}>Details</button>}
@@ -600,6 +625,7 @@ function SpellRow({ sp, d, canEdit, set, now, roll, test, name, edition, onSaveS
           <div style={{ gridColumn: 'span 2' }}><div style={labelStyle}>NAME</div><Field value={sp.name} onChange={(v) => edit(x => { x.name = v.slice(0, 60); })} /></div>
           <div><div style={labelStyle}>LEVEL (0 = CANTRIP)</div><Field type="number" min={0} max={9} value={sp.level} onChange={(v) => edit(x => { x.level = Math.max(0, Math.min(9, v)); })} /></div>
           <div><div style={labelStyle}>DICE</div><Field value={sp.damage} placeholder="8d6" onChange={(v) => edit(x => { x.damage = v.replace(/[^0-9dD+\-]/g, '').slice(0, 30); })} /></div>
+          {level > 0 && <div><div style={labelStyle}>+ PER SLOT LEVEL</div><Field value={sp.upcast ?? perSlot} placeholder="1d6" onChange={(v) => edit(x => { x.upcast = v.replace(/[^0-9dD]/g, '').toLowerCase().slice(0, 10); })} /></div>}
           <label style={{ display: 'flex', gap: '4px', alignItems: 'center' }}><input type="checkbox" checked={!!sp.prepared} onChange={(e) => edit(x => { x.prepared = e.target.checked; })} />Prepared</label>
           <label style={{ display: 'flex', gap: '4px', alignItems: 'center' }}><input type="checkbox" checked={!!sp.concentration} onChange={(e) => edit(x => { x.concentration = e.target.checked; })} />Concentration</label>
           <label style={{ display: 'flex', gap: '4px', alignItems: 'center' }}><input type="checkbox" checked={!!sp.ritual} onChange={(e) => edit(x => { x.ritual = e.target.checked; })} />Ritual</label>

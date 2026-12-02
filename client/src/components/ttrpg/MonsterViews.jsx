@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ABILITIES, signed, mod, newId } from '../../ttrpg/dnd5e2024.js';
 import { blankMonster, averageOf, SECTIONS, actionDamage, srdCopy } from '../../ttrpg/monster.js';
-import { saveEffectOf } from '../../ttrpg/saves.js';
+import { saveEffectOf, failCondition } from '../../ttrpg/saves.js';
 import { listTableDocs, createTableDoc, deleteTableDoc, onTableDocUpdated, useTableDoc } from '../../utils/tableDocs.js';
 import { plainText } from '../../utils/plainText.js';
 import { editionOf } from '../../srd/index.js';
@@ -201,7 +201,7 @@ export function StatBlock({ m, roll, who, onApply, applyTo, onSaveEffect }) {
                 return (
                   <span style={{ display: 'inline-flex', gap: '4px', marginLeft: '6px', flexWrap: 'wrap' }}>
                     {save && (
-                      <button type="button" onClick={() => onSaveEffect({ name: a.name, ability: save.ability, dc: save.dc, dice: save.dice || '', onSave: save.onSave, damageType: save.damageType || '' })}
+                      <button type="button" onClick={() => onSaveEffect({ name: a.name, ability: save.ability, dc: save.dc, dice: save.dice || '', onSave: save.onSave, damageType: save.damageType || '', condition: failCondition(a.text), magical: /\bspell\b/i.test(a.name || '') })}
                         aria-label={`Saving throw for ${a.name}: DC ${save.dc} ${save.ability.toUpperCase()}`}
                         style={{ ...rollBtn, color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }}>🛡 DC {save.dc} {save.ability.toUpperCase()}</button>
                     )}

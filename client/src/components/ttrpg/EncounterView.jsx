@@ -301,7 +301,7 @@ function EncounterBody({ wave, table, isGm, names, currentUser, fetchAPI, e2ee, 
           }} />
       )}
       <SaveEffects effects={effects.effects} rolls={effects.rolls} all={all} me={currentUser?.id} isGm={isGm} gms={table?.gms || []}
-        sheets={sheets} monsters={monsters} g={g} stat={stat} setHp={setHp} nowGm={nowGm} fetchAPI={fetchAPI} e2ee={e2ee} wave={wave}
+        sheets={sheets} monsters={monsters} g={g} stat={stat} setHp={setHp} nowGm={nowGm} editCombatant={isGm ? edit : null} fetchAPI={fetchAPI} e2ee={e2ee} wave={wave}
         roll={roll} rollQuiet={rollQuiet} gmRollVisibility={gmRollVisibility} showToast={showToast} onShare={onShare} defensesOf={isGm ? defensesOf : null} />
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }} role="list" aria-label="Initiative order">

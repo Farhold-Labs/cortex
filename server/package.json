@@ -1,6 +1,6 @@
 {
   "name": "cortex-server",
-  "version": "2.178.0",
+  "version": "2.179.0",
   "description": "Cortex - Privacy-First Federated Communication Platform",
   "type": "module",
   "scripts": {
@@ -42,6 +42,7 @@
   "overrides": {
     "qs": "^6.16.0",
     "uuid": "^11.1.1",
-    "websocket-driver": "^0.8.3"
+    "websocket-driver": "^0.8.3",
+    "fast-xml-parser": "^5.12.1"
   }
 }
