@@ -29,7 +29,7 @@ import * as waveParticipationCrypto from './lib/wave-participation-crypto.js';
 import * as pushSubscriptionCrypto from './lib/push-subscription-crypto.js';
 import * as crawlSecrets from './lib/crawl-secret-crypto.js';
 import { encryptMediaToken, decryptMediaToken, convertLegacy as convertLegacyMediaTokens } from './lib/media-token-crypto.js';
-import { redactUrl, redactSecrets } from './lib/redact.js';
+import { safeLabel, urlOrigin, urlHasCredentials, errorKind, requestForLog } from './lib/log-fields.js';
 import { pickConnection } from './lib/plex-connection-pick.js';
 import { rollDice, DiceError } from './lib/dice.js';
 import * as crewMembershipCrypto from './lib/crew-membership-crypto.js';
@@ -2128,8 +2128,12 @@ async function fetchNewsFromRSS() {
         provider: 'RSS',
       }));
     } catch (err) {
-      // A feed URL can carry a key, and a fetch error can quote the URL.
-      console.error(`RSS feed error (${redactUrl(src.url)}):`, redactSecrets(err.message));
+      // Fields only (CORTEX-SEC-001, batch 1B). A feed URL can carry a key in
+      // its query, its path or its userinfo, and fetch's error message quotes
+      // the whole URL ("Request cannot be constructed from a URL that includes
+      // credentials: https://user:pass@…"). The admin's label, the origin and
+      // the kind of failure say which feed broke and why; none can hold a key.
+      console.error(`RSS feed error: ${src.name ? `"${safeLabel(src.name)}" ` : ''}at ${urlOrigin(src.url)}: ${errorKind(err)}${urlHasCredentials(src.url) ? ' (the URL contains a user name or password, which fetch refuses)' : ''}`);
       return [];
     }
   }));
@@ -29105,9 +29109,10 @@ const deprecatedEndpoint = (req, res, next) => {
   res.set('X-Deprecated', 'true');
   res.set('X-Deprecated-Message', 'This endpoint is deprecated. Use /api/pings/* instead.');
   res.set('Sunset', 'Sat, 01 Mar 2026 00:00:00 GMT');
-  // Redacted (CORTEX-SEC-001): authenticateToken accepts `?token=`, so the raw
-  // URL can carry the caller's session token.
-  console.warn(`⚠️ DEPRECATED: ${req.method} ${redactUrl(req.originalUrl)} called by user ${req.user?.userId || 'unknown'}`);
+  // Fields only (CORTEX-SEC-001): authenticateToken accepts `?token=`, so the
+  // raw URL can carry the caller's session token. The method, the path and the
+  // query's parameter NAMES identify the caller's route; no value is logged.
+  console.warn(`⚠️ DEPRECATED: ${requestForLog(req)} called by user ${safeLabel(String(req.user?.userId || 'unknown'), 80)}`);
   next();
 };
 

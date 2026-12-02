@@ -55,6 +55,42 @@ The first corrections from the independent audit of 2026-12-02 (`docs/audits/`).
 ### Changed
 - The comment in `tests/communities-model.test.cjs` claimed the schema check compares only object counts. It compares definitions; the comment now says so (CORTEX-QA-001, now Informational).
 
+### Batch 1B (corrections after Codex's independent verification; still unreleased)
+Codex's verification (`docs/audits/codex/BATCH-01-INDEPENDENT-VERIFICATION.md`) rated SUP-001 and SEC-001 only partly corrected and asked for the SEC-006 owner procedure to be tightened and for the swipe to be checked at runtime. Details and results are in `docs/audits/claude/independent-review/08-BATCH-1B-HANDOFF.md`. The version stays 2.179.1.
+
+- **Security: the dependency gate checks that npm audited the whole lockfile, and that every finding traces to an advisory (CORTEX-SUP-001).**
+
+  *Codex's counterexamples:*
+  - A zero-dependency "clean" report passed for a project whose lockfile lists 461 packages.
+  - A high-severity package whose `via` reference pointed at nothing passed, as long as some other, excused advisory was in the report.
+  - A third found while fixing those: an entry whose severity was an inherited property name (`constructor`) passed batch 1's check.
+
+  *The gate now requires:*
+  - `metadata.dependencies.total` equals the lockfile's entry count. In npm's own source, that total is the virtual tree's inventory less the root. It counts dev packages too, and it was confirmed against the real server, client, workspace and empty projects.
+  - Every entry and advisory is checked field by field.
+  - Severities are matched by own property only.
+  - Every string reference resolves, and every package traces to an advisory at least as severe as itself.
+  - npm's diagnostics are scrubbed of credentials before printing.
+  - Warnings on stderr still don't fail a clean run (a real npm 11 warning is a fixture).
+
+  *Compatibility:* npm 11.6.2 and 10.9.11 printed byte-identical reports, kept as the `metavuln.json` fixture.
+
+  *Counterfactual:* the batch 1 gate is kept verbatim as a fixture, and passes each of the cases above.
+- **Security: the deprecated-route and RSS log lines log validated fields, not raw strings (CORTEX-SEC-001).**
+  - Batch 1's pattern-based scrubbing missed URL userinfo. `fetch` quotes `https://user:pass@…` whole in its error message.
+  - It also missed fully percent-encoded embedded URLs.
+  - The lines now come from `server/lib/log-fields.js`:
+    - the deprecation warning logs the method, the path and the query's parameter **names**;
+    - the RSS error logs the admin's feed label, the URL's origin, and the error's class and code. It also says whether the URL holds a user name or password, without printing them.
+  - `redact.js` stays as defence in depth. It now also removes userinfo, decodes and checks encoded text (up to three levels), and catches a bare `token=` in prose.
+  - The HTTP tests now cover the RSS path too, with three feeds that fail in different ways.
+  - Counterfactuals: the pre-batch-1 deprecation line leaks the token, and batch 1's RSS line with batch 1's helper leaks the feed password.
+- **SEC-006 assessment: the owner's nginx procedure is now a read-only script that prints only aggregates** (`06A-nginx-exposure-check.sh`, with `06A-NGINX-PROCEDURE-REVISED.md`). 06 is kept unchanged as the record. The script is tested on synthetic logs under gawk and mawk. No server was inspected and no configuration was changed.
+- **The swipe settle (QUAL-002) was verified in headless Chrome at phone size.**
+  - Fixed build: after a 50 px swipe is released, the row eases back to 0 over about 200 ms, through 9 intermediate frames, under `transform 0.18s ease-out`.
+  - Pre-fix build: it snaps back in one frame. That build is byte-identical to the bundle the dev site serves.
+  - Not yet checked on a real device.
+
 ## [2.179.0] - 2026-12-02
 
 Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot; and a security update to the server's XML parser. No migration.
