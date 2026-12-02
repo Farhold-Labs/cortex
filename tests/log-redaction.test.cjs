@@ -1,6 +1,6 @@
 'use strict';
 
-// Credentials stay out of logs (CORTEX-SEC-001, v2.179.1; batch 1B).
+// Credentials stay out of logs (CORTEX-SEC-001, v2.179.1; batches 1B and 1C).
 //
 // authenticateToken accepts the session token as `?token=` (media players and
 // Android downloads can't send a header). The deprecated /api/messages routes
@@ -17,11 +17,22 @@
 // (server/lib/log-fields.js), and the helper, kept as defence in depth, also
 // handles userinfo and encoded text.
 //
+// Codex's verification of 1B then showed those fields were projections of
+// outside text: a marker survived in the feed label, the host, a path
+// segment, a query parameter NAME and a code-shaped error field. Batch 1C
+// logs fixed values only: method from a list, the matched route template,
+// recognised parameter names (others counted), the generated user id, the
+// feed's position in its list, its scheme, and a failure class from a fixed
+// table. The 1B helpers and lines are kept verbatim as fixtures
+// (fixtures/log-redaction/batch1b-*) and shown to print every marker.
+//
 // [SECURITY] Counterfactuals, in disposable server copies:
 //   - the pre-batch-1 deprecation line (`${req.originalUrl}`) leaks the token;
 //   - the batch 1 RSS line, with batch 1's helper (tests/fixtures/
 //     log-redaction/batch1-redact.mjs, verbatim from e4c6216), leaks the
-//     feed's userinfo password.
+//     feed's userinfo password;
+//   - batch 1B's two lines and helpers print the label, path and query-name
+//     markers over HTTP, and all five markers at unit level.
 // And at unit level, batch 1's helper is shown to keep Codex's examples.
 //
 // Not changed here, deliberately: URL authentication itself still works (the
@@ -127,39 +138,113 @@ test('redactUrl and redactSecrets', async (t) => {
   });
 });
 
-test('structured log fields', async (t) => {
-  await t.test('urlOrigin keeps scheme, host and port, nothing else', () => {
-    assert.equal(fields.urlOrigin(USERINFO_URL), 'https://feeds.example');
-    assert.equal(fields.urlOrigin('http://127.0.0.1:8080/feeds/SYNTH-PATH-KEY/rss?apikey=SYNTH-KEY#x'), 'http://127.0.0.1:8080');
-    assert.equal(fields.urlOrigin('not a url'), '(unparseable URL)');
-    assert.equal(fields.urlOrigin(undefined), '(unparseable URL)');
+// Codex's batch 1B counterexamples: text from outside that 1B's field
+// projections still printed. Every marker is synthetic and harmless.
+const MARKER = /SYNTH-[A-Z-]*MARKER/i;
+const WRITER = 'user-6f1c2a4e-3b5d-4e7f-8a9b-0c1d2e3f4a5b';
+const B1B = {
+  label: { name: 'SYNTH-LABEL-MARKER', url: 'https://feeds.example/rss', position: 2, list: 'settings' },
+  host: { name: 'News', url: 'https://synth-host-marker.example/rss', position: 1, list: 'settings' },
+  pathReq: { method: 'PUT', baseUrl: '', path: '/api/messages/SYNTH-PATH-MARKER', route: { path: '/api/messages/:id' }, query: { token: 'x' }, user: { userId: WRITER } },
+  queryNameReq: { method: 'POST', baseUrl: '', path: '/api/messages', route: { path: '/api/messages' }, query: { token: 'x', 'SYNTH-QUERYNAME-MARKER': '1' }, user: { userId: WRITER } },
+  codeErr: Object.assign(new TypeError('fetch failed'), { code: 'SYNTH-CODE-MARKER', cause: { code: 'SYNTH-CAUSE-MARKER', name: 'SYNTHCAUSENAMEMARKER' } }),
+};
+const DEP = { routes: ['/api/messages', '/api/messages/:id', '/api/messages/:id/react', '/api/messages/:id/read'], queryNames: ['token'] };
+
+test('fixed log fields (batch 1C)', async (t) => {
+  await t.test('Codex 1B: a feed label is never printed', () => {
+    const line = fields.feedFailureLine(B1B.label, new TypeError('x'));
+    assert.doesNotMatch(line, MARKER, line);
+    assert.equal(line, 'RSS feed error: feed 2 in the crawl bar settings (https): other failure');
   });
-  await t.test('errorKind: class and code, never the message', () => {
-    assert.equal(fields.errorKind(Object.assign(new TypeError('fetch failed: https://u:SYNTH@h/'), { cause: { code: 'ECONNREFUSED' } })), 'TypeError ECONNREFUSED');
-    assert.equal(fields.errorKind(new TypeError(`Request cannot be constructed from a URL that includes credentials: ${USERINFO_URL}`)), 'TypeError');
-    assert.equal(fields.errorKind(Object.assign(new Error('x'), { name: 'TimeoutError' })), 'TimeoutError');
-    assert.equal(fields.errorKind(Object.assign(new Error('x'), { name: 'Bad name with spaces', code: 'not a code!' })), 'Error');
-    assert.equal(fields.errorKind(null), 'Error');
-    assert.equal(fields.errorKind('a string thrown'), 'Error');
+  await t.test('Codex 1B: a feed host is never printed', () => {
+    const line = fields.feedFailureLine(B1B.host, Object.assign(new TypeError('x'), { cause: { code: 'ENOTFOUND' } }));
+    assert.doesNotMatch(line, MARKER, line);
+    assert.equal(line, 'RSS feed error: feed 1 in the crawl bar settings (https): name lookup failed');
   });
-  await t.test('requestForLog: method, path and parameter names, no values', () => {
-    const req = { method: 'POST', baseUrl: '', path: '/api/messages', query: { token: 'SYNTH-TOKEN', client: 'old-app', 'we ird\nname': 'x' } };
-    assert.equal(fields.requestForLog(req), 'POST /api/messages [query: token, client, +1 other]');
-    assert.equal(fields.requestForLog({ method: 'GET', path: `/api/media/${FAKE_JWT}`, query: {} }), 'GET /api/media/[REDACTED]');
-    assert.equal(fields.requestForLog({}), 'UNKNOWN /');
+  await t.test('Codex 1B: a request path segment is never printed, the route template is', () => {
+    const line = fields.deprecatedCallLine(B1B.pathReq, DEP);
+    assert.doesNotMatch(line, MARKER, line);
+    assert.equal(line, `DEPRECATED: PUT /api/messages/:id [query: token] called by user ${WRITER}`);
   });
-  await t.test('urlHasCredentials says so without saying what they are', () => {
+  await t.test('Codex 1B: an unrecognised query parameter name is counted, never printed', () => {
+    const line = fields.deprecatedCallLine(B1B.queryNameReq, DEP);
+    assert.doesNotMatch(line, MARKER, line);
+    assert.equal(line, `DEPRECATED: POST /api/messages [query: token, +1 other] called by user ${WRITER}`);
+  });
+  await t.test('Codex 1B: an error code or name is never printed, only a fixed class', () => {
+    const line = fields.feedFailureLine({ url: 'http://127.0.0.1:9/rss', position: 3 }, B1B.codeErr);
+    assert.doesNotMatch(line, MARKER, line);
+    assert.equal(line, 'RSS feed error: feed 3 in the crawl bar settings (http): other failure');
+    assert.equal(fields.feedFailureClass(Object.assign(new Error('x'), { name: 'SYNTH-NAME-MARKER' }), 'https://h/'), 'other failure');
+  });
+  await t.test('method, route and user id come from closed sets', () => {
+    assert.equal(fields.methodForLog('SYNTHMARKER'), 'OTHER');
+    assert.equal(fields.methodForLog('delete'), 'OTHER');
+    assert.equal(fields.routeForLog({ route: { path: '/api/SYNTH-ROUTE-MARKER' } }, DEP.routes), 'unlisted route');
+    assert.equal(fields.routeForLog({ path: '/api/messages' }, DEP.routes), 'unlisted route', 'no matched route: never fall back to the path');
+    assert.equal(fields.userIdForLog('SYNTH-USER-MARKER'), '(id not in the generated form)');
+    assert.equal(fields.userIdForLog(`user-cp-${WRITER.slice(5)}`), `user-cp-${WRITER.slice(5)}`);
+    assert.equal(fields.queryForLog({}, DEP.queryNames), '');
+  });
+  await t.test('known failures map to fixed classes', () => {
+    const e = (code, name = 'TypeError') => Object.assign(new Error('m'), { name, cause: { code } });
+    assert.equal(fields.feedFailureClass(e('ECONNREFUSED'), 'http://h/'), 'connection refused');
+    assert.equal(fields.feedFailureClass(e('UND_ERR_SOCKET'), 'http://h/'), 'connection closed by the server');
+    assert.equal(fields.feedFailureClass(e(undefined, 'TimeoutError'), 'https://h/'), 'timed out');
+    assert.equal(fields.feedFailureClass(e('CERT_HAS_EXPIRED'), 'https://h/'), 'TLS certificate refused');
+    assert.equal(fields.feedFailureClass(e('ECONNREFUSED'), USERINFO_URL), 'the URL contains a user name or password, which fetch refuses');
+    assert.equal(fields.feedFailureClass(new TypeError('x'), 'ftp://h/'), 'unsupported scheme');
+    assert.equal(fields.feedFailureClass(new TypeError('x'), 'not a url'), 'invalid URL');
+    assert.equal(fields.urlSchemeForLog({ toString() { return 'https://SYNTH-COERCE-MARKER/'; } }), 'invalid URL', 'objects are not coerced');
+  });
+  await t.test('hostile inputs: getters that throw, proxies, odd types; never throws, never leaks', () => {
+    const boom = { get method() { throw new Error('SYNTH-GETTER-MARKER'); } };
+    const proxyQuery = new Proxy({}, { ownKeys() { throw new Error('SYNTH-PROXY-MARKER'); } });
+    const throwingErr = { get code() { throw new Error('SYNTH-ERRGET-MARKER'); } };
+    const outputs = [
+      fields.deprecatedCallLine(boom, DEP),
+      fields.deprecatedCallLine({ method: 'GET', route: { path: '/api/messages' }, query: proxyQuery, user: { userId: WRITER } }, DEP),
+      fields.deprecatedCallLine(null, DEP),
+      fields.deprecatedCallLine({ user: { get userId() { throw new Error('SYNTH-USERGET-MARKER'); } } }, DEP),
+      fields.feedFailureLine({ url: 'http://h/', get position() { throw new Error('SYNTH-POS-MARKER'); } }, null),
+      fields.feedFailureLine({ url: 'http://h/', position: 1 }, throwingErr),
+      fields.feedFailureLine(undefined, undefined),
+      fields.feedFailureLine({ url: 'http://h/', position: 1.5, list: 'SYNTH-LIST-MARKER' }, 'a thrown string'),
+    ];
+    for (const line of outputs) {
+      assert.equal(typeof line, 'string');
+      assert.doesNotMatch(line, MARKER, line);
+    }
+    assert.equal(outputs[1], `DEPRECATED: GET /api/messages [query: not readable] called by user ${WRITER}`);
+    assert.equal(outputs[7], 'RSS feed error: feed ? in the crawl bar settings (http): other failure');
+  });
+  await t.test('urlHasCredentials', () => {
     assert.equal(fields.urlHasCredentials(USERINFO_URL), true);
     assert.equal(fields.urlHasCredentials('https://feeds.example/rss?apikey=x'), false);
     assert.equal(fields.urlHasCredentials('nonsense'), false);
+    assert.equal(fields.urlHasCredentials({}), false);
   });
-  await t.test('safeLabel: one line, bounded, scrubbed', () => {
-    assert.equal(fields.safeLabel('Playbill\nFAKE LINE'), 'Playbill FAKE LINE');
-    assert.equal(fields.safeLabel('x'.repeat(100)).length, 60);
-    assert.equal(fields.safeLabel(`feed ${USERINFO_URL}`), 'feed https://[REDACTED]@feeds.example/rss');
-    assert.equal(fields.safeLabel(''), null);
-    assert.equal(fields.safeLabel(7), null);
-  });
+});
+
+test('counterfactual: batch 1B\'s field helpers printed each of Codex\'s markers', async () => {
+  // tests/fixtures/log-redaction/batch1b-log-fields.mjs is verbatim from
+  // 05d0691. If this fails, the fixture no longer reproduces the gaps and
+  // the cases above stop proving anything.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-1b-fields-'));
+  try {
+    fs.copyFileSync(path.join(__dirname, 'fixtures/log-redaction/batch1b-log-fields.mjs'), path.join(dir, 'log-fields.mjs'));
+    fs.copyFileSync(path.join(root, 'server/lib/redact.js'), path.join(dir, 'redact.js'));
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+    const old = await import(pathToFileURL(path.join(dir, 'log-fields.mjs')).href);
+    assert.match(old.safeLabel(B1B.label.name), MARKER, 'label');
+    assert.match(old.urlOrigin(B1B.host.url), MARKER, 'host');
+    assert.match(old.requestForLog(B1B.pathReq), MARKER, 'path segment');
+    assert.match(old.requestForLog(B1B.queryNameReq), MARKER, 'query parameter name');
+    assert.match(old.errorKind(B1B.codeErr), MARKER, 'error code');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // A port nothing listens on, and a server that accepts and hangs up at once.
@@ -180,7 +265,9 @@ async function hangUpServer() {
  * A disposable server copy. `variant`:
  *   'current'          as committed;
  *   'pre-batch-1'      the deprecation line logs req.originalUrl raw;
- *   'batch-1-rss'      the RSS catch is batch 1's line, with batch 1's helper.
+ *   'batch-1-rss'      the RSS catch is batch 1's line, with batch 1's helper;
+ *   'batch-1b'         both lines as batch 1B wrote them, with 1B's helpers
+ *                      (fixtures/log-redaction/batch1b-*, verbatim from 05d0691).
  */
 async function startServer(temp, { variant = 'current', feeds = [] } = {}) {
   const serverDir = path.join(temp, 'server');
@@ -196,8 +283,8 @@ async function startServer(temp, { variant = 'current', feeds = [] } = {}) {
 
   const { DatabaseSQLite } = await import('../server/database-sqlite.js');
   const db = new DatabaseSQLite({ dbPath: path.join(serverDir, 'data/farhold.db') });
-  db.createUser({ id: 'writer', handle: 'writer', email: 'writer@example.test', passwordHash: serverRequire('bcryptjs').hashSync(password, 4), displayName: 'Writer' });
-  const wave = db.createWave({ title: 'Legacy', createdBy: 'writer', privacy: 'private' });
+  db.createUser({ id: WRITER, handle: 'writer', email: 'writer@example.test', passwordHash: serverRequire('bcryptjs').hashSync(password, 4), displayName: 'Writer' });
+  const wave = db.createWave({ title: 'Legacy', createdBy: WRITER, privacy: 'private' });
   if (feeds.length) db.updateCrawlConfig({ newsEnabled: true, newsSources: feeds });
   db.db.close();
 
@@ -206,14 +293,22 @@ async function startServer(temp, { variant = 'current', feeds = [] } = {}) {
     assert.ok(source.includes(from), `could not find ${from.slice(0, 60)} to undo`);
     source = source.replace(from, to);
   };
+  const currentDeprecation = source.match(/ {2}console\.warn\(`⚠️ \$\{deprecatedCallLine[^\n]*\n/);
+  const currentRss = source.match(/ {6}console\.error\(feedFailureLine\(src, err\)\);\n/);
+  assert.ok(currentDeprecation && currentRss, 'could not find the current log lines');
   if (variant === 'pre-batch-1') {
-    swap('${requestForLog(req)}', '${req.originalUrl}');
+    swap(currentDeprecation[0], '  console.warn(`⚠️ DEPRECATED: ${req.method} ${req.originalUrl} called by user ${req.user?.userId || \'unknown\'}`);\n');
+  }
+  if (variant === 'batch-1b') {
+    fs.copyFileSync(path.join(__dirname, 'fixtures/log-redaction/batch1b-log-fields.mjs'), path.join(serverDir, 'lib/log-fields-batch1b.js'));
+    const [rss1b, dep1b] = fs.readFileSync(path.join(__dirname, 'fixtures/log-redaction/batch1b-log-lines.txt'), 'utf8').split('\n');
+    swap(currentRss[0], `${rss1b}\n`);
+    swap(currentDeprecation[0], `${dep1b}\n`);
+    source = `import { safeLabel, urlOrigin, urlHasCredentials, errorKind, requestForLog } from './lib/log-fields-batch1b.js';\n${source}`;
   }
   if (variant === 'batch-1-rss') {
     fs.copyFileSync(BATCH1_REDACT, path.join(serverDir, 'lib/redact-batch1.js'));
-    const current = source.match(/ {6}console\.error\(`RSS feed error: [^\n]*\n/);
-    assert.ok(current, 'could not find the RSS log line to undo');
-    swap(current[0], '      console.error(`RSS feed error (${redactUrl(src.url)}):`, redactSecrets(err.message));\n');
+    swap(currentRss[0], '      console.error(`RSS feed error (${redactUrl(src.url)}):`, redactSecrets(err.message));\n');
     source = `import { redactUrl, redactSecrets } from './lib/redact-batch1.js';\n${source}`;
   }
   source += "\nserver.on('listening', () => console.log('REDACT_TEST_PORT=' + server.address().port));\n";
@@ -270,12 +365,26 @@ async function legacyPostWithQueryToken(server) {
   return { res, body };
 }
 
+/**
+ * Codex's 1B counterexamples over HTTP: a marker in a path segment and in a
+ * query parameter NAME, on a legacy route authenticated by ?token=.
+ */
+async function legacyCallWithMarkers(server) {
+  const res = await fetch(`${server.base}/api/messages/SYNTH-PATH-MARKER?token=${encodeURIComponent(server.token)}&SYNTH-QUERYNAME-MARKER=1`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: 'edit' }),
+  });
+  await res.text();
+  await waitForLog(server, 'DEPRECATED', 2);
+  return res;
+}
+
 test('the deprecated routes do not log the caller\'s token', { timeout: 60000 }, async (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-redaction-'));
   const server = await startServer(temp);
   t.after(() => { server.stop(); fs.rmSync(temp, { recursive: true, force: true }); });
 
   const { res, body } = await legacyPostWithQueryToken(server);
+  const marked = await legacyCallWithMarkers(server);
 
   await t.test('behaviour is unchanged: query-token auth still works, the post is made', () => {
     assert.equal(res.status, 201, JSON.stringify(body));
@@ -283,10 +392,16 @@ test('the deprecated routes do not log the caller\'s token', { timeout: 60000 },
     assert.ok(res.headers.get('sunset'));
   });
 
-  await t.test('the warning is still logged: method, route, parameter names, caller', () => {
-    const line = server.logs.text.split('\n').find(l => l.includes('DEPRECATED'));
-    assert.ok(line, 'the deprecation warning is still diagnostic information worth having');
-    assert.match(line, /DEPRECATED: POST \/api\/messages \[query: token, client, next\] called by user writer$/);
+  await t.test('the warning is still logged: method, route template, recognised parameters, caller', () => {
+    const lines = server.logs.text.split('\n').filter(l => l.includes('DEPRECATED'));
+    assert.equal(lines.length, 2, server.logs.text.slice(-3000));
+    assert.ok(lines[0].endsWith(`DEPRECATED: POST /api/messages [query: token, +2 other] called by user ${WRITER}`), lines[0]);
+    assert.ok(lines[1].endsWith(`DEPRECATED: PUT /api/messages/:id [query: token, +1 other] called by user ${WRITER}`), lines[1]);
+  });
+
+  await t.test('Codex 1B: a path segment and a query parameter name never reach the log', () => {
+    assert.notEqual(marked.status, 401, 'the marker call must be authenticated, or the middleware never logs');
+    assert.doesNotMatch(server.logs.text, MARKER);
   });
 
   await t.test('neither the token nor anything inside the encoded URL appears anywhere in the output', () => {
@@ -315,7 +430,7 @@ async function failingFeeds() {
     // fetch refuses this URL and quotes it, credentials and all, in its error.
     { type: 'rss', name: 'Userinfo feed', url: `http://feed-user:SYNTH-FEED-PASS@127.0.0.1:${refused}/rss?apikey=SYNTH-FEED-KEY` },
     // Connection refused; the key is in the path and in an encoded parameter.
-    { type: 'rss', name: 'Path-key feed', url: `http://127.0.0.1:${refused}/feeds/SYNTH-PATH-KEY/rss?next=${ENCODED_URL}` },
+    { type: 'rss', name: 'SYNTH-LABEL-MARKER', url: `http://127.0.0.1:${refused}/feeds/SYNTH-PATH-KEY/rss?next=${ENCODED_URL}` },
     // The connection is accepted and dropped.
     { type: 'rss', name: 'Hang-up feed', url: `http://127.0.0.1:${hangUp.address().port}/rss?token=SYNTH-QUERY-TOKEN` },
   ];
@@ -332,8 +447,9 @@ async function fetchNewsAs(server) {
 test('RSS feed errors are logged as fields, without the feed\'s secrets', { timeout: 60000 }, async (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-redaction-rss-'));
   const { feeds, close, ports } = await failingFeeds();
+  t.after(() => { close(); fs.rmSync(temp, { recursive: true, force: true }); });
   const server = await startServer(temp, { feeds });
-  t.after(() => { server.stop(); close(); fs.rmSync(temp, { recursive: true, force: true }); });
+  t.after(() => server.stop());
 
   const res = await fetchNewsAs(server);
   const lines = server.logs.text.split('\n').filter(l => l.includes('RSS feed error'));
@@ -344,24 +460,50 @@ test('RSS feed errors are logged as fields, without the feed\'s secrets', { time
 
   await t.test('each failure is still diagnosable: which feed, where, what kind of failure', () => {
     assert.equal(lines.length, 3, server.logs.text.slice(-3000));
-    assert.ok(lines.some(l => l.includes(`RSS feed error: "Userinfo feed" at http://127.0.0.1:${ports.refused}: TypeError (the URL contains a user name or password, which fetch refuses)`)), lines.join('\n'));
-    assert.ok(lines.some(l => l.includes(`RSS feed error: "Path-key feed" at http://127.0.0.1:${ports.refused}: TypeError ECONNREFUSED`)), lines.join('\n'));
-    assert.ok(lines.some(l => new RegExp(`RSS feed error: "Hang-up feed" at http://127\\.0\\.0\\.1:${ports.hangUp}: TypeError [A-Z_]+`).test(l)), lines.join('\n'));
+    const has = (re) => assert.ok(lines.some(l => re.test(l)), lines.join('\n'));
+    has(/RSS feed error: feed 1 in the crawl bar settings \(http\): the URL contains a user name or password, which fetch refuses$/);
+    has(/RSS feed error: feed 2 in the crawl bar settings \(http\): connection refused$/);
+    has(/RSS feed error: feed 3 in the crawl bar settings \(http\): connection (closed by the server|reset)$/);
   });
 
-  await t.test('no secret from any feed URL appears anywhere in the output', () => {
+  await t.test('no secret from any feed URL, and no label, host or port, appears anywhere in the output', () => {
     assert.doesNotMatch(server.logs.text, SECRET);
     assert.ok(!server.logs.text.includes('feed-user'), 'userinfo user name');
+    for (const port of [ports.refused, ports.hangUp]) {
+      assert.ok(!lines.some(l => l.includes(`:${port}`)), 'feed host and port are no longer logged');
+    }
+    assert.ok(!lines.some(l => l.includes('Hang-up feed') || l.includes('Userinfo feed')), 'labels are no longer logged');
   });
 });
 
 test('counterfactual: batch 1\'s RSS line leaks the userinfo password', { timeout: 60000 }, async (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-redaction-rss-cf-'));
   const { feeds, close } = await failingFeeds();
+  t.after(() => { close(); fs.rmSync(temp, { recursive: true, force: true }); });
   const server = await startServer(temp, { feeds, variant: 'batch-1-rss' });
-  t.after(() => { server.stop(); close(); fs.rmSync(temp, { recursive: true, force: true }); });
+  t.after(() => server.stop());
 
   await fetchNewsAs(server);
   assert.match(server.logs.text, /SYNTH-FEED-PASS/,
     'batch 1 should have logged the feed password; if not, the test above is not testing the fix');
+});
+
+test('counterfactual: batch 1B\'s lines print Codex\'s label, path and query-name markers', { timeout: 60000 }, async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-redaction-1b-cf-'));
+  const { feeds, close } = await failingFeeds();
+  t.after(() => { close(); fs.rmSync(temp, { recursive: true, force: true }); });
+  const server = await startServer(temp, { feeds, variant: 'batch-1b' });
+  t.after(() => server.stop());
+
+  await legacyCallWithMarkers(server);
+  await fetchNewsAs(server);
+  const out = server.logs.text;
+  // If any of these fails, the fixtures no longer reproduce 1B and the
+  // integration tests above stop proving anything.
+  assert.match(out, /SYNTH-PATH-MARKER/, '1B printed the request path');
+  assert.match(out, /SYNTH-QUERYNAME-MARKER/, '1B printed unrecognised query parameter names');
+  assert.match(out, /"SYNTH-LABEL-MARKER"/, '1B printed the feed label');
+  // And 1B's fixes to batch 1 still held: no query VALUE or password.
+  assert.ok(!out.includes(server.token));
+  assert.doesNotMatch(out, /SYNTH-FEED-PASS|SYNTH-FEED-KEY|SYNTH-QUERY-TOKEN/);
 });

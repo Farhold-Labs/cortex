@@ -1,7 +1,8 @@
 'use strict';
 
-// The revised read-only nginx check for CORTEX-SEC-006 (batch 1B):
-// docs/audits/claude/independent-review/06A-nginx-exposure-check.sh.
+// The read-only nginx and PM2 check for CORTEX-SEC-006:
+// docs/audits/claude/independent-review/06B-nginx-exposure-check.sh (batch
+// 1C), which supersedes 06A (batch 1B, kept unchanged as the record).
 //
 // Codex's verification of batch 1 found the original commands (06, steps 1-7)
 // could print configuration and script lines, mistook request-shaped text in
@@ -15,6 +16,13 @@
 //     file and a path named only in the configuration;
 //   - expiry is reported as a CLAIM, with malformed tokens counted, not hidden;
 //   - it behaves the same under gawk and mawk (Ubuntu's default awk).
+//
+// Batch 1C (Codex's verification of 1B): 06A's PM2 section threw away gzip's
+// errors and printed grep's counts, so a corrupt PM2 archive read as
+// "DEPRECATED warnings 0, JWT-shaped strings 0" followed by "Done". 06B gives
+// every file, nginx and PM2, a read status (read in full, unreadable, corrupt,
+// truncated, not a file, failed) and ends with a COMPLETE/INCOMPLETE verdict.
+// The counterfactual below runs 06A on Codex's case and shows the false zero.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -24,7 +32,8 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 const { spawnSync } = require('node:child_process');
 
-const SCRIPT = path.join(__dirname, '..', 'docs/audits/claude/independent-review/06A-nginx-exposure-check.sh');
+const SCRIPT = path.join(__dirname, '..', 'docs/audits/claude/independent-review/06B-nginx-exposure-check.sh');
+const SCRIPT_06A = path.join(__dirname, '..', 'docs/audits/claude/independent-review/06A-nginx-exposure-check.sh');
 
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
 const now = Math.floor(Date.now() / 1000);
@@ -34,6 +43,13 @@ const PAST = jwt(now - 3600);
 const PAST_ROTATED = jwt(now - 7200);
 const MALFORMED = 'eyJhYmMiOjF9.enp6enp6.eXk';
 const SECRETS = [FUTURE, PAST, PAST_ROTATED, MALFORMED, 'SYNTH'];
+
+// Damaged gzip archives, each failing in a different way (synthetic).
+const gz = (text) => zlib.gzipSync(text);
+const truncated = (text) => { const g = gz(text); return g.subarray(0, g.length - 30); };
+const crcCorrupt = (text) => { const g = Buffer.from(gz(text)); g[g.length - 6] ^= 0xff; return g; };
+const formatCorrupt = (text) => { const g = Buffer.from(gz(text)); for (let i = 12; i < 20; i++) g[i] ^= 0x5a; return g; };
+const PM2_TEXT = `⚠️ DEPRECATED: POST /api/messages [query: token] called by user u\nGET /x?token=${'eyJhbGciOiJIUzI1NiJ9'}.eyJleHAiOjF9.c2ln\n`.repeat(40);
 
 const line = (req, { status = 200, referer = '-', ua = 'Mozilla/5.0' } = {}) =>
   `203.0.113.5 - - [02/Dec/2026:10:00:00 +0000] "${req}" ${status} 512 "${referer}" "${ua}"`;
@@ -59,7 +75,9 @@ function fixture() {
     line(`POST /api/messages?token=${FUTURE}&client=old HTTP/1.1`, { status: 201 }),
   ].join('\n') + '\n');
   fs.writeFileSync(path.join(logs, 'access.log.1.gz'), zlib.gzipSync(line(`GET /api/plex/hls/s0/seg9.ts?token=${PAST_ROTATED} HTTP/1.1`) + '\n'));
-  fs.writeFileSync(path.join(logs, 'access.log.2.gz'), zlib.gzipSync('x'.repeat(1000)).subarray(0, 20)); // corrupt
+  fs.writeFileSync(path.join(logs, 'access.log.2.gz'), zlib.gzipSync('x'.repeat(1000)).subarray(0, 20)); // cut off in the header
+  fs.writeFileSync(path.join(logs, 'access.log.3.gz'), crcCorrupt(line('GET /api/media/z?token=SYNTH-CRC HTTP/1.1') + '\n'));
+  fs.mkdirSync(path.join(logs, 'old'));                                                                 // not a regular file
   fs.writeFileSync(path.join(logs, 'error.log'), [
     `2026/12/02 10:00:00 [error] 1#1: *45 upstream timed out (110: Connection timed out) while reading response header from upstream, client: 203.0.113.5, server: cortex.example, request: "GET /api/plex/hls/s/seg2.ts?token=${FUTURE} HTTP/1.1", upstream: "http://127.0.0.1:3001/api/plex/hls/s/seg2.ts?token=${FUTURE}", host: "cortex.example"`,
     '2026/12/02 10:00:01 [notice] 1#1: signal process started',
@@ -82,35 +100,45 @@ http {
     }
 }
 `);
-  return { dir, logs, extra, config };
+  const pm2 = path.join(dir, 'pm2');
+  fs.mkdirSync(pm2);
+  fs.writeFileSync(path.join(pm2, 'cortex-api-out.log'), PM2_TEXT);
+  fs.writeFileSync(path.join(pm2, 'cortex-api-out.log.1.gz'), gz(PM2_TEXT));
+  fs.writeFileSync(path.join(pm2, 'cortex-api-out.log.2.gz'), crcCorrupt(PM2_TEXT));
+  fs.writeFileSync(path.join(pm2, 'cortex-api-out.log.3.gz'), truncated(PM2_TEXT));
+  fs.writeFileSync(path.join(pm2, 'cortex-api-out.log.4.gz'), formatCorrupt(PM2_TEXT));
+  fs.writeFileSync(path.join(pm2, 'cortex-api-error.log'), 'nothing to see\n');
+  return { dir, logs, extra, config, pm2 };
 }
+
+const run = (script, env) => spawnSync('bash', [script], { encoding: 'utf8', env: { PATH: process.env.PATH, SKIP_HOST_CHECKS: '1', ...env } });
 
 for (const awk of ['gawk', 'mawk']) {
   const have = spawnSync('sh', ['-c', `command -v ${awk}`]).status === 0;
-  test(`the 06A nginx check (${awk})`, { skip: (!have && `${awk} not installed`) || (process.platform === 'win32' && 'needs bash') }, async (t) => {
+  test(`the 06B nginx and PM2 check (${awk})`, { skip: (!have && `${awk} not installed`) || (process.platform === 'win32' && 'needs bash') }, async (t) => {
     const fx = fixture();
     t.after(() => fs.rmSync(fx.dir, { recursive: true, force: true }));
-    const r = spawnSync('bash', [SCRIPT], {
-      encoding: 'utf8',
-      env: { PATH: process.env.PATH, HOME: fx.dir, AWK: awk, LOG_DIR: fx.logs, NGINX_T_FILE: fx.config, SKIP_HOST_CHECKS: '1', PM2_LOG_DIR: path.join(fx.dir, 'pm2') },
-    });
+    const r = run(SCRIPT, { HOME: fx.dir, AWK: awk, LOG_DIR: fx.logs, NGINX_T_FILE: fx.config, PM2_LOG_DIR: fx.pm2 });
     const out = r.stdout + r.stderr;
     const block = (file) => {
       const at = out.indexOf(`  ${file}\n`);
       assert.ok(at >= 0, `no block for ${file}:\n${out}`);
-      return out.slice(at, out.indexOf('\n  /', at + 3) > 0 ? out.indexOf('\n  /', at + 3) : out.indexOf('\n==', at));
+      const ends = ['\n  /', '\n\n', '\n=='].map(e => out.indexOf(e, at + 3)).filter(i => i > 0);
+      return out.slice(at, Math.min(...ends));
     };
 
     await t.test('it finishes', () => assert.equal(r.status, 0, out));
 
     await t.test('no credential, log line or configuration line reaches the output', () => {
       for (const s of SECRETS) assert.ok(!out.includes(s), `printed ${s.slice(0, 12)}…:\n${out}`);
+      assert.doesNotMatch(out, /unexpected end of file|crc error|format violated|gzip:/, 'gzip error text is classified, never printed');
       assert.doesNotMatch(out, /203\.0\.113\.5|Mozilla|upstream timed out|htpasswd|remote_addr|10\.0\.0\.1/);
     });
 
     await t.test('configuration: presence and counts only', () => {
       assert.match(out, /log_format main\s+query-bearing or client-supplied fields: \$request \$http_referer \$http_user_agent/);
-      assert.match(out, /log_format cortex_noquery\s+query-bearing or client-supplied fields: none/);
+      // 06B also flags $uri: no query, but a caller still chooses path segments (Codex, 1B).
+      assert.match(out, /log_format cortex_noquery\s+query-bearing or client-supplied fields: \$uri\(path segments\)\n/);
       assert.match(out, /access_log directives: 2 to files, 1 to syslog, 0 off/);
     });
 
@@ -123,9 +151,14 @@ for (const awk of ['gawk', 'mawk']) {
 
     await t.test('rotated, corrupt, unreadable and configured-elsewhere files', () => {
       assert.match(block(path.join(fx.logs, 'access.log.1.gz')), /JWT-shaped: 1,/);
-      assert.match(block(path.join(fx.logs, 'access.log.2.gz')), /status: DECOMPRESS FAILED/);
+      assert.match(block(path.join(fx.logs, 'access.log.1.gz')), /status: read in full/);
+      assert.match(block(path.join(fx.logs, 'access.log.2.gz')), /status: TRUNCATED ARCHIVE: read only in part; counts are a lower bound/);
+      assert.match(block(path.join(fx.logs, 'access.log.2.gz')), /at least 0 matching line\(s\) in the part that was read; NOT a complete count/);
+      assert.match(block(path.join(fx.logs, 'access.log.3.gz')), /status: CORRUPT ARCHIVE/);
+      assert.doesNotMatch(block(path.join(fx.logs, 'access.log.3.gz')), /zero matches/);
+      assert.match(block(path.join(fx.logs, 'old')), /status: NOT A REGULAR FILE: not scanned/);
       if (process.getuid && process.getuid() !== 0) {
-        assert.match(block(path.join(fx.logs, 'access-locked.log')), /status: UNREADABLE \(not scanned; not 0\)/);
+        assert.match(block(path.join(fx.logs, 'access-locked.log')), /status: UNREADABLE: not scanned; this is not 0/);
       }
       assert.match(block(path.join(fx.extra, 'api-access.log')), /other value: 1,/);
     });
@@ -138,9 +171,29 @@ for (const awk of ['gawk', 'mawk']) {
 
     await t.test('routes are buckets, with dotted and other paths never printed', () => {
       assert.match(out, /\/api\/plex\/hls\/\* +4/);
-      assert.match(out, /\/api\/media\/\* +2/);
+      assert.match(out, /\/api\/media\/\* +3/, 'two in access.log, one in what was read of the CRC-corrupt archive');
       assert.match(out, /\/api\/messages\* \(deprecated\) +1/);
       assert.doesNotMatch(out, /v2\.179\.1|sess1|redirect/);
+    });
+
+    await t.test('PM2: each archive failure is named, never a zero', () => {
+      const n = (s) => PM2_TEXT.split('\n').filter(l => l.includes(s)).length;
+      assert.match(block(path.join(fx.pm2, 'cortex-api-out.log')), new RegExp(`status: read in full[\\s\\S]*DEPRECATED warnings: ${n('DEPRECATED')} {3}lines with JWT-shaped strings: ${n('eyJ')}[\\s\\S]*result: ${2 * 40} matching`));
+      assert.match(block(path.join(fx.pm2, 'cortex-api-out.log.1.gz')), /status: read in full/);
+      assert.match(block(path.join(fx.pm2, 'cortex-api-out.log.2.gz')), /status: CORRUPT ARCHIVE[\s\S]*NOT a complete count/);
+      assert.match(block(path.join(fx.pm2, 'cortex-api-out.log.3.gz')), /status: TRUNCATED ARCHIVE[\s\S]*NOT a complete count/);
+      assert.match(block(path.join(fx.pm2, 'cortex-api-out.log.4.gz')), /status: CORRUPT ARCHIVE[\s\S]*NOT a complete count/);
+      assert.match(block(path.join(fx.pm2, 'cortex-api-error.log')), /result: zero matches \(file read in full\)/);
+      assert.match(out, /PM2 logs: 6 file\(s\): 3 read in full \(2 with matches, 1 with zero matches\); 0 unreadable; 2 corrupt archive\(s\); 1 truncated archive\(s\); 0 not a regular file; 0 failed or incomplete/);
+    });
+
+    await t.test('the verdict: INCOMPLETE, with every reason', () => {
+      const verdict = out.slice(out.indexOf('== 8. Result =='));
+      assert.match(verdict, /INSPECTION INCOMPLETE\. Counts above are LOWER BOUNDS; a zero is not proof of absence\./);
+      const unread = process.getuid && process.getuid() !== 0 ? 4 : 3;
+      assert.match(verdict, new RegExp(`nginx logs: ${unread} of 8 file\\(s\\) not read in full`));
+      assert.match(verdict, /PM2 logs: 3 of 6 file\(s\) not read in full/);
+      assert.doesNotMatch(out, /INSPECTION COMPLETE/);
     });
 
     await t.test('expiry is a claim, malformed values are counted', () => {
@@ -153,17 +206,91 @@ for (const awk of ['gawk', 'mawk']) {
   });
 }
 
-test('the 06A check with nothing to scan says so instead of reporting 0', { skip: process.platform === 'win32' && 'needs bash' }, () => {
+test('the 06B check with nothing to scan says so, and the verdict is INCOMPLETE', { skip: process.platform === 'win32' && 'needs bash' }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nginx-check-empty-'));
   try {
-    const r = spawnSync('bash', [SCRIPT], {
-      encoding: 'utf8',
-      env: { PATH: process.env.PATH, HOME: dir, LOG_DIR: path.join(dir, 'none'), NGINX_T_FILE: path.join(dir, 'missing'), SKIP_HOST_CHECKS: '1' },
-    });
+    const r = run(SCRIPT, { HOME: dir, LOG_DIR: path.join(dir, 'none'), NGINX_T_FILE: path.join(dir, 'missing') });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /could not read the configuration/);
     assert.match(r.stdout, /Nothing scanned: this is NOT the same as 0/);
+    assert.match(r.stdout, /INSPECTION INCOMPLETE/);
+    assert.match(r.stdout, /- the nginx configuration could not be read/);
+    assert.match(r.stdout, /- nginx logs: nothing scanned/);
+    assert.match(r.stdout, /- PM2 logs: nothing scanned/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Codex's 1B counterexample: one PM2 log, a corrupt archive (synthetic). */
+function corruptPm2Only() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nginx-check-pm2-'));
+  const pm2 = path.join(dir, 'pm2');
+  fs.mkdirSync(pm2);
+  fs.writeFileSync(path.join(pm2, 'cortex-api-out.log.1.gz'), formatCorrupt(PM2_TEXT));
+  return { dir, env: { HOME: dir, LOG_DIR: path.join(dir, 'none'), NGINX_T_FILE: path.join(dir, 'missing'), PM2_LOG_DIR: pm2 } };
+}
+
+test('Codex 1B: a corrupt PM2 archive is reported as corrupt, not as zero', { skip: process.platform === 'win32' && 'needs bash' }, () => {
+  const fx = corruptPm2Only();
+  try {
+    const r = run(SCRIPT, fx.env);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /cortex-api-out\.log\.1\.gz\n {4}status: CORRUPT ARCHIVE: read only in part, if at all; counts are a lower bound/);
+    assert.match(r.stdout, /at least 0 matching line\(s\) in the part that was read; NOT a complete count/);
+    assert.doesNotMatch(r.stdout, /result: zero matches/);
+    assert.match(r.stdout, /PM2 logs: 1 file\(s\): 0 read in full \(0 with matches, 0 with zero matches\); 0 unreadable; 1 corrupt archive/);
+    assert.match(r.stdout, /PM2 logs: 1 of 1 file\(s\) not read in full/);
+    assert.match(r.stdout, /INSPECTION INCOMPLETE/);
+  } finally {
+    fs.rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test('counterfactual: 06A reports Codex\'s corrupt PM2 archive as zero and finishes as if complete', { skip: process.platform === 'win32' && 'needs bash' }, () => {
+  // 06A is kept unchanged as the record. If this fails, it no longer
+  // reproduces the false zero and the test above stops proving anything.
+  const fx = corruptPm2Only();
+  try {
+    const r = run(SCRIPT_06A, fx.env);
+    assert.match(r.stdout, /cortex-api-out\.log\.1\.gz: DEPRECATED warnings 0, JWT-shaped strings 0/);
+    assert.match(r.stdout, /Done\. Share this output as is/);
+    assert.doesNotMatch(r.stdout, /CORRUPT|DECOMPRESS|INCOMPLETE/);
+  } finally {
+    fs.rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a run where everything is read in full says COMPLETE, and a zero is a zero', { skip: process.platform === 'win32' && 'needs bash' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nginx-check-clean-'));
+  try {
+    const logs = path.join(dir, 'nginx');
+    const pm2 = path.join(dir, 'pm2');
+    fs.mkdirSync(logs); fs.mkdirSync(pm2);
+    fs.writeFileSync(path.join(logs, 'access.log'), line('GET /index.html HTTP/1.1') + '\n');
+    fs.writeFileSync(path.join(logs, 'access.log.1.gz'), gz(line('GET / HTTP/1.1') + '\n'));
+    fs.writeFileSync(path.join(pm2, 'cortex-api-out.log'), 'started\n');
+    fs.writeFileSync(path.join(dir, 'nginx-T.txt'), `http { access_log ${logs}/access.log; }\n`);
+    const r = run(SCRIPT, { HOME: dir, LOG_DIR: logs, NGINX_T_FILE: path.join(dir, 'nginx-T.txt'), PM2_LOG_DIR: pm2 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal((r.stdout.match(/result: zero matches \(file read in full\)/g) || []).length, 3, r.stdout);
+    assert.match(r.stdout, /nginx logs: 2 file\(s\): 2 read in full \(0 with matches, 2 with zero matches\)/);
+    assert.match(r.stdout, /INSPECTION COMPLETE/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a counting step that fails is reported as INCOMPLETE, never as zero', { skip: process.platform === 'win32' && 'needs bash' }, () => {
+  const fx = corruptPm2Only();
+  try {
+    fs.writeFileSync(path.join(fx.env.PM2_LOG_DIR, 'cortex-api-out.log'), PM2_TEXT);
+    // `false` stands in for an awk that dies: nothing is counted.
+    const r = run(SCRIPT, { ...fx.env, AWK: 'false' });
+    assert.match(r.stdout, /PM2 logs: the counting step did not finish/);
+    assert.match(r.stdout, /INSPECTION INCOMPLETE/);
+    assert.doesNotMatch(r.stdout, /result: zero matches|INSPECTION COMPLETE/);
+  } finally {
+    fs.rmSync(fx.dir, { recursive: true, force: true });
   }
 });

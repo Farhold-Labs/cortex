@@ -91,6 +91,28 @@ Codex's verification (`docs/audits/codex/BATCH-01-INDEPENDENT-VERIFICATION.md`) 
   - Pre-fix build: it snaps back in one frame. That build is byte-identical to the bundle the dev site serves.
   - Not yet checked on a real device.
 
+### Batch 1C (corrections after Codex's verification of 1B; still unreleased)
+Codex's verification of 1B (`docs/audits/codex/BATCH-01B-INDEPENDENT-VERIFICATION.md`) accepted SUP-001, QUAL-002 and QA-001 with qualifications, and found two gaps. Details are in `docs/audits/claude/independent-review/09-BATCH-1C-HANDOFF.md`. The version stays 2.179.1.
+
+- **Security: the deprecated-route and RSS log lines print fixed values only (CORTEX-SEC-001).**
+  - 1B's fields were checked projections of outside text. A synthetic marker survived in the feed label, the feed host, a request path segment, a query parameter **name** and a code-shaped error field.
+  - **The deprecation warning** now gives:
+    - the method, from a fixed list;
+    - the route template Express matched (`/api/messages/:id`), from the routes that use the middleware;
+    - `token` if present, with other parameters counted, not named;
+    - the user id, only in the server-generated `user-<uuid>` form.
+  - **The RSS error** names the feed by its position in the configured list and by which list it was (settings or `NEWS_RSS_FEEDS`). It adds the scheme and a failure class from a fixed table (connection refused, timed out, TLS certificate refused, …, other failure). The label, host, path, code and message are never printed.
+  - Both builders catch everything and never coerce an object to a string. `redact.js` still runs over the result.
+  - **Counterfactual:** 1B's helpers and both lines, kept verbatim as fixtures, print every marker.
+  - URL authentication and the routes' behaviour are unchanged.
+- **SEC-006 assessment: the owner's inspection script reports incomplete reads (`06B-nginx-exposure-check.sh`, with `06B-NGINX-PROCEDURE-REVISED.md`; 06A kept unchanged as the record).**
+  - 06A's PM2 section discarded gzip's errors, so a corrupt archive read as zero.
+  - Every nginx and PM2 file now has a read status: read in full, truncated archive, corrupt archive, unreadable, not a regular file, or processing failed. gzip's error text is classified and never printed.
+  - Counts for a file not read in full are marked as a lower bound.
+  - A final verdict says COMPLETE only when everything was read and counted.
+  - The expiry counter no longer puts a path into shell syntax.
+  - Tested on synthetic files only, under gawk and mawk, with a counterfactual showing 06A's false zero.
+
 ## [2.179.0] - 2026-12-02
 
 Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot; and a security update to the server's XML parser. No migration.

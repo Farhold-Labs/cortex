@@ -1,0 +1,2 @@
+      console.error(`RSS feed error: ${src.name ? `"${safeLabel(src.name)}" ` : ''}at ${urlOrigin(src.url)}: ${errorKind(err)}${urlHasCredentials(src.url) ? ' (the URL contains a user name or password, which fetch refuses)' : ''}`);
+  console.warn(`⚠️ DEPRECATED: ${requestForLog(req)} called by user ${safeLabel(String(req.user?.userId || 'unknown'), 80)}`);

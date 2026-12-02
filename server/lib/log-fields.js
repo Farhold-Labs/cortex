@@ -1,80 +1,171 @@
 /**
- * Structured, validated log fields (CORTEX-SEC-001, batch 1B).
+ * Fixed diagnostic fields for two log lines (CORTEX-SEC-001, batch 1C).
  *
- * Logging a raw URL or a foreign error message and then trying to scrub it
- * misses whatever the scrubber doesn't recognise (URL userinfo, an encoded
- * embedded URL, an opaque key under an innocent name). So these log sites
- * don't: they log a short list of fields, each derived and checked here, and
- * nothing else. `redact.js` is still applied on top, as defence in depth.
+ * Batch 1B logged validated *projections* of outside text: the admin's feed
+ * label, the feed's host, the request path, query parameter names and an
+ * error's own name/code, each trimmed or pattern-checked. Codex's verification
+ * of 1B showed a synthetic marker survives each of them: a credential can sit
+ * in a label, a host, a path segment, a query parameter NAME or a code-shaped
+ * error field. Checking the shape of outside text does not make it safe.
  *
- * Every function here never throws and returns plain text safe to print.
+ * So these lines print only values chosen here, from closed sets:
+ *   - an HTTP method from a fixed list, else OTHER;
+ *   - the route TEMPLATE Express matched (code-defined, e.g. /api/messages/:id),
+ *     and only if it is one the caller lists, else "unlisted route";
+ *   - query parameter names only from a fixed list of recognised names, and
+ *     a count of the rest;
+ *   - a user id only in the form the server generates (user-<uuid>);
+ *   - for a feed: its position in the configured list (a number), where the
+ *     list came from (settings or NEWS_RSS_FEEDS), the scheme (http, https,
+ *     or a fixed word), and a failure CLASS from a fixed table keyed on known
+ *     error codes. The code itself, the label, the host, the path and the
+ *     message are never printed.
+ *
+ * Each builder catches everything (getters, odd prototypes) and falls back to
+ * a fixed line, and never coerces an object to a string. The result still
+ * passes through redactSecrets() as defence in depth; for fixed text it is a
+ * no-op.
  */
 import { redactSecrets } from './redact.js';
 
-const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 
-/** Free text an admin or a client chose: one line, bounded, scrubbed. */
-export function safeLabel(text, max = 60) {
-  if (typeof text !== 'string') return null;
-  const line = redactSecrets(text.replace(CONTROL, ' ').trim());
-  if (!line) return null;
-  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+/** GET, POST, … from a fixed list; anything else is OTHER. */
+export function methodForLog(method) {
+  return typeof method === 'string' && METHODS.has(method) ? method : 'OTHER';
 }
 
 /**
- * The origin of a URL and nothing else: scheme, host and port. No userinfo,
- * no path (a path can carry a key: `/feeds/<key>/rss`), no query, no fragment.
+ * The route template Express matched, if it is one of `known` (literal
+ * strings from the code). Never the request's own path: a caller can put
+ * anything in a path segment.
  */
-export function urlOrigin(url) {
+export function routeForLog(req, known) {
   try {
-    const u = new URL(String(url));
-    if (!/^[a-z][a-z0-9+.-]*:$/.test(u.protocol) || !u.host) return '(unparseable URL)';
-    return `${u.protocol}//${u.host}`;
+    const template = req?.route?.path;
+    return typeof template === 'string' && known.includes(template) ? template : 'unlisted route';
   } catch {
-    return '(unparseable URL)';
+    return 'unlisted route';
+  }
+}
+
+/**
+ * Which recognised query parameters were present (names from `known`, in
+ * that order), and how many others. A caller chooses parameter names, so an
+ * unrecognised one is counted, never printed.
+ */
+export function queryForLog(query, known) {
+  try {
+    if (!query || typeof query !== 'object') return '';
+    const names = Object.keys(query);
+    const present = known.filter(n => Object.hasOwn(query, n));
+    const other = names.length - present.length;
+    if (!present.length && !other) return '';
+    return ` [query: ${[...present, ...(other ? [`+${other} other`] : [])].join(', ')}]`;
+  } catch {
+    return ' [query: not readable]';
+  }
+}
+
+// The forms the server generates: `user-${uuidv4()}` at registration and
+// `user-cp-${randomUUID()}` for cross-port accounts.
+const USER_ID = /^user-(?:cp-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A user id only in the server-generated form; anything else is not printed. */
+export function userIdForLog(id) {
+  return typeof id === 'string' && USER_ID.test(id) ? id : '(id not in the generated form)';
+}
+
+/** The deprecation warning for a legacy route. */
+export function deprecatedCallLine(req, { routes, queryNames }) {
+  try {
+    return redactSecrets(`DEPRECATED: ${methodForLog(req?.method)} ${routeForLog(req, routes)}${queryForLog(req?.query, queryNames)} called by user ${userIdForLog(req?.user?.userId)}`);
+  } catch {
+    return 'DEPRECATED: a legacy route was called (details not readable)';
+  }
+}
+
+/** http or https; anything else is a fixed word. */
+export function urlSchemeForLog(url) {
+  try {
+    if (typeof url !== 'string') return 'invalid URL';
+    const { protocol } = new URL(url);
+    if (protocol === 'https:') return 'https';
+    if (protocol === 'http:') return 'http';
+    return 'unsupported scheme';
+  } catch {
+    return 'invalid URL';
   }
 }
 
 /** Whether a URL carries a user name or password (fetch refuses those). */
 export function urlHasCredentials(url) {
-  try { const u = new URL(String(url)); return !!(u.username || u.password); } catch { return false; }
+  try {
+    if (typeof url !== 'string') return false;
+    const u = new URL(url);
+    return !!(u.username || u.password);
+  } catch {
+    return false;
+  }
 }
 
-const ERROR_NAME = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
-const ERROR_CODE = /^[A-Za-z0-9_.-]{1,40}$/;
+// Known failure codes (Node, undici, OpenSSL) → a fixed description. The code
+// only selects a row; it is never printed.
+const FAILURE_BY_CODE = new Map([
+  ['ECONNREFUSED', 'connection refused'],
+  ['ECONNRESET', 'connection reset'],
+  ['EPIPE', 'connection reset'],
+  ['UND_ERR_SOCKET', 'connection closed by the server'],
+  ['UND_ERR_CLOSED', 'connection closed by the server'],
+  ['ENOTFOUND', 'name lookup failed'],
+  ['EAI_AGAIN', 'name lookup failed'],
+  ['ETIMEDOUT', 'timed out'],
+  ['UND_ERR_CONNECT_TIMEOUT', 'timed out'],
+  ['UND_ERR_HEADERS_TIMEOUT', 'timed out'],
+  ['UND_ERR_BODY_TIMEOUT', 'timed out'],
+  ['EHOSTUNREACH', 'host unreachable'],
+  ['ENETUNREACH', 'network unreachable'],
+  ['CERT_HAS_EXPIRED', 'TLS certificate refused'],
+  ['DEPTH_ZERO_SELF_SIGNED_CERT', 'TLS certificate refused'],
+  ['SELF_SIGNED_CERT_IN_CHAIN', 'TLS certificate refused'],
+  ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'TLS certificate refused'],
+  ['UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'TLS certificate refused'],
+  ['ERR_TLS_CERT_ALTNAME_INVALID', 'TLS certificate refused'],
+  ['ERR_INVALID_URL', 'invalid URL'],
+  ['UND_ERR_RES_EXCEEDED_MAX_SIZE', 'response too large'],
+]);
+const FAILURE_BY_NAME = new Map([
+  ['TimeoutError', 'timed out'],
+  ['AbortError', 'aborted'],
+]);
 
-/**
- * What kind of failure an error was, without its message: the class name and
- * a system/library code (ECONNREFUSED, UND_ERR_CONNECT_TIMEOUT, …), taken
- * from the error or its cause, each checked against a strict pattern.
- * `fetch()` puts the reason in `cause.code`; an abort is `TimeoutError`.
- */
-export function errorKind(err) {
-  const name = typeof err?.name === 'string' && ERROR_NAME.test(err.name) ? err.name : 'Error';
-  const code = [err?.code, err?.cause?.code, err?.cause?.name]
-    .find(c => typeof c === 'string' && ERROR_CODE.test(c) && c !== name);
-  return code ? `${name} ${code}` : name;
+/** What kind of failure, from fixed tables; unknown is "other failure". */
+export function feedFailureClass(err, url) {
+  try {
+    if (urlHasCredentials(url)) return 'the URL contains a user name or password, which fetch refuses';
+    const scheme = urlSchemeForLog(url);
+    if (scheme === 'invalid URL' || scheme === 'unsupported scheme') return scheme;
+    for (const code of [err?.code, err?.cause?.code]) {
+      if (typeof code === 'string' && FAILURE_BY_CODE.has(code)) return FAILURE_BY_CODE.get(code);
+    }
+    for (const name of [err?.name, err?.cause?.name]) {
+      if (typeof name === 'string' && FAILURE_BY_NAME.has(name)) return FAILURE_BY_NAME.get(name);
+    }
+  } catch { /* fall through */ }
+  return 'other failure';
 }
 
-const PARAM_NAME = /^[A-Za-z0-9_.\-[\]]{1,40}$/;
-const METHOD = /^[A-Z]{1,10}$/;
-
 /**
- * An HTTP request for a log line: method, path without the query, and the
- * NAMES of the query parameters (never their values). A parameter name that
- * isn't plain is counted, not printed.
+ * The RSS failure line: which feed by position and list, its scheme and the
+ * failure class. `src.position` and `src.list` are set by the server from
+ * the configured list, never from the feed.
  */
-export function requestForLog(req) {
-  const method = METHOD.test(req?.method) ? req.method : 'UNKNOWN';
-  let pathname = `${req?.baseUrl || ''}${req?.path || ''}` || '/';
-  pathname = redactSecrets(pathname.replace(CONTROL, ''));
-  if (pathname.length > 200) pathname = `${pathname.slice(0, 199)}…`;
-
-  const names = Object.keys(req?.query && typeof req.query === 'object' ? req.query : {});
-  const plain = names.filter(n => PARAM_NAME.test(n)).slice(0, 10);
-  const other = names.length - plain.length;
-  const query = plain.length || other
-    ? ` [query: ${[...plain, ...(other ? [`+${other} other`] : [])].join(', ')}]`
-    : '';
-  return `${method} ${pathname}${query}`;
+export function feedFailureLine(src, err) {
+  try {
+    const position = Number.isSafeInteger(src?.position) && src.position > 0 ? src.position : '?';
+    const list = src?.list === 'env' ? 'NEWS_RSS_FEEDS' : 'the crawl bar settings';
+    return redactSecrets(`RSS feed error: feed ${position} in ${list} (${urlSchemeForLog(src?.url)}): ${feedFailureClass(err, src?.url)}`);
+  } catch {
+    return 'RSS feed error: a feed failed (details not readable)';
+  }
 }

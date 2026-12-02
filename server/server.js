@@ -29,7 +29,7 @@ import * as waveParticipationCrypto from './lib/wave-participation-crypto.js';
 import * as pushSubscriptionCrypto from './lib/push-subscription-crypto.js';
 import * as crawlSecrets from './lib/crawl-secret-crypto.js';
 import { encryptMediaToken, decryptMediaToken, convertLegacy as convertLegacyMediaTokens } from './lib/media-token-crypto.js';
-import { safeLabel, urlOrigin, urlHasCredentials, errorKind, requestForLog } from './lib/log-fields.js';
+import { deprecatedCallLine, feedFailureLine } from './lib/log-fields.js';
 import { pickConnection } from './lib/plex-connection-pick.js';
 import { rollDice, DiceError } from './lib/dice.js';
 import * as crewMembershipCrypto from './lib/crew-membership-crypto.js';
@@ -448,11 +448,14 @@ function crawlProviderStatus() {
 function crawlFeedSources() {
   try {
     const sources = (db.getCrawlConfig?.().newsSources || [])
+      .map((src, i) => src && { ...src, position: i + 1 })
       .filter(src => src && (src.type === 'rss' || !src.type) && src.url);
-    if (sources.length) return sources.map(s => ({ url: s.url, name: s.name || null }));
+    // position/list identify a feed in log lines (CORTEX-SEC-001, batch 1C):
+    // its place in the admin's list, never its label or URL.
+    if (sources.length) return sources.map(s => ({ url: s.url, name: s.name || null, position: s.position, list: 'settings' }));
   } catch { /* fall through to env */ }
   return (process.env.NEWS_RSS_FEEDS || '').split(',').map(x => x.trim()).filter(Boolean)
-    .map(url => ({ url, name: null }));
+    .map((url, i) => ({ url, name: null, position: i + 1, list: 'env' }));
 }
 
 // Kept for the places that only need the URLs (status logging, counts).
@@ -2128,12 +2131,13 @@ async function fetchNewsFromRSS() {
         provider: 'RSS',
       }));
     } catch (err) {
-      // Fields only (CORTEX-SEC-001, batch 1B). A feed URL can carry a key in
-      // its query, its path or its userinfo, and fetch's error message quotes
-      // the whole URL ("Request cannot be constructed from a URL that includes
-      // credentials: https://user:pass@…"). The admin's label, the origin and
-      // the kind of failure say which feed broke and why; none can hold a key.
-      console.error(`RSS feed error: ${src.name ? `"${safeLabel(src.name)}" ` : ''}at ${urlOrigin(src.url)}: ${errorKind(err)}${urlHasCredentials(src.url) ? ' (the URL contains a user name or password, which fetch refuses)' : ''}`);
+      // Fixed fields only (CORTEX-SEC-001, batch 1C). A feed URL can carry a
+      // key in its userinfo, host, path or query, fetch's message quotes the
+      // whole URL, and the admin's label is free text. So the line names the
+      // feed by its position in the configured list, its scheme, and a
+      // failure class from a fixed table (lib/log-fields.js); nothing from
+      // the URL, the label or the error is printed.
+      console.error(feedFailureLine(src, err));
       return [];
     }
   }));
@@ -29104,15 +29108,22 @@ app.post('/api/pings/:id/reparent', authenticateToken, (req, res) => {
 // DEPRECATED: These endpoints are deprecated as of v1.10.0. Use /api/pings/* instead.
 // They will be removed in a future version.
 
+// The templates below are the routes that use deprecatedEndpoint; `token` is
+// authenticateToken's query fallback, the one parameter worth naming.
+const DEPRECATED_ROUTES = ['/api/messages', '/api/messages/:id', '/api/messages/:id/react', '/api/messages/:id/read'];
+const DEPRECATED_QUERY_NAMES = ['token'];
+
 // Middleware to add deprecation headers and log usage
 const deprecatedEndpoint = (req, res, next) => {
   res.set('X-Deprecated', 'true');
   res.set('X-Deprecated-Message', 'This endpoint is deprecated. Use /api/pings/* instead.');
   res.set('Sunset', 'Sat, 01 Mar 2026 00:00:00 GMT');
-  // Fields only (CORTEX-SEC-001): authenticateToken accepts `?token=`, so the
-  // raw URL can carry the caller's session token. The method, the path and the
-  // query's parameter NAMES identify the caller's route; no value is logged.
-  console.warn(`⚠️ DEPRECATED: ${requestForLog(req)} called by user ${safeLabel(String(req.user?.userId || 'unknown'), 80)}`);
+  // Fixed fields only (CORTEX-SEC-001, batch 1C): authenticateToken accepts
+  // `?token=`, and a caller chooses the path segments and the query's
+  // parameter names. So the line holds the method, the matched route
+  // template, the recognised parameter names (others counted) and the
+  // server-generated user id; nothing the caller typed.
+  console.warn(`⚠️ ${deprecatedCallLine(req, { routes: DEPRECATED_ROUTES, queryNames: DEPRECATED_QUERY_NAMES })}`);
   next();
 };
 
