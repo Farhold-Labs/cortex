@@ -7,13 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.179.0] - 2026-12-02
+
+Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot; and a security update to the server's XML parser. No migration.
+
+### Security
+
+- **fast-xml-parser 5.12.1** (GHSA-7cfw-w2rf-f3jc and GHSA-474x-hrwr-fgx4, moderate: validating attributes took quadratic time, so a crafted response could tie up the server). It reaches the server through the S3 client (B2 storage and recordings) and firebase-admin's storage client, which parse XML responses; overridden in `server/package.json` until they pick it up. Same major; the three small packages it now brings in are its own maintainer's.
+
 ### CI
 
-- **tar advisory excused until 2026-12-15** (GHSA-25mm-r35j-6hgm, high: `UnpackSync` can hang after a failing entry, tar 7.5.22 to 8). Only build tools pull it in (the Capacitor CLI; electron-builder's node-gyp); no server or app contains it. The fix is tar 8, which those tools don't use yet, and forcing it under them risks the Android and desktop builds. On the review date the gate fails again unless upstream has moved.
-
-## [2.179.0] - 2026-12-01
-
-Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot. Web client only, no migration.
+- **The Capacitor CLI is a dev dependency.** tar had one high advisory on 2026-12-01 (excused until 2026-12-15 in the previous release) and sixteen more by the next day, fifteen fixed only in tar 8, which no version of the Capacitor CLI, node-gyp or electron-builder uses yet. tar reached the production audit only through `@capacitor/cli`, a build tool that runs on a build machine and is installed as a dev dependency in Capacitor's own instructions; it now sits beside electron-builder in `devDependencies`, and the excuse is gone. The build machine gets tar 7.5.24 (an override), which fixes the one advisory with a tar 7 fix (GHSA-ph3c-p786-j4rp). Nothing installs the client with `--omit=dev`; `npx cap --version` still answers 8.6.3.
 
 ### Added
 
