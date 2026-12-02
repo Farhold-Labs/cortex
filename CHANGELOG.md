@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **tar advisory excused until 2026-12-15** (GHSA-25mm-r35j-6hgm, high: `UnpackSync` can hang after a failing entry, tar 7.5.22 to 8). Only build tools pull it in (the Capacitor CLI; electron-builder's node-gyp); no server or app contains it. The fix is tar 8, which those tools don't use yet, and forcing it under them risks the Android and desktop builds. On the review date the gate fails again unless upstream has moved.
 
+## [2.179.0] - 2026-12-01
+
+Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot. Web client only, no migration.
+
+### Added
+
+- **A failed save gives its condition.** An effect has a condition on a failure (Hold Person: Paralyzed; a net: Restrained), read from the spell's or the stat block's text (`failCondition()`; both SRD layouts, "…or have the Paralyzed condition", "…or be knocked prone", "Failure: … has the Poisoned condition") and changeable in the form. The GM's **Apply** now applies it with any damage, once: onto a monster's entry in the encounter, or onto a character's sheet. An effect with a condition and no damage gets an Apply too. Read from 20 of the 2014 SRD's save spells and 32 of the 2024's, and from 87 and 77 of their monsters' save actions; text that says a target *can't* have a condition (Faerie Fire's Invisible) doesn't count.
+- **Advantage and disadvantage on saves.** Each save to roll has a — / Adv / Dis choice, set from the rules: Restrained gives disadvantage on Dexterity saves, 2014 Exhaustion of 3 or more on every save, and a stat block's "advantage on saving throws against…" traits give advantage when they match (Magic Resistance against spells and magic, Brave against Frightened, Duergar Resilience against poison). Both cancel out. The reason shows beside it, and the GM or player can change it. The roll is 2d20 keeping the higher or lower, and the GM sees "adv" or "dis" beside the result. An effect knows whether it's magic: a spell from a sheet always is, a stat-block action named as a spell is, and the GM's own has a checkbox.
+- **Automatic failures.** A Paralyzed, Petrified, Stunned or Unconscious creature fails Strength and Dexterity saves without rolling ("Paralyzed: fails automatically"), on everyone's device, from the conditions the table can see.
+- **Casting at a higher slot.** A levelled spell whose dice grow with the slot has a **Lv** choice of the slot levels the character has. The damage button, **🛡 At targets** ("Fireball (level 5)", 10d6) and **Cast** (which spends a slot of that level or higher) all follow it. The dice per level are read from the SRD's At Higher Levels text (`spellUpcast()`: 29 of the 2014 SRD's 54 levelled damage spells and 37 of the 2024's 78; the rest add targets or rays, not dice) and kept on spells taken from now on; older ones look it up. A sheet can set its own in the spell's **+ PER SLOT LEVEL**.
+
+### Fixed
+
+- A character's save asked from their sheet or the map now counts 2024 Exhaustion (−2 a level), as their other d20 Tests did.
+
+Verified headlessly on dev, a GM on desktop and a player on a phone. A DC 30 net: the player chose Adv and rolled 22 ("adv" on the GM's screen), both failed, and Apply all put Restrained on the skeleton's entry and Kaylee's sheet. A second Dexterity save then suggested disadvantage for both ("Restrained"), and the skeleton's secret roll came back "8 dis". With the skeleton Paralyzed, a Strength shove showed "Paralyzed: fails automatically", FAILED, → Prone. Kaylee's Fireball, taken without upcast dice, offered Lv 3–5; at 5 its button read 10d6, its saving throw was "Fireball (level 5)", 10d6, magic; Cast spent the level-5 slot. Hold Person filled in Paralyzed. Not tried: Magic Resistance against a monster in the browser (unit-tested). Dev's table and sheet were put back.
+
 ## [2.178.0] - 2026-12-01
 
 Resistances, vulnerabilities and immunities. Web client only, no migration.
