@@ -7,6 +7,205 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.179.1] - unreleased (audit remediation, batch 1)
+
+The first corrections from the independent audit of 2026-12-02 (`docs/audits/`). Finding IDs are the audit's. No migration, no change to what users see except a swipe that settles again.
+
+### Security
+- **The dependency gate no longer calls a failed audit clean (CORTEX-SUP-001).** `tools/audit-gate.mjs` printed "audit clean" and exited 0 in four failure cases:
+  - npm could not be started;
+  - npm printed nothing;
+  - the report was `{}`, or any object without a `vulnerabilities` key;
+  - npm was killed after printing.
+
+  A pass now needs positive evidence: a complete npm 7+ report (`auditReportVersion` 2, the vulnerabilities map, the metadata counts) whose counts match its entries, from an npm run that ended on its own with exit 0 or 1. Anything else exits 2, with the reason. The severity policy and the dated excuses are unchanged.
+
+  `tests/audit-gate.test.cjs` covers the cases end to end against a fake `npm`:
+  - a clean report and real findings;
+  - npm missing, a registry failure, empty output, malformed and incomplete JSON;
+  - counts that disagree, an npm killed by a signal, and one that hangs.
+
+  Its fixtures are real npm 11 output. The counterfactual is the old decision copied into the test, and the old gate from git run by hand: it exits 0 for empty output, `{}`, a killed npm and a missing npm.
+
+  Verified: the real audits of `server/` and `client/` still pass (461 and 627 dependencies).
+- **Session tokens are kept out of the deprecated routes' log line (CORTEX-SEC-001).** `authenticateToken` accepts `?token=`, and the `/api/messages*` deprecation warning logged `req.originalUrl`. A legacy call authenticated that way therefore wrote the caller's session token into the PM2 log.
+
+  A new `server/lib/redact.js` (`redactUrl`, `redactSecrets`) does two things:
+  - replaces the value of any credential-named query parameter;
+  - replaces anything shaped like a JWT, wherever it appears.
+
+  The warning and the RSS feed error (whose URL can carry a key, and whose error text can quote it) go through it.
+
+  `tests/log-redaction.test.cjs` boots a server and calls a legacy route with only `?token=`. It checks that:
+  - the post still succeeds with the deprecation headers;
+  - the warning is still logged with the route;
+  - the token appears nowhere in the output.
+
+  Counterfactual: with the old line restored, the token is in the log. URL authentication itself is unchanged; replacing session tokens in media URLs is a separate, later change.
+
+  nginx is not covered by this fix: its default log format records query strings, and the template sets no other. See `docs/audits/claude/independent-review/06-NGINX-EXPOSURE-ASSESSMENT.md`. Nothing on any server was changed or inspected.
+
+### Fixed
+- **A released swipe on a ping settles again instead of snapping back (CORTEX-QUAL-002).** The row's style object had `transition` twice, and the second (`background 0.1s ease`) replaced the swipe's `transform 180ms ease-out`. Now there is one key that carries both.
+
+  `tests/client-source-warnings.test.cjs` compiles every file under `client/src` with esbuild and fails on any warning. Vite had printed this one on every build. The test also checks that the row has a single transition. Counterfactual: the old `Message.jsx` fails the test.
+
+  Verified by build and test only, not by a swipe on a device or in a browser.
+
+### Changed
+- The comment in `tests/communities-model.test.cjs` claimed the schema check compares only object counts. It compares definitions; the comment now says so (CORTEX-QA-001, now Informational).
+
+### Batch 1B (corrections after Codex's independent verification; still unreleased)
+Codex's verification (`docs/audits/codex/BATCH-01-INDEPENDENT-VERIFICATION.md`) rated SUP-001 and SEC-001 only partly corrected and asked for the SEC-006 owner procedure to be tightened and for the swipe to be checked at runtime. Details and results are in `docs/audits/claude/independent-review/08-BATCH-1B-HANDOFF.md`. The version stays 2.179.1.
+
+- **Security: the dependency gate checks that npm audited the whole lockfile, and that every finding traces to an advisory (CORTEX-SUP-001).**
+
+  *Codex's counterexamples:*
+  - A zero-dependency "clean" report passed for a project whose lockfile lists 461 packages.
+  - A high-severity package whose `via` reference pointed at nothing passed, as long as some other, excused advisory was in the report.
+  - A third found while fixing those: an entry whose severity was an inherited property name (`constructor`) passed batch 1's check.
+
+  *The gate now requires:*
+  - `metadata.dependencies.total` equals the lockfile's entry count. In npm's own source, that total is the virtual tree's inventory less the root. It counts dev packages too, and it was confirmed against the real server, client, workspace and empty projects.
+  - Every entry and advisory is checked field by field.
+  - Severities are matched by own property only.
+  - Every string reference resolves, and every package traces to an advisory at least as severe as itself.
+  - npm's diagnostics are scrubbed of credentials before printing.
+  - Warnings on stderr still don't fail a clean run (a real npm 11 warning is a fixture).
+
+  *Compatibility:* npm 11.6.2 and 10.9.11 printed byte-identical reports, kept as the `metavuln.json` fixture.
+
+  *Counterfactual:* the batch 1 gate is kept verbatim as a fixture, and passes each of the cases above.
+- **Security: the deprecated-route and RSS log lines log validated fields, not raw strings (CORTEX-SEC-001).**
+  - Batch 1's pattern-based scrubbing missed URL userinfo. `fetch` quotes `https://user:pass@…` whole in its error message.
+  - It also missed fully percent-encoded embedded URLs.
+  - The lines now come from `server/lib/log-fields.js`:
+    - the deprecation warning logs the method, the path and the query's parameter **names**;
+    - the RSS error logs the admin's feed label, the URL's origin, and the error's class and code. It also says whether the URL holds a user name or password, without printing them.
+  - `redact.js` stays as defence in depth. It now also removes userinfo, decodes and checks encoded text (up to three levels), and catches a bare `token=` in prose.
+  - The HTTP tests now cover the RSS path too, with three feeds that fail in different ways.
+  - Counterfactuals: the pre-batch-1 deprecation line leaks the token, and batch 1's RSS line with batch 1's helper leaks the feed password.
+- **SEC-006 assessment: the owner's nginx procedure is now a read-only script that prints only aggregates** (`06A-nginx-exposure-check.sh`, with `06A-NGINX-PROCEDURE-REVISED.md`). 06 is kept unchanged as the record. The script is tested on synthetic logs under gawk and mawk. No server was inspected and no configuration was changed.
+- **The swipe settle (QUAL-002) was verified in headless Chrome at phone size.**
+  - Fixed build: after a 50 px swipe is released, the row eases back to 0 over about 200 ms, through 9 intermediate frames, under `transform 0.18s ease-out`.
+  - Pre-fix build: it snaps back in one frame. That build is byte-identical to the bundle the dev site serves.
+  - Not yet checked on a real device.
+
+### Batch 1C (corrections after Codex's verification of 1B; still unreleased)
+Codex's verification of 1B (`docs/audits/codex/BATCH-01B-INDEPENDENT-VERIFICATION.md`) accepted SUP-001, QUAL-002 and QA-001 with qualifications, and found two gaps. Details are in `docs/audits/claude/independent-review/09-BATCH-1C-HANDOFF.md`. The version stays 2.179.1.
+
+- **Security: the deprecated-route and RSS log lines print fixed values only (CORTEX-SEC-001).**
+  - 1B's fields were checked projections of outside text. A synthetic marker survived in the feed label, the feed host, a request path segment, a query parameter **name** and a code-shaped error field.
+  - **The deprecation warning** now gives:
+    - the method, from a fixed list;
+    - the route template Express matched (`/api/messages/:id`), from the routes that use the middleware;
+    - `token` if present, with other parameters counted, not named;
+    - the user id, only in the server-generated `user-<uuid>` form.
+  - **The RSS error** names the feed by its position in the configured list and by which list it was (settings or `NEWS_RSS_FEEDS`). It adds the scheme and a failure class from a fixed table (connection refused, timed out, TLS certificate refused, …, other failure). The label, host, path, code and message are never printed.
+  - Both builders catch everything and never coerce an object to a string. `redact.js` still runs over the result.
+  - **Counterfactual:** 1B's helpers and both lines, kept verbatim as fixtures, print every marker.
+  - URL authentication and the routes' behaviour are unchanged.
+- **SEC-006 assessment: the owner's inspection script reports incomplete reads (`06B-nginx-exposure-check.sh`, with `06B-NGINX-PROCEDURE-REVISED.md`; 06A kept unchanged as the record).**
+  - 06A's PM2 section discarded gzip's errors, so a corrupt archive read as zero.
+  - Every nginx and PM2 file now has a read status: read in full, truncated archive, corrupt archive, unreadable, not a regular file, or processing failed. gzip's error text is classified and never printed.
+  - Counts for a file not read in full are marked as a lower bound.
+  - A final verdict says COMPLETE only when everything was read and counted.
+  - The expiry counter no longer puts a path into shell syntax.
+  - Tested on synthetic files only, under gawk and mawk, with a counterfactual showing 06A's false zero.
+
+### Batch 1D (correction after Codex's verification of 1C; still unreleased)
+Codex's verification of 1C (`docs/audits/codex/BATCH-01C-INDEPENDENT-VERIFICATION.md`) accepted SEC-001. It found one remaining defect, in the owner's SEC-006 inspection script. Details are in `docs/audits/claude/independent-review/10-BATCH-1D-HANDOFF.md`. The version stays 2.179.1.
+
+- **SEC-006 assessment: a damaged gzip archive is never read as text (`06C-nginx-exposure-check.sh`, with `06C-NGINX-PROCEDURE-REVISED.md`; 06, 06A and 06B kept unchanged as the record).**
+  - 06B read every file with `gzip -cdf`. With `-f`, gzip passes input it does not recognise straight through. A `.gz` whose magic bytes were damaged was therefore "read in full" as text, with zero matches, and the run said INSPECTION COMPLETE.
+  - 06C picks one reader per file before reading, and never falls back to text:
+    - strict `gzip -cd` for `.gz` names and for gzip content;
+    - none for other compression formats (xz, zstd, bzip2, …), which are reported as `UNSUPPORTED COMPRESSION` and make the verdict INCOMPLETE;
+    - `cat` for plain logs.
+  - Damaged magic and trailing garbage are now `CORRUPT ARCHIVE`.
+  - Tested on synthetic files only, under gawk and mawk. The tests cover Codex's exact counterexample, show 06B's false COMPLETE as a counterfactual, and check that intact, multi-member and unsuffixed gzip files and plain logs are still read in full.
+
+### Batch 2 (authentication and session integrity; still unreleased)
+The owner accepted Batch 1 on 2026-12-03 and authorised Batch 2: CORTEX-SEC-002, -003, -004, -005 and -007. Details, the session model and the evidence are in `docs/audits/claude/independent-review/11-BATCH-2-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
+
+- **Security: a session that can't be checked is refused, never admitted (CORTEX-SEC-002).**
+  - `validateSession` asked first whether the session table existed, and treated "no" or a failure to ask as "valid, untracked". A revoked token passed whenever the table couldn't be read.
+  - Only an explicit `SESSION_TRACKING_ENABLED=false` now skips the check. Any lookup failure denies, with `503 SESSION_CHECK_UNAVAILABLE` (on a socket, `auth_error` with that code and close `1013`). A passing database fault doesn't sign anyone out.
+  - With tracking on, the server refuses to start if the session table is missing or unreadable.
+- **Security: no silent start on storage that can't enforce sign-out or bans (CORTEX-SEC-007).**
+  - The legacy JSON storage has no sessions, refresh-token revocation or account-status checks. A server set up from `.env.example` (where `USE_SQLITE=true` was commented out) chose it, said `SESSIONS=✅`, and answered logout with success while the token kept working.
+  - The server now refuses to start without `USE_SQLITE=true`. The JSON storage starts only with both `ALLOW_INSECURE_JSON_STORAGE=true` and `SESSION_TRACKING_ENABLED=false`; the banner then shows `STORAGE=⚠️ JSON (insecure)`, and logout answers `revoked: false`.
+  - `.env.example` now sets `USE_SQLITE=true`. **Deployment prerequisite:** every server's `.env` must have `USE_SQLITE=true` before this is deployed.
+- **Security: cross-port standing is checked at the socket, and withdrawing it ends the login (CORTEX-SEC-004).**
+  - The WebSocket handshake didn't ask whether a cross-port person's home node was still paired and active. The minute sweep closed their socket without revoking anything, and the client reconnected three seconds later.
+  - The handshake now asks the same question as the REST API, before registering the socket. It also refuses a token for an account that no longer exists.
+  - When the REST check, the handshake or the sweep finds standing withdrawn, the person's access sessions and refresh tokens are revoked, so restoring the node revives nothing.
+  - Suspending, blocking or removing a node in the admin panel signs its people out and closes their sockets at once.
+  - An unreachable home node is still not a withdrawal: the seven-day offline grace is unchanged.
+- **Security: logout reports what happened (CORTEX-SEC-003).**
+  - The access session and refresh-token revocations each failed silently, and logout answered success anyway.
+  - Logout now revokes the access session, the login's other access sessions and its refresh tokens in one transaction. A failure changes nothing and answers `503 LOGOUT_INCOMPLETE`; a retry with the same token completes.
+  - The web client (and so the native apps) still clears its own credentials whatever the answer. It now shows a notice on the sign-in screen when the server didn't confirm.
+- **Logout closes this device's sockets only (CORTEX-SEC-005).** It used to close every socket on the account, so the person's other devices dropped and reconnected.
+- **Security: signing other devices out ends their refresh tokens (found during batch 2).** "Logout all other devices" and revoking a single session revoked only access sessions, so those devices refreshed straight back in on their next request. Both now revoke the devices' refresh tokens too, in one transaction, and a single revoke closes that device's socket at once.
+- **Tests:** `tests/auth-session-integrity.test.cjs` (35 cases) and `tests/client-logout-result.test.cjs` (10). Synthetic accounts, disposable servers and injected database faults only. Every fix has a counterfactual that strips it from a copy of the server, or of `AuthProvider`, and shows the original defect.
+
+### Batch 2D (renewal lineage and preflight parity; still unreleased)
+**Batch 2 accepted by the owner on 2026-12-03, with its documented qualifications**, after Codex's final verification at `ec64401` (`docs/audits/codex/BATCH-02D-INDEPENDENT-VERIFICATION.md`). Acceptance is not a release: deploying it needs every server to pass `tools/check-session-config.mjs` first (`docs/DEPLOYMENT.md`). The qualifications are listed in the remediation ledger.
+
+Codex's verification of 2B and 2C (`docs/audits/codex/BATCH-02BC-INDEPENDENT-VERIFICATION.md`, at `ebe5eac`) found one blocker and one deployment qualification. The owner authorised exactly those two corrections. Details: `docs/audits/claude/independent-review/14-BATCH-2D-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
+
+- **Security: two renewals of one login can't split it in two (CORTEX-SEC-003, -002).**
+  - The legacy renewal chose the new token's lineage from what the request carried before its home-node await.
+  - Two renewals of one family-less token both saw "none". The first gave the session row a lineage. The second ignored that and minted its token under another one, so a sign-out reported as complete left that token working.
+  - The lineage is now read from the session row inside the issuing transaction, assigned only if it has none, and read back. Both replacements share it, and a sign-out ends both.
+  - Proven with both renewals held at the home node and answered one after the other. On `ebe5eac` the second replacement still worked after the sign-out.
+  - The password-based `/api/auth/refresh` is documented as a new login, not a renewal (`docs/API.md`).
+- **Deployment: the preflight reads settings exactly as the server does (CORTEX-SEC-007).**
+  - `tools/check-session-config.mjs` always read `server/.env`. The server's `import 'dotenv/config'` honours `DOTENV_CONFIG_PATH`, `DOTENV_CONFIG_OVERRIDE` and the other loader options, so a custom settings file could fail at boot while the preflight said PASS (Codex's counterexample).
+  - The preflight now builds dotenv's options the way `dotenv/config` does: from the environment, then from `dotenv_config_…=` arguments. It applies them from the server directory, and says when a custom file was used, without printing its path.
+  - Tested for agreement with the server's own loader in eight cases. Server startup was already fail-closed and is unchanged.
+
+### Batch 2C (SEC-010: account bans end every login; still unreleased)
+The owner authorised CORTEX-SEC-010 into Batch 2 with an account lifecycle policy (2026-12-03). Details and evidence: `docs/audits/claude/independent-review/13-BATCH-2C-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
+
+- **Security: a ban or disable ends every login, and lifting it brings none back (CORTEX-SEC-010).**
+  - A ban or disable ended the account's access sessions but not its refresh tokens. Refresh was refused while the status lasted, but an unused refresh token worked again the moment the ban was lifted.
+  - The status change and the revocation of every access session and refresh token are now one transaction in `updateAccountStatus`. The account's sockets close once it commits.
+  - Reinstating (directly, or by approving an appeal) ends any login left over too, including logins from accounts banned before this change. The person signs in again.
+  - If the logins can't be ended, the status isn't changed: the moderator gets `503 MODERATION_INCOMPLETE`, nothing is disconnected, and nothing goes in the moderation log. An appeal approval and its reinstatement are one transaction.
+- **Security: a sign-in can't outlive a ban that lands while it checks the password.** Sign-in, MFA, re-authentication, registration and cross-port sign-in read the account before their await. Credential issue now re-checks the status inside its transaction and answers `403 ACCOUNT_BANNED` / `ACCOUNT_DISABLED`. Before, a ban made during the password check was followed by a fresh refresh token that survived it.
+- **Tests:** 19 new cases in `tests/auth-session-integrity.test.cjs`. They cover ban, disable, reinstatement and appeal; unrelated accounts; failure injection; and a sign-in, renewal and refresh held at their await while the account is moderated. Four new counterfactuals. On the 2B code, 11 of the 13 new non-counterfactual tests fail, all on behaviour.
+
+### Batch 2B (corrections after Codex's verification of Batch 2; still unreleased)
+Codex found Batch 2 not yet acceptable (`docs/audits/codex/BATCH-02-INDEPENDENT-VERIFICATION.md`). These are the owner-authorised corrections; details and evidence are in `docs/audits/claude/independent-review/12-BATCH-2B-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
+
+- **Security: production can't run on JSON storage or without session tracking (CORTEX-SEC-007, -002).**
+  - Batch 2 refused the JSON storage only when its opt-in flags were missing, so `NODE_ENV=production` with both flags still started on it.
+  - The weaker modes now need `NODE_ENV` to be exactly `development` or `test`. Anything else, including no `NODE_ENV`, gets the production rules: SQLite and session tracking are required.
+  - A value other than `true` or `false` for `USE_SQLITE`, `SESSION_TRACKING_ENABLED` or `ALLOW_INSECURE_JSON_STORAGE` is refused rather than guessed at.
+  - The rule is one module, `server/lib/storage-policy.js`. The new owner preflight, `tools/check-session-config.mjs`, applies the same rule to the same values and prints no configuration value.
+  - The boot logs one line with the effective result. **Deployment prerequisite:** every server must pass the preflight (`docs/DEPLOYMENT.md`, "Storage and session requirements").
+- **Security: logout says exactly what happened, and the client believes only that (CORTEX-SEC-003).**
+  - With session tracking off, logout answered `revoked: true` while the access token kept working.
+  - Every answer now carries `outcome`: `revoked`, `already_revoked` (established only when nothing in the login's lineage is still live), `unsupported` (with `revoked: false`), or `failed`.
+  - The client counted any 2xx, most 401s and a moderation 403 as a confirmed sign-out. It now needs `revoked: true` with an outcome of `revoked` or `already_revoked`, and shows the sign-in notice for everything else. It still always clears its own credentials, and it does not retry.
+- **Security: renewal and refresh can't outlive a revocation that lands while they wait (CORTEX-SEC-002, -004).**
+  - The legacy renewal awaited the home node, then issued a new token without looking again. A sign-out, Force Logout or ban made during the wait was outlived. A rotating refresh had the same gap for a ban.
+  - All three issuing paths (`/api/auth/renew`, `/api/auth/token/refresh`, `/api/auth/refresh`) now re-check the session, the account and its standing after their await, in one transaction with their writes.
+  - A renewed token keeps its predecessor's lineage. Before, it dropped its family, and the refresh token outlived the sign-out.
+  - A failed session write now fails the whole issue, with nothing written. Before, the refresh answered 200 with a token that didn't work.
+- **Security: Force Logout ends the person's logins.** It used to set their presence to offline and nothing else. It now revokes every access session and refresh token in one transaction, then closes every socket. A failure answers 503 with nothing changed, and only someone of lower rank can be forced out.
+- **Security: suspending, removing or restoring a federation node can't leave a login half-ended (CORTEX-SEC-004).**
+  - Ending the node's people's logins is now part of the same transaction as the change of status or the removal. If it fails, nothing changes and the admin gets 503.
+  - Restoring a node also ends any login its people still had, so a teardown that failed earlier can never be revived.
+  - A refused renewal or refresh ends all of a cross-port person's logins consistently.
+  - The seven-day offline grace is unchanged.
+- **Tests:** 42 new server cases and 7 new client cases, with 12 new counterfactuals restoring the Batch 2 text.
+  - The race tests hold the home node's answer until the revocation has completed.
+  - The raw TAP of the new tests run against Batch 2 is kept in `docs/audits/claude/independent-review/evidence/`: 65 tests, 36 fail, 25 of them behavioural.
+  - `npm test`: 1139/1139. Network-isolated Docker run: 1123 tests, 1114 pass, 9 environmental skips.
+
 ## [2.179.0] - 2026-12-02
 
 Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot; and a security update to the server's XML parser. No migration.

@@ -1,0 +1,84 @@
+TAP version 13
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2D: two concurrent renewals of one login stay one login, and signing out ends both replacements
+not ok 1 - 2D: two concurrent renewals of one login stay one login, and signing out ends both replacements
+  ---
+  duration_ms: 3852.892823
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1869:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    the second replacement is refused after the sign-out
+
+    200 !== 401
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1875:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3)
+  ...
+# Subtest: 2D: a renewal racing a renewal of its own replacement stays in the same lineage
+ok 2 - 2D: a renewal racing a renewal of its own replacement stays in the same lineage
+  ---
+  duration_ms: 3541.161805
+  type: 'test'
+  ...
+# Subtest: 2D: the preflight agrees with the server's own loader in every case, and prints no value or path
+not ok 3 - 2D: the preflight agrees with the server's own loader in every case, and prints no value or path
+  ---
+  duration_ms: 170.570231
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1993:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Codex counterexample: DOTENV_CONFIG_PATH names a JSON-storage file; server/.env is fine: the preflight disagrees with the server's loader:
+    Cortex session configuration check
+      server/.env:       read
+      rules applied:     production (NODE_ENV is not development or test)
+      storage:           SQLite
+      session tracking:  on
+    RESULT: PASS — SQLite storage and session tracking, under production rules.
+    After the restart, confirm the server logged "Session storage: SQLite, session tracking on, session table readable".
+
+
+    0 !== 1
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 1
+  actual: 0
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1999:12)
+    Test.runInAsyncScope (node:async_hooks:214:14)
+    Test.run (node:internal/test_runner/test:1106:25)
+    Test.processPendingSubtests (node:internal/test_runner/test:788:18)
+    Test.postRun (node:internal/test_runner/test:1235:19)
+    Test.run (node:internal/test_runner/test:1163:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# Subtest: 2D: under the Codex counterexample the server itself refuses to start, as the preflight now says
+ok 4 - 2D: under the Codex counterexample the server itself refuses to start, as the preflight now says
+  ---
+  duration_ms: 1782.47389
+  type: 'test'
+  ...
+1..4
+# tests 4
+# suites 0
+# pass 2
+# fail 2
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 22717.597741

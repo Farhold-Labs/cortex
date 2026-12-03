@@ -1,0 +1,299 @@
+TAP version 13
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: a ban ends every login and socket the account has, and no one else's
+not ok 1 - 2C: a ban ends every login and socket the account has, and no one else's
+  ---
+  duration_ms: 4382.352296
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1587:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    the ban itself ended every refresh token
+
+    2 !== 0
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 0
+  actual: 2
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1595:12)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: lifting a ban restores sign-in, never an earlier login
+not ok 2 - 2C: lifting a ban restores sign-in, never an earlier login
+  ---
+  duration_ms: 4494.705879
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1620:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    the old refresh token stays dead
+
+    200 !== 401
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1629:14)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: a disable ends every login and socket the account has, and no one else's
+not ok 3 - 2C: a disable ends every login and socket the account has, and no one else's
+  ---
+  duration_ms: 3289.441996
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1587:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    the ban itself ended every refresh token
+
+    2 !== 0
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 0
+  actual: 2
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1595:12)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: lifting a disable restores sign-in, never an earlier login
+not ok 4 - 2C: lifting a disable restores sign-in, never an earlier login
+  ---
+  duration_ms: 4120.467099
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1620:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    the old refresh token stays dead
+
+    200 !== 401
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1629:14)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: reinstating an account banned before this rule ends the logins that ban left behind
+not ok 5 - 2C: reinstating an account banned before this rule ends the logins that ban left behind
+  ---
+  duration_ms: 3385.355341
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1665:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+
+    200 !== 401
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1667:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: approving an appeal reinstates without reviving a login
+not ok 6 - 2C: approving an appeal reinstates without reviving a login
+  ---
+  duration_ms: 2902.500082
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1679:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+
+    200 !== 401
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1689:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: a ban whose revocation fails is reported as failed, changes nothing, and a retry completes
+not ok 7 - 2C: a ban whose revocation fails is reported as failed, changes nothing, and a retry completes
+  ---
+  duration_ms: 3135.761799
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1696:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"success":true,"message":"Account @multi banned"}
+
+    200 !== 503
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 503
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1704:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: a disable whose revocation fails is reported as failed, changes nothing, and a retry completes
+not ok 8 - 2C: a disable whose revocation fails is reported as failed, changes nothing, and a retry completes
+  ---
+  duration_ms: 3113.493436
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1696:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"success":true,"message":"Account @multi disabled"}
+
+    200 !== 503
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 503
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1704:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: a reinstatement whose revocation fails leaves the account banned, and says so
+not ok 9 - 2C: a reinstatement whose revocation fails leaves the account banned, and says so
+  ---
+  duration_ms: 2477.993315
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1723:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+
+    200 !== 503
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 503
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1729:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: a sign-in waiting on its password check issues nothing after a ban
+not ok 10 - 2C: a sign-in waiting on its password check issues nothing after a ban
+  ---
+  duration_ms: 2905.174269
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1771:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"token":"<jwt>","refreshToken":"<refresh-token>","sessionExpiresAt":"2027-03-03T19:48:49.238Z","requirePasswordChange":false,"user":{"id":"multi","handle":"multi","email":"multi@example.test","displayName":"multi","avatar":"?","avatarUrl":null,"bio":null,"nodeName":"Local","status":"online","isAdmin":false,"role":"user","preferences":{"theme":"serenity","fontSize":"medium","messageFont":"terminal","scanLines":true,"holidayEffects":true,"waveDensity":"comfy","autoCollapseMessages":false,"autoFocusMessages":false},"preferenceOverrides":{},"birthday":null,"birthdayVisibility":"contacts"}}
+
+    200 !== 403
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 403
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1773:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: a sign-in waiting on its password check issues nothing after a disable
+not ok 11 - 2C: a sign-in waiting on its password check issues nothing after a disable
+  ---
+  duration_ms: 2717.689998
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1771:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"token":"<jwt>","refreshToken":"<refresh-token>","sessionExpiresAt":"2027-03-03T19:48:51.952Z","requirePasswordChange":false,"user":{"id":"multi","handle":"multi","email":"multi@example.test","displayName":"multi","avatar":"?","avatarUrl":null,"bio":null,"nodeName":"Local","status":"online","isAdmin":false,"role":"user","preferences":{"theme":"serenity","fontSize":"medium","messageFont":"terminal","scanLines":true,"holidayEffects":true,"waveDensity":"comfy","autoCollapseMessages":false,"autoFocusMessages":false},"preferenceOverrides":{},"birthday":null,"birthdayVisibility":"contacts"}}
+
+    200 !== 403
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 403
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1773:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2C: a refresh in flight during a ban is not revived when it is lifted
+ok 12 - 2C: a refresh in flight during a ban is not revived when it is lifted
+  ---
+  duration_ms: 3429.420086
+  type: 'test'
+  ...
+# Subtest: 2C: a refresh in flight during a disable is not revived when it is lifted
+ok 13 - 2C: a refresh in flight during a disable is not revived when it is lifted
+  ---
+  duration_ms: 3149.356774
+  type: 'test'
+  ...
+1..13
+# tests 13
+# suites 0
+# pass 2
+# fail 11
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 58794.984974
