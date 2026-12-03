@@ -125,6 +125,31 @@ Codex's verification of 1C (`docs/audits/codex/BATCH-01C-INDEPENDENT-VERIFICATIO
   - Damaged magic and trailing garbage are now `CORRUPT ARCHIVE`.
   - Tested on synthetic files only, under gawk and mawk. The tests cover Codex's exact counterexample, show 06B's false COMPLETE as a counterfactual, and check that intact, multi-member and unsuffixed gzip files and plain logs are still read in full.
 
+### Batch 2 (authentication and session integrity; still unreleased)
+The owner accepted Batch 1 on 2026-12-03 and authorised Batch 2: CORTEX-SEC-002, -003, -004, -005 and -007. Details, the session model and the evidence are in `docs/audits/claude/independent-review/11-BATCH-2-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
+
+- **Security: a session that can't be checked is refused, never admitted (CORTEX-SEC-002).**
+  - `validateSession` asked first whether the session table existed, and treated "no" or a failure to ask as "valid, untracked". A revoked token passed whenever the table couldn't be read.
+  - Only an explicit `SESSION_TRACKING_ENABLED=false` now skips the check. Any lookup failure denies, with `503 SESSION_CHECK_UNAVAILABLE` (on a socket, `auth_error` with that code and close `1013`). A passing database fault doesn't sign anyone out.
+  - With tracking on, the server refuses to start if the session table is missing or unreadable.
+- **Security: no silent start on storage that can't enforce sign-out or bans (CORTEX-SEC-007).**
+  - The legacy JSON storage has no sessions, refresh-token revocation or account-status checks. A server set up from `.env.example` (where `USE_SQLITE=true` was commented out) chose it, said `SESSIONS=✅`, and answered logout with success while the token kept working.
+  - The server now refuses to start without `USE_SQLITE=true`. The JSON storage starts only with both `ALLOW_INSECURE_JSON_STORAGE=true` and `SESSION_TRACKING_ENABLED=false`; the banner then shows `STORAGE=⚠️ JSON (insecure)`, and logout answers `revoked: false`.
+  - `.env.example` now sets `USE_SQLITE=true`. **Deployment prerequisite:** every server's `.env` must have `USE_SQLITE=true` before this is deployed.
+- **Security: cross-port standing is checked at the socket, and withdrawing it ends the login (CORTEX-SEC-004).**
+  - The WebSocket handshake didn't ask whether a cross-port person's home node was still paired and active. The minute sweep closed their socket without revoking anything, and the client reconnected three seconds later.
+  - The handshake now asks the same question as the REST API, before registering the socket. It also refuses a token for an account that no longer exists.
+  - When the REST check, the handshake or the sweep finds standing withdrawn, the person's access sessions and refresh tokens are revoked, so restoring the node revives nothing.
+  - Suspending, blocking or removing a node in the admin panel signs its people out and closes their sockets at once.
+  - An unreachable home node is still not a withdrawal: the seven-day offline grace is unchanged.
+- **Security: logout reports what happened (CORTEX-SEC-003).**
+  - The access session and refresh-token revocations each failed silently, and logout answered success anyway.
+  - Logout now revokes the access session, the login's other access sessions and its refresh tokens in one transaction. A failure changes nothing and answers `503 LOGOUT_INCOMPLETE`; a retry with the same token completes.
+  - The web client (and so the native apps) still clears its own credentials whatever the answer. It now shows a notice on the sign-in screen when the server didn't confirm.
+- **Logout closes this device's sockets only (CORTEX-SEC-005).** It used to close every socket on the account, so the person's other devices dropped and reconnected.
+- **Security: signing other devices out ends their refresh tokens (found during batch 2).** "Logout all other devices" and revoking a single session revoked only access sessions, so those devices refreshed straight back in on their next request. Both now revoke the devices' refresh tokens too, in one transaction, and a single revoke closes that device's socket at once.
+- **Tests:** `tests/auth-session-integrity.test.cjs` (35 cases) and `tests/client-logout-result.test.cjs` (10). Synthetic accounts, disposable servers and injected database faults only. Every fix has a counterfactual that strips it from a copy of the server, or of `AuthProvider`, and shows the original defect.
+
 ## [2.179.0] - 2026-12-02
 
 Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot; and a security update to the server's XML parser. No migration.
