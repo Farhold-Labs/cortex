@@ -1,0 +1,707 @@
+TAP version 13
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-002: a session table that cannot be read denies REST and sockets with "try again"
+ok 1 - SEC-002: a session table that cannot be read denies REST and sockets with "try again"
+  ---
+  duration_ms: 3082.589792
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-002 counterfactual: with the table probe restored, a revoked token is admitted
+ok 2 - SEC-002 counterfactual: with the table probe restored, a revoked token is admitted
+  ---
+  duration_ms: 3029.802636
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-002: a failed session lookup is 503 (try again), not 401 (signed out); then it recovers
+ok 3 - SEC-002: a failed session lookup is 503 (try again), not 401 (signed out); then it recovers
+  ---
+  duration_ms: 2860.741814
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-002: with tracking on and no usable session table, the server refuses to start
+ok 4 - SEC-002: with tracking on and no usable session table, the server refuses to start
+  ---
+  duration_ms: 2305.031394
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-002 counterfactual: without the boot check and probes, it starts and sign-out revokes nothing
+ok 5 - SEC-002 counterfactual: without the boot check and probes, it starts and sign-out revokes nothing
+  ---
+  duration_ms: 3090.198737
+  type: 'test'
+  ...
+# Subtest: SEC-002: SESSION_TRACKING_ENABLED=false is an explicit, visible choice and still works
+ok 6 - SEC-002: SESSION_TRACKING_ENABLED=false is an explicit, visible choice and still works
+  ---
+  duration_ms: 2953.016932
+  type: 'test'
+  ...
+# Subtest: SEC-007: without USE_SQLITE=true the server refuses to start, before creating any data
+ok 7 - SEC-007: without USE_SQLITE=true the server refuses to start, before creating any data
+  ---
+  duration_ms: 1901.477649
+  type: 'test'
+  ...
+# Subtest: SEC-007: even with the refusal bypassed, JSON storage with tracking on now denies rather than admits
+ok 8 - SEC-007: even with the refusal bypassed, JSON storage with tracking on now denies rather than admits
+  ---
+  duration_ms: 2849.764621
+  type: 'test'
+  ...
+# Subtest: SEC-007 counterfactual: as at the baseline, JSON storage starts, claims sessions, and logout revokes nothing
+ok 9 - SEC-007 counterfactual: as at the baseline, JSON storage starts, claims sessions, and logout revokes nothing
+  ---
+  duration_ms: 2292.477834
+  type: 'test'
+  ...
+# Subtest: SEC-007: the JSON opt-in alone is refused while session tracking is claimed
+ok 10 - SEC-007: the JSON opt-in alone is refused while session tracking is claimed
+  ---
+  duration_ms: 1388.893675
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-007: the explicit restricted JSON mode starts, says so, and logout says it revoked nothing
+ok 11 - SEC-007: the explicit restricted JSON mode starts, says so, and logout says it revoked nothing
+  ---
+  duration_ms: 2964.214298
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: a socket is refused while the home node is suspended, on every reconnect
+ok 12 - SEC-004: a socket is refused while the home node is suspended, on every reconnect
+  ---
+  duration_ms: 2793.697295
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004 counterfactual: without the handshake check, the suspended node's user is admitted
+ok 13 - SEC-004 counterfactual: without the handshake check, the suspended node's user is admitted
+  ---
+  duration_ms: 3500.099545
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: when the sweep finds standing withdrawn it revokes, so restoring the node revives nothing
+ok 14 - SEC-004: when the sweep finds standing withdrawn it revokes, so restoring the node revives nothing
+  ---
+  duration_ms: 4978.317555
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004 counterfactual: when the sweep only closes, the same token works again
+ok 15 - SEC-004 counterfactual: when the sweep only closes, the same token works again
+  ---
+  duration_ms: 4319.660151
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: an admin who suspends a node signs its people out at once, and no one else
+ok 16 - SEC-004: an admin who suspends a node signs its people out at once, and no one else
+  ---
+  duration_ms: 3293.962034
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004 counterfactual: without the teardown, a suspended node's user keeps the socket
+ok 17 - SEC-004 counterfactual: without the teardown, a suspended node's user keeps the socket
+  ---
+  duration_ms: 5695.903769
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: an admin who deletes a node signs its people out at once, and no one else
+ok 18 - SEC-004: an admin who deletes a node signs its people out at once, and no one else
+  ---
+  duration_ms: 3133.285922
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004 counterfactual: without the teardown, a deleted node's user keeps the socket
+ok 19 - SEC-004 counterfactual: without the teardown, a deleted node's user keeps the socket
+  ---
+  duration_ms: 5427.205541
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: after an admin restores a node, its people sign in again and are admitted
+ok 20 - SEC-004: after an admin restores a node, its people sign in again and are admitted
+  ---
+  duration_ms: 3133.141942
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: a socket for an account that no longer exists is refused
+ok 21 - SEC-004: a socket for an account that no longer exists is refused
+  ---
+  duration_ms: 5694.904014
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: an unreachable home node is not a withdrawal; the offline grace still applies
+ok 22 - SEC-004: an unreachable home node is not a withdrawal; the offline grace still applies
+  ---
+  duration_ms: 4389.973403
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003: when revokeRefreshFamily fails, logout answers 503, changes nothing, and a retry completes
+ok 23 - SEC-003: when revokeRefreshFamily fails, logout answers 503, changes nothing, and a retry completes
+  ---
+  duration_ms: 2864.120811
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003: when revokeSessionByTokenHash fails, logout answers 503, changes nothing, and a retry completes
+ok 24 - SEC-003: when revokeSessionByTokenHash fails, logout answers 503, changes nothing, and a retry completes
+  ---
+  duration_ms: 2797.31385
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003 counterfactual: the original logout answers success while the refresh token still works
+ok 25 - SEC-003 counterfactual: the original logout answers success while the refresh token still works
+  ---
+  duration_ms: 2846.988399
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003 counterfactual: the original logout answers success while the access token still works
+ok 26 - SEC-003 counterfactual: the original logout answers success while the access token still works
+  ---
+  duration_ms: 2516.304022
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003: a normal logout ends the login; a repeat is told the session is already gone
+ok 27 - SEC-003: a normal logout ends the login; a repeat is told the session is already gone
+  ---
+  duration_ms: 2315.451046
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003: logout while the session store is down is 503 (try again), and nothing is claimed
+ok 28 - SEC-003: logout while the session store is down is 503 (try again), and nothing is claimed
+  ---
+  duration_ms: 2502.165495
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-005: logging out device A closes A's socket only; B keeps its socket, REST and refresh
+ok 29 - SEC-005: logging out device A closes A's socket only; B keeps its socket, REST and refresh
+  ---
+  duration_ms: 7846.087818
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-005 counterfactual: the original logout closes device B's socket too
+ok 30 - SEC-005 counterfactual: the original logout closes device B's socket too
+  ---
+  duration_ms: 6736.822779
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-005: account-wide actions still close every device (ban)
+ok 31 - SEC-005: account-wide actions still close every device (ban)
+  ---
+  duration_ms: 3625.954027
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: "Logout all other devices" ends their refresh tokens too, and keeps this device
+ok 32 - "Logout all other devices" ends their refresh tokens too, and keeps this device
+  ---
+  duration_ms: 3260.38763
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: counterfactual: originally device B refreshed straight back in after "Logout all other devices"
+ok 33 - counterfactual: originally device B refreshed straight back in after "Logout all other devices"
+  ---
+  duration_ms: 2896.05131
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: revoking one other session ends that device's login and closes its socket at once
+ok 34 - revoking one other session ends that device's login and closes its socket at once
+  ---
+  duration_ms: 3031.326504
+  type: 'test'
+  ...
+# Subtest: counterfactual: originally a revoked session's device kept its socket and refreshed back in
+ok 35 - counterfactual: originally a revoked session's device kept its socket and refreshed back in
+  ---
+  duration_ms: 4618.450243
+  type: 'test'
+  ...
+# Subtest: 2B unit: the storage policy
+    # Subtest: production rules unless NODE_ENV says development or test
+    ok 1 - production rules unless NODE_ENV says development or test
+      ---
+      duration_ms: 2.414669
+      type: 'test'
+      ...
+    # Subtest: development and test keep their explicit opt-ins
+    ok 2 - development and test keep their explicit opt-ins
+      ---
+      duration_ms: 0.864018
+      type: 'test'
+      ...
+    # Subtest: an invalid value is refused everywhere, and never echoed
+    ok 3 - an invalid value is refused everywhere, and never echoed
+      ---
+      duration_ms: 0.880395
+      type: 'test'
+      ...
+    1..3
+ok 36 - 2B unit: the storage policy
+  ---
+  duration_ms: 11.324955
+  type: 'test'
+  ...
+# Subtest: 2B: production refuses the JSON opt-in (the Batch 2 counterexample), before creating any data
+ok 37 - 2B: production refuses the JSON opt-in (the Batch 2 counterexample), before creating any data
+  ---
+  duration_ms: 3672.035942
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: with the Batch 2 refusals only, production starts on JSON storage
+ok 38 - 2B counterfactual: with the Batch 2 refusals only, production starts on JSON storage
+  ---
+  duration_ms: 2156.367776
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: production refuses SESSION_TRACKING_ENABLED=false on SQLite
+ok 39 - 2B: production refuses SESSION_TRACKING_ENABLED=false on SQLite
+  ---
+  duration_ms: 2301.735851
+  type: 'test'
+  ...
+# Subtest: 2B counterfactual: with the Batch 2 refusals only, production starts without session tracking
+ok 40 - 2B counterfactual: with the Batch 2 refusals only, production starts without session tracking
+  ---
+  duration_ms: 2538.011794
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: production refuses missing or invalid storage settings, naming the setting
+ok 41 - 2B: production refuses missing or invalid storage settings, naming the setting
+  ---
+  duration_ms: 8526.809134
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: with no NODE_ENV at all, the development opt-ins are refused (production rules)
+ok 42 - 2B: with no NODE_ENV at all, the development opt-ins are refused (production rules)
+  ---
+  duration_ms: 1962.310748
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: production refuses to start when the session table is unusable
+ok 43 - 2B: production refuses to start when the session table is unusable
+  ---
+  duration_ms: 2549.033051
+  type: 'test'
+  ...
+# Subtest: 2B: a valid production configuration starts, says so in one line, and signs in and out
+ok 44 - 2B: a valid production configuration starts, says so in one line, and signs in and out
+  ---
+  duration_ms: 2891.39938
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: development keeps its explicit opt-ins (JSON storage; tracking off on SQLite)
+ok 45 - 2B: development keeps its explicit opt-ins (JSON storage; tracking off on SQLite)
+  ---
+  duration_ms: 4580.168772
+  type: 'test'
+  ...
+# Subtest: 2B: the owner's preflight reports the effective result and never prints a value
+ok 46 - 2B: the owner's preflight reports the effective result and never prints a value
+  ---
+  duration_ms: 524.085396
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: with tracking off, logout no longer claims a revocation it could not make
+ok 47 - 2B: with tracking off, logout no longer claims a revocation it could not make
+  ---
+  duration_ms: 3134.258229
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: Batch 2 answered revoked: true with tracking off while the access token kept working
+ok 48 - 2B counterfactual: Batch 2 answered revoked: true with tracking off while the access token kept working
+  ---
+  duration_ms: 2599.041335
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: "already revoked" is said only when the whole login is gone
+ok 49 - 2B: "already revoked" is said only when the whole login is gone
+  ---
+  duration_ms: 2898.176581
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a legacy renewal waiting on the home node issues nothing after a sign-out
+ok 50 - 2B: a legacy renewal waiting on the home node issues nothing after a sign-out
+  ---
+  duration_ms: 3163.283687
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a legacy renewal waiting on the home node issues nothing after a admin force logout
+ok 51 - 2B: a legacy renewal waiting on the home node issues nothing after a admin force logout
+  ---
+  duration_ms: 3011.339394
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a legacy renewal waiting on the home node issues nothing after a ban
+ok 52 - 2B: a legacy renewal waiting on the home node issues nothing after a ban
+  ---
+  duration_ms: 2499.857478
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: without the re-check, a renewal waiting on the home node outlives the sign-out
+ok 53 - 2B counterfactual: without the re-check, a renewal waiting on the home node outlives the sign-out
+  ---
+  duration_ms: 3042.165083
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a refresh waiting on the home node issues nothing after a sign-out
+ok 54 - 2B: a refresh waiting on the home node issues nothing after a sign-out
+  ---
+  duration_ms: 3177.186449
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a refresh waiting on the home node issues nothing after a admin force logout
+ok 55 - 2B: a refresh waiting on the home node issues nothing after a admin force logout
+  ---
+  duration_ms: 2780.364906
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a refresh waiting on the home node issues nothing after a ban
+ok 56 - 2B: a refresh waiting on the home node issues nothing after a ban
+  ---
+  duration_ms: 3454.838759
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: without the re-check, a refresh waiting on the home node mints tokens for a banned account
+ok 57 - 2B counterfactual: without the re-check, a refresh waiting on the home node mints tokens for a banned account
+  ---
+  duration_ms: 3139.38256
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: normal renewal and refresh still work, including within the offline grace
+ok 58 - 2B: normal renewal and refresh still work, including within the offline grace
+  ---
+  duration_ms: 2969.566752
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a renewed token keeps its lineage, so signing out with it ends the refresh family
+ok 59 - 2B: a renewed token keeps its lineage, so signing out with it ends the refresh family
+  ---
+  duration_ms: 2699.185486
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: Batch 2's renewal dropped the family, and the refresh token outlived the sign-out
+ok 60 - 2B counterfactual: Batch 2's renewal dropped the family, and the refresh token outlived the sign-out
+  ---
+  duration_ms: 2671.797876
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: signing out with a legacy token also ends the renewal it was replaced by
+ok 61 - 2B: signing out with a legacy token also ends the renewal it was replaced by
+  ---
+  duration_ms: 2796.053065
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: Batch 2 left the renewed legacy token working after the sign-out
+ok 62 - 2B counterfactual: Batch 2 left the renewed legacy token working after the sign-out
+  ---
+  duration_ms: 2225.300827
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: when the access session cannot be written, refresh says so, changes nothing, and a retry works
+ok 63 - 2B: when the access session cannot be written, refresh says so, changes nothing, and a retry works
+  ---
+  duration_ms: 3107.836273
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: Batch 2 answered the refresh with success and a token that does not work
+ok 64 - 2B counterfactual: Batch 2 answered the refresh with success and a token that does not work
+  ---
+  duration_ms: 2632.770405
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: Force Logout ends every login the person has, closes their sockets, and no one else's
+ok 65 - 2B: Force Logout ends every login the person has, closes their sockets, and no one else's
+  ---
+  duration_ms: 2980.020962
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: Batch 2's Force Logout changed presence and nothing else
+ok 66 - 2B counterfactual: Batch 2's Force Logout changed presence and nothing else
+  ---
+  duration_ms: 5517.744045
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a Force Logout whose revocation fails is reported as failed, and changes nothing
+ok 67 - 2B: a Force Logout whose revocation fails is reported as failed, and changes nothing
+  ---
+  duration_ms: 2784.093909
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: Force Logout follows the moderation hierarchy
+ok 68 - 2B: Force Logout follows the moderation hierarchy
+  ---
+  duration_ms: 3486.032114
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a node suspend whose teardown fails is refused whole, and a retry completes it
+ok 69 - 2B: a node suspend whose teardown fails is refused whole, and a retry completes it
+  ---
+  duration_ms: 3580.832079
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a node delete whose teardown fails is refused whole, and a retry completes it
+ok 70 - 2B: a node delete whose teardown fails is refused whole, and a retry completes it
+  ---
+  duration_ms: 2581.597617
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: Batch 2 reported a suspension as done while its people's logins survived
+ok 71 - 2B counterfactual: Batch 2 reported a suspension as done while its people's logins survived
+  ---
+  duration_ms: 3387.952353
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: restoring a node never brings back a login whose teardown had failed
+ok 72 - 2B: restoring a node never brings back a login whose teardown had failed
+  ---
+  duration_ms: 2966.514747
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B counterfactual: in Batch 2, restoring the node revived that login
+ok 73 - 2B counterfactual: in Batch 2, restoring the node revived that login
+  ---
+  duration_ms: 4096.693708
+  type: 'test'
+  ...
+# Subtest: 2B: a restoration whose teardown fails leaves the node withdrawn
+ok 74 - 2B: a restoration whose teardown fails leaves the node withdrawn
+  ---
+  duration_ms: 3052.767734
+  type: 'test'
+  ...
+# Subtest: the rule that reads a sign-out answer
+    # Subtest: confirmed only when the server states it
+    ok 1 - confirmed only when the server states it
+      ---
+      duration_ms: 1.442509
+      type: 'test'
+      ...
+    # Subtest: unconfirmed: failures, no answer, anything ambiguous
+    ok 2 - unconfirmed: failures, no answer, anything ambiguous
+      ---
+      duration_ms: 0.36903
+      type: 'test'
+      ...
+    # Subtest: unconfirmed: the Batch 2 counterexamples
+    ok 3 - unconfirmed: the Batch 2 counterexamples
+      ---
+      duration_ms: 0.480819
+      type: 'test'
+      ...
+    # Subtest: signOutOnServer
+    ok 4 - signOutOnServer
+      ---
+      duration_ms: 1.67876
+      type: 'test'
+      ...
+    1..4
+ok 75 - the rule that reads a sign-out answer
+  ---
+  duration_ms: 9.927222
+  type: 'test'
+  ...
+# Subtest: AuthProvider: logout always clears this device, and says when the server did not confirm
+    # Subtest: revoked (200)
+    ok 1 - revoked (200)
+      ---
+      duration_ms: 304.466781
+      type: 'test'
+      ...
+    # Subtest: already revoked (200)
+    ok 2 - already revoked (200)
+      ---
+      duration_ms: 88.485226
+      type: 'test'
+      ...
+    # Subtest: LOGOUT_INCOMPLETE (503)
+    ok 3 - LOGOUT_INCOMPLETE (503)
+      ---
+      duration_ms: 39.30664
+      type: 'test'
+      ...
+    # Subtest: unsupported, tracking off (200)
+    ok 4 - unsupported, tracking off (200)
+      ---
+      duration_ms: 42.000269
+      type: 'test'
+      ...
+    # Subtest: Batch 2 tracking-off answer (200)
+    ok 5 - Batch 2 tracking-off answer (200)
+      ---
+      duration_ms: 44.471859
+      type: 'test'
+      ...
+    # Subtest: bare success (200)
+    ok 6 - bare success (200)
+      ---
+      duration_ms: 42.159529
+      type: 'test'
+      ...
+    # Subtest: token refused (401)
+    ok 7 - token refused (401)
+      ---
+      duration_ms: 63.699727
+      type: 'test'
+      ...
+    # Subtest: banned (403)
+    ok 8 - banned (403)
+      ---
+      duration_ms: 47.231743
+      type: 'test'
+      ...
+    # Subtest: no answer (network)
+    ok 9 - no answer (network)
+      ---
+      duration_ms: 34.982267
+      type: 'test'
+      ...
+    1..9
+ok 76 - AuthProvider: logout always clears this device, and says when the server did not confirm
+  ---
+  duration_ms: 855.876242
+  type: 'test'
+  ...
+# Subtest: AuthProvider counterfactual: the baseline logout never tells the person, whatever the server said
+ok 77 - AuthProvider counterfactual: the baseline logout never tells the person, whatever the server said
+  ---
+  duration_ms: 544.398661
+  type: 'test'
+  ...
+# Subtest: AuthProvider counterfactual: the Batch 2 rule hid the notice for answers that confirmed nothing
+ok 78 - AuthProvider counterfactual: the Batch 2 rule hid the notice for answers that confirmed nothing
+  ---
+  duration_ms: 336.659691
+  type: 'test'
+  ...
+1..78
+# tests 94
+# suites 0
+# pass 94
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 246340.380325

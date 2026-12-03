@@ -1,0 +1,237 @@
+TAP version 13
+# Subtest: the rule that reads a sign-out answer
+    # Subtest: confirmed only when the server states it
+    ok 1 - confirmed only when the server states it
+      ---
+      duration_ms: 1.322322
+      type: 'test'
+      ...
+    # Subtest: unconfirmed: failures, no answer, anything ambiguous
+    ok 2 - unconfirmed: failures, no answer, anything ambiguous
+      ---
+      duration_ms: 0.359806
+      type: 'test'
+      ...
+    # Subtest: unconfirmed: the Batch 2 counterexamples
+    not ok 3 - unconfirmed: the Batch 2 counterexamples
+      ---
+      duration_ms: 2.308596
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:64:11'
+      failureType: 'testCodeFailure'
+      error: |-
+        Expected values to be strictly equal:
+        + actual - expected
+
+        + 'confirmed'
+        - 'unconfirmed'
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected: 'unconfirmed'
+      actual: 'confirmed'
+      operator: 'strictEqual'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:66:12)
+        Test.runInAsyncScope (node:async_hooks:214:14)
+        Test.run (node:internal/test_runner/test:1106:25)
+        Test.start (node:internal/test_runner/test:1003:17)
+        TestContext.test (node:internal/test_runner/test:378:20)
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:64:11)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3)
+      ...
+    # Subtest: signOutOnServer
+    not ok 4 - signOutOnServer
+      ---
+      duration_ms: 1.180819
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:82:11'
+      failureType: 'testCodeFailure'
+      error: |-
+        Expected values to be strictly equal:
+        + actual - expected
+
+        + 'confirmed'
+        - 'unconfirmed'
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected: 'unconfirmed'
+      actual: 'confirmed'
+      operator: 'strictEqual'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:85:12)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:82:3)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3)
+      ...
+    1..4
+not ok 1 - the rule that reads a sign-out answer
+  ---
+  duration_ms: 11.243056
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:49:1'
+  failureType: 'subtestsFailed'
+  error: '2 subtests failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# Subtest: AuthProvider: logout always clears this device, and says when the server did not confirm
+    # Subtest: revoked (200)
+    ok 1 - revoked (200)
+      ---
+      duration_ms: 303.037204
+      type: 'test'
+      ...
+    # Subtest: already revoked (200)
+    ok 2 - already revoked (200)
+      ---
+      duration_ms: 89.762936
+      type: 'test'
+      ...
+    # Subtest: LOGOUT_INCOMPLETE (503)
+    ok 3 - LOGOUT_INCOMPLETE (503)
+      ---
+      duration_ms: 38.644474
+      type: 'test'
+      ...
+    # Subtest: unsupported, tracking off (200)
+    ok 4 - unsupported, tracking off (200)
+      ---
+      duration_ms: 41.161072
+      type: 'test'
+      ...
+    # Subtest: Batch 2 tracking-off answer (200)
+    not ok 5 - Batch 2 tracking-off answer (200)
+      ---
+      duration_ms: 42.311844
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:13'
+      failureType: 'testCodeFailure'
+      error: |-
+        The input did not match the regular expression /server didn't confirm that this session ended/. Input:
+
+        ''
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected:
+      actual: ''
+      operator: 'match'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:228:19)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:5)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+      ...
+    # Subtest: bare success (200)
+    not ok 6 - bare success (200)
+      ---
+      duration_ms: 44.249618
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:13'
+      failureType: 'testCodeFailure'
+      error: |-
+        The input did not match the regular expression /server didn't confirm that this session ended/. Input:
+
+        ''
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected:
+      actual: ''
+      operator: 'match'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:228:19)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:5)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+      ...
+    # Subtest: token refused (401)
+    not ok 7 - token refused (401)
+      ---
+      duration_ms: 62.138803
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:13'
+      failureType: 'testCodeFailure'
+      error: |-
+        The input did not match the regular expression /server didn't confirm that this session ended/. Input:
+
+        ''
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected:
+      actual: ''
+      operator: 'match'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:228:19)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:5)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+      ...
+    # Subtest: banned (403)
+    not ok 8 - banned (403)
+      ---
+      duration_ms: 50.444196
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:13'
+      failureType: 'testCodeFailure'
+      error: |-
+        The input did not match the regular expression /server didn't confirm that this session ended/. Input:
+
+        ''
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected:
+      actual: ''
+      operator: 'match'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:228:19)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:5)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+      ...
+    # Subtest: no answer (network)
+    ok 9 - no answer (network)
+      ---
+      duration_ms: 35.703878
+      type: 'test'
+      ...
+    1..9
+not ok 2 - AuthProvider: logout always clears this device, and says when the server did not confirm
+  ---
+  duration_ms: 858.374093
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:219:1'
+  failureType: 'subtestsFailed'
+  error: '4 subtests failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# Subtest: AuthProvider counterfactual: the baseline logout never tells the person, whatever the server said
+ok 3 - AuthProvider counterfactual: the baseline logout never tells the person, whatever the server said
+  ---
+  duration_ms: 283.480619
+  type: 'test'
+  ...
+# Subtest: AuthProvider counterfactual: the Batch 2 rule hid the notice for answers that confirmed nothing
+ok 4 - AuthProvider counterfactual: the Batch 2 rule hid the notice for answers that confirmed nothing
+  ---
+  duration_ms: 205.99985
+  type: 'test'
+  ...
+1..4
+# tests 17
+# suites 0
+# pass 9
+# fail 8
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 3443.380259

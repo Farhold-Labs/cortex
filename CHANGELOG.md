@@ -150,6 +150,35 @@ The owner accepted Batch 1 on 2026-12-03 and authorised Batch 2: CORTEX-SEC-002,
 - **Security: signing other devices out ends their refresh tokens (found during batch 2).** "Logout all other devices" and revoking a single session revoked only access sessions, so those devices refreshed straight back in on their next request. Both now revoke the devices' refresh tokens too, in one transaction, and a single revoke closes that device's socket at once.
 - **Tests:** `tests/auth-session-integrity.test.cjs` (35 cases) and `tests/client-logout-result.test.cjs` (10). Synthetic accounts, disposable servers and injected database faults only. Every fix has a counterfactual that strips it from a copy of the server, or of `AuthProvider`, and shows the original defect.
 
+### Batch 2B (corrections after Codex's verification of Batch 2; still unreleased)
+Codex found Batch 2 not yet acceptable (`docs/audits/codex/BATCH-02-INDEPENDENT-VERIFICATION.md`). These are the owner-authorised corrections; details and evidence are in `docs/audits/claude/independent-review/12-BATCH-2B-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
+
+- **Security: production can't run on JSON storage or without session tracking (CORTEX-SEC-007, -002).**
+  - Batch 2 refused the JSON storage only when its opt-in flags were missing, so `NODE_ENV=production` with both flags still started on it.
+  - The weaker modes now need `NODE_ENV` to be exactly `development` or `test`. Anything else, including no `NODE_ENV`, gets the production rules: SQLite and session tracking are required.
+  - A value other than `true` or `false` for `USE_SQLITE`, `SESSION_TRACKING_ENABLED` or `ALLOW_INSECURE_JSON_STORAGE` is refused rather than guessed at.
+  - The rule is one module, `server/lib/storage-policy.js`. The new owner preflight, `tools/check-session-config.mjs`, applies the same rule to the same values and prints no configuration value.
+  - The boot logs one line with the effective result. **Deployment prerequisite:** every server must pass the preflight (`docs/DEPLOYMENT.md`, "Storage and session requirements").
+- **Security: logout says exactly what happened, and the client believes only that (CORTEX-SEC-003).**
+  - With session tracking off, logout answered `revoked: true` while the access token kept working.
+  - Every answer now carries `outcome`: `revoked`, `already_revoked` (established only when nothing in the login's lineage is still live), `unsupported` (with `revoked: false`), or `failed`.
+  - The client counted any 2xx, most 401s and a moderation 403 as a confirmed sign-out. It now needs `revoked: true` with an outcome of `revoked` or `already_revoked`, and shows the sign-in notice for everything else. It still always clears its own credentials, and it does not retry.
+- **Security: renewal and refresh can't outlive a revocation that lands while they wait (CORTEX-SEC-002, -004).**
+  - The legacy renewal awaited the home node, then issued a new token without looking again. A sign-out, Force Logout or ban made during the wait was outlived. A rotating refresh had the same gap for a ban.
+  - All three issuing paths (`/api/auth/renew`, `/api/auth/token/refresh`, `/api/auth/refresh`) now re-check the session, the account and its standing after their await, in one transaction with their writes.
+  - A renewed token keeps its predecessor's lineage. Before, it dropped its family, and the refresh token outlived the sign-out.
+  - A failed session write now fails the whole issue, with nothing written. Before, the refresh answered 200 with a token that didn't work.
+- **Security: Force Logout ends the person's logins.** It used to set their presence to offline and nothing else. It now revokes every access session and refresh token in one transaction, then closes every socket. A failure answers 503 with nothing changed, and only someone of lower rank can be forced out.
+- **Security: suspending, removing or restoring a federation node can't leave a login half-ended (CORTEX-SEC-004).**
+  - Ending the node's people's logins is now part of the same transaction as the change of status or the removal. If it fails, nothing changes and the admin gets 503.
+  - Restoring a node also ends any login its people still had, so a teardown that failed earlier can never be revived.
+  - A refused renewal or refresh ends all of a cross-port person's logins consistently.
+  - The seven-day offline grace is unchanged.
+- **Tests:** 42 new server cases and 7 new client cases, with 12 new counterfactuals restoring the Batch 2 text.
+  - The race tests hold the home node's answer until the revocation has completed.
+  - The raw TAP of the new tests run against Batch 2 is kept in `docs/audits/claude/independent-review/evidence/`: 65 tests, 36 fail, 25 of them behavioural.
+  - `npm test`: 1139/1139. Network-isolated Docker run: 1123 tests, 1114 pass, 9 environmental skips.
+
 ## [2.179.0] - 2026-12-02
 
 Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot; and a security update to the server's XML parser. No migration.
