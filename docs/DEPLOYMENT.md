@@ -467,16 +467,25 @@ user that runs Cortex, from the application directory:
 
 ```bash
 # 1. The rule the server applies, to the values it would see (.env plus this
-#    shell's environment). Prints the result and the names of failing
-#    settings, never a value. Exit 0 = PASS.
+#    shell's environment, loaded the way the server's dotenv/config loads them,
+#    including DOTENV_CONFIG_PATH and DOTENV_CONFIG_OVERRIDE). Prints the
+#    result and the names of failing settings, never a value. Exit 0 = PASS.
 node tools/check-session-config.mjs /opt/cortex/app/server
 
-# 2. Whether the process manager sets any of the variables itself (prints a
-#    count only). If this is not 0, open the file and check those lines by eye:
-#    they override .env, and step 1 does not see them.
+# 2. Whether the process manager sets any of the variables itself, or points
+#    dotenv elsewhere (prints a count only). If this is not 0, open the file
+#    and check those lines by eye: step 1 sees them only when run with the
+#    same environment and arguments.
 f=/opt/cortex/app/ecosystem.config.cjs
-if [ -f "$f" ]; then grep -c -E 'USE_SQLITE|SESSION_TRACKING_ENABLED|ALLOW_INSECURE_JSON_STORAGE|NODE_ENV' "$f"; else echo "no ecosystem file"; fi
+if [ -f "$f" ]; then grep -c -E 'USE_SQLITE|SESSION_TRACKING_ENABLED|ALLOW_INSECURE_JSON_STORAGE|NODE_ENV|DOTENV_CONFIG|dotenv_config' "$f"; else echo "no ecosystem file"; fi
 ```
+
+If the server is started with a custom settings file (`DOTENV_CONFIG_PATH`,
+`DOTENV_CONFIG_OVERRIDE`, or `dotenv_config_…=` arguments), run step 1 with
+the same: the variables in its environment, the arguments after the server
+directory (batch 2D). It then reads that file, from the server directory, as
+the server does, and says that a custom file was used without printing its
+path.
 
 Neither command prints secrets or other configuration. Do not paste
 `pm2 env`, `printenv` or the `.env` file anywhere to answer this question:

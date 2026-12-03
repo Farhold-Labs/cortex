@@ -169,14 +169,14 @@ if (!USE_SQLITE && SESSION_TRACKING_ENABLED) {
   },
   // The re-check after the await, removed from each issuing path.
   'renew issuance recheck': (s) => swap(s,
-    '        const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: currentFamilyId(req) });',
+    '        const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: claimed || stored });',
     '        const refusal = null;', 'renew recheck'),
   'refresh issuance recheck': (s) => swap(s,
     '      const refusal = authorisationAtIssuance({ userId: current.userId, familyId: current.familyId });',
     '      const refusal = null;', 'refresh recheck'),
   // Batch 2's renewal dropped the lineage: no `fam`, no family on either row.
   'renew lineage': (s) => swap(swap(s,
-    '        if (SESSION_TRACKING_ENABLED && db.setSessionFamily) db.setSessionFamily(hashToken(req.token), lineage);\n', '', 'renew lineage row'),
+    '        if (!lineage && SESSION_TRACKING_ENABLED && db.adoptSessionLineage) {', '        if (false) {', 'renew lineage row'),
     'jti: crypto.randomUUID(), fam: lineage, rep: hashToken(req.token) },',
     'jti: crypto.randomUUID(), rep: hashToken(req.token) },', 'renew lineage claim'),
   // Batch 2's createSession: a failed insert was logged and returned null.
@@ -201,6 +201,30 @@ if (!USE_SQLITE && SESSION_TRACKING_ENABLED) {
       + s.slice(resTo);
   },
 });
+
+// Batch 2D: Batch 2B/2C's renewal took the lineage from the request as it was
+// before the home-node await, and ignored a lineage written meanwhile.
+STRIP['2C renewal lineage snapshot'] = (s) => swap(s,
+  `        const tokenHash = hashToken(req.token);
+        const claimed = typeof req.user?.fam === 'string' ? req.user.fam : null;
+        const stored = !claimed && SESSION_TRACKING_ENABLED ? (db.getSessionByTokenHash(tokenHash)?.familyId || null) : null;
+        const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: claimed || stored });
+        if (refusal) return { refuse: refusal };
+        let lineage = claimed || stored;
+        if (!lineage && SESSION_TRACKING_ENABLED && db.adoptSessionLineage) {
+          lineage = db.adoptSessionLineage(tokenHash, \`lin-\${crypto.randomUUID()}\`);
+          // The row was just found valid in this transaction; a lineage that
+          // can't be read back is a storage failure, so issue nothing.
+          if (!lineage) throw new Error('the session lineage could not be recorded');
+        }
+        // Tracking off (development only): no rows, nothing to share.
+        if (!lineage) lineage = \`lin-\${crypto.randomUUID()}\`;
+`,
+  `        const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: currentFamilyId(req) });
+        if (refusal) return { refuse: refusal };
+        const lineage = currentFamilyId(req) || \`lin-\${crypto.randomUUID()}\`;
+        if (SESSION_TRACKING_ENABLED && db.setSessionFamily) db.setSessionFamily(hashToken(req.token), lineage);
+`, '2C renewal lineage snapshot');
 
 // Batch 2C (CORTEX-SEC-010).
 STRIP['sign-in issuance status check'] = (s) => swap(s,
@@ -969,6 +993,13 @@ async function homeGate(t) {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(answer));
       }
+    },
+    /** Answer only the oldest held question (batch 2D). */
+    releaseOne(status = 200, answer = { valid: true }) {
+      const res = held.shift();
+      assert.ok(res, 'no question is being held');
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(answer));
     },
   };
 }
@@ -1803,3 +1834,198 @@ for (const how of Object.keys(MODERATE)) {
     assert.equal(liveRefresh(s, 'guest'), 0);
   });
 }
+
+// ===========================================================================
+// Batch 2D — 1. Two concurrent legacy renewals of one login (Codex, BATCH-02BC)
+
+const famOf = (token) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).fam;
+
+/**
+ * Codex's scenario: one family-less legacy token, renewed twice at once. Both
+ * renewals wait on the home node, so both saw "no lineage" before their wait.
+ * The first is answered and commits; only then is the second answered.
+ * A second legacy login of the same person is an unrelated device.
+ */
+async function twoRenewalsOfOneLogin(t, strip = []) {
+  const gate = await homeGate(t);
+  const s = await startServer(t, { strip, homeUrl: gate.url, env: { SOCKET_REVALIDATE_MS: '600000' } });
+  const original = await legacyLogin(s, 'guest');
+  const unrelated = await legacyLogin(s, 'guest');
+  assert.equal(s.sideAll("SELECT COUNT(*) AS n FROM user_sessions WHERE user_id = 'guest' AND family_id IS NOT NULL")[0].n, 0,
+    'precondition: neither login has a lineage yet');
+  staleGuest(s);
+  const a = s.api('POST', '/api/auth/renew', { token: original }).then(r => ['a', r]);
+  const b = s.api('POST', '/api/auth/renew', { token: original }).then(r => ['b', r]);
+  await gate.arrived(2);                      // both are waiting
+  gate.releaseOne();
+  const [firstName, first] = await Promise.race([a, b]);   // the first commits
+  gate.releaseOne();
+  const [, second] = await (firstName === 'a' ? b : a);    // then the second resumes
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  return { s, original, unrelated, first: first.body.token, second: second.body.token };
+}
+
+test('2D: two concurrent renewals of one login stay one login, and signing out ends both replacements', T, async (t) => {
+  const { s, original, unrelated, first, second } = await twoRenewalsOfOneLogin(t);
+  const out = await s.api('POST', '/api/auth/logout', { token: original });
+  assert.equal(out.status, 200, JSON.stringify(out.body));
+  assert.equal(out.body.revoked, true);
+  for (const [name, token] of [['the original', original], ['the first replacement', first], ['the second replacement', second]]) {
+    assert.equal((await s.api('GET', '/api/waves', { token })).status, 401, `${name} is refused after the sign-out`);
+    assert.equal((await s.connect(token)).admitted, false, `${name} cannot open a socket`);
+    assert.notEqual((await s.api('POST', '/api/auth/renew', { token })).status, 200, `${name} cannot be renewed`);
+  }
+  // One lineage, on every row.
+  assert.equal(famOf(first), famOf(second), 'both replacements carry the same lineage');
+  const lineages = s.sideAll("SELECT DISTINCT family_id AS f FROM user_sessions WHERE user_id = 'guest' AND family_id IS NOT NULL");
+  assert.deepEqual(lineages.map(r => r.f), [famOf(first)], 'the original row and both replacements share it');
+  // Signing out with a replacement now confirms the whole login is gone.
+  const again = await s.api('POST', '/api/auth/logout', { token: second });
+  assert.equal(again.body.outcome, 'already_revoked', JSON.stringify(again.body));
+  // The other device is untouched.
+  assert.equal((await s.api('GET', '/api/waves', { token: unrelated })).status, 200);
+  assert.equal((await s.connect(unrelated)).admitted, true);
+});
+
+test('2D counterfactual: with 2C\'s lineage snapshot, the second replacement outlives a successful sign-out', T, async (t) => {
+  const { s, original, first, second } = await twoRenewalsOfOneLogin(t, ['2C renewal lineage snapshot']);
+  assert.notEqual(famOf(first), famOf(second), 'two lineages for one login');
+  const out = await s.api('POST', '/api/auth/logout', { token: original });
+  assert.equal(out.status, 200);
+  assert.equal(out.body.revoked, true, 'the sign-out is reported as complete');
+  assert.equal((await s.api('GET', '/api/waves', { token: first })).status, 401, 'the first replacement is ended');
+  assert.equal((await s.api('GET', '/api/waves', { token: second })).status, 200, 'the second still works');
+  assert.equal((await s.connect(second)).admitted, true, 'and opens a socket');
+});
+
+test('2D: a renewal racing a renewal of its own replacement stays in the same lineage', T, async (t) => {
+  // The replacement carries the lineage in its claim; the original's row holds
+  // it. Renewing both at once must not fork it either.
+  const gate = await homeGate(t);
+  const s = await startServer(t, { homeUrl: gate.url });
+  const original = await legacyLogin(s, 'guest');
+  staleGuest(s);
+  const p1 = s.api('POST', '/api/auth/renew', { token: original });
+  await gate.arrived(1);
+  gate.release();
+  const r1 = (await p1).body.token;
+  staleGuest(s);
+  const p2 = s.api('POST', '/api/auth/renew', { token: original });
+  const p3 = s.api('POST', '/api/auth/renew', { token: r1 });
+  await gate.arrived(3);
+  gate.release();
+  const [res2, res3] = await Promise.all([p2, p3]);
+  // Presenting r1 retires the original (its `rep`, v2.146.1), so the original's
+  // own renewal may be refused; whatever is issued must share the lineage.
+  assert.equal(res3.status, 200, JSON.stringify(res3.body));
+  assert.ok(res2.status === 200 || res2.status === 401, `original renewed or retired: ${res2.status}`);
+  const issued = [r1, res3.body.token, ...(res2.status === 200 ? [res2.body.token] : [])];
+  assert.equal(new Set(issued.map(famOf)).size, 1, 'one lineage');
+  assert.equal((await s.api('POST', '/api/auth/logout', { token: res3.body.token })).body.revoked, true);
+  for (const token of [original, ...issued]) assert.equal((await s.api('GET', '/api/waves', { token })).status, 401);
+});
+
+// ===========================================================================
+// Batch 2D — 2. The preflight loads settings exactly as the server does
+
+/**
+ * One synthetic configuration, judged three ways: by the preflight, by a
+ * reference that is the server's own loader (`import 'dotenv/config'` run in
+ * the server directory, then the shared policy), and optionally by the
+ * preflight from an earlier commit.
+ */
+function preflightCase(t, { dotenv = null, files = {}, env = {}, args = [] }) {
+  const { spawnSync } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-preflight-2d-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const serverDir = path.join(dir, 'server');
+  fs.mkdirSync(serverDir);
+  if (dotenv !== null) fs.writeFileSync(path.join(serverDir, '.env'), dotenv);
+  for (const [name, body] of Object.entries(files)) {
+    const f = path.isAbsolute(name) ? name : path.join(dir, name.replace('<dir>/', ''));
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, body);
+  }
+  const resolved = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replace('<dir>', dir)]));
+  const argv = args.map(a => a.replace('<dir>', dir));
+  const childEnv = { PATH: process.env.PATH, ...resolved };
+  const run = (tool) => {
+    const r = spawnSync(process.execPath, [tool, serverDir, ...argv], { env: childEnv, encoding: 'utf8', timeout: 20000 });
+    return { code: r.status, out: r.stdout + r.stderr };
+  };
+  const reference = () => {
+    const src = `import { createRequire } from 'node:module';
+      createRequire(${JSON.stringify(path.join(root, 'server/package.json'))})('dotenv/config');
+      const { evaluateStoragePolicy, meetsProductionRequirements } = await import(${JSON.stringify(new URL('file://' + path.join(root, 'server/lib/storage-policy.js')).href)});
+      process.exitCode = meetsProductionRequirements(evaluateStoragePolicy(process.env)) ? 0 : 1;`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', src, ...argv], { cwd: serverDir, env: childEnv, encoding: 'utf8', timeout: 20000 });
+    return { code: r.status, out: r.stdout + r.stderr };
+  };
+  return { dir, serverDir, run, reference, current: () => run(path.join(root, 'tools/check-session-config.mjs')) };
+}
+
+const DECOY = 'JWT_SECRET=SYNTHETIC-DECOY-SECRET-0000\n';
+const GOOD = `${DECOY}NODE_ENV=production\nUSE_SQLITE=true\n`;
+const JSON_PROD = `${DECOY}NODE_ENV=production\nUSE_SQLITE=false\n`;
+
+const PREFLIGHT_CASES = {
+  'Codex counterexample: DOTENV_CONFIG_PATH names a JSON-storage file; server/.env is fine':
+    { dotenv: GOOD, files: { 'alt/custom.env': JSON_PROD }, env: { DOTENV_CONFIG_PATH: '<dir>/alt/custom.env' }, expect: 1 },
+  'DOTENV_CONFIG_PATH names a good file; server/.env would fail':
+    { dotenv: JSON_PROD, files: { 'alt/custom.env': GOOD }, env: { DOTENV_CONFIG_PATH: '<dir>/alt/custom.env' }, expect: 0 },
+  'a relative DOTENV_CONFIG_PATH is taken from the server directory':
+    { dotenv: GOOD, files: { 'server/conf/prod.env': JSON_PROD }, env: { DOTENV_CONFIG_PATH: 'conf/prod.env' }, expect: 1 },
+  'DOTENV_CONFIG_OVERRIDE lets the file win over a good inherited value':
+    { dotenv: `${DECOY}NODE_ENV=production\nSESSION_TRACKING_ENABLED=false\nUSE_SQLITE=true\n`,
+      env: { SESSION_TRACKING_ENABLED: 'true', DOTENV_CONFIG_OVERRIDE: 'true' }, expect: 1 },
+  'without override, the inherited value still wins (unchanged)':
+    { dotenv: `${DECOY}NODE_ENV=production\nSESSION_TRACKING_ENABLED=false\nUSE_SQLITE=true\n`,
+      env: { SESSION_TRACKING_ENABLED: 'true' }, expect: 0 },
+  'a dotenv_config_path= argument, as the server would be given it':
+    { dotenv: GOOD, files: { 'alt/arg.env': JSON_PROD }, args: ['dotenv_config_path=<dir>/alt/arg.env'], expect: 1 },
+  'a missing custom file: only inherited variables, as at boot':
+    { dotenv: GOOD, env: { DOTENV_CONFIG_PATH: '<dir>/nowhere.env', NODE_ENV: 'production' }, expect: 1 },
+  'the ordinary case: server/.env, no loader options':
+    { dotenv: GOOD, expect: 0 },
+};
+
+test('2D: the preflight agrees with the server\'s own loader in every case, and prints no value or path', T, async (t) => {
+  for (const [name, c] of Object.entries(PREFLIGHT_CASES)) {
+    const k = preflightCase(t, c);
+    const ref = k.reference();
+    const pre = k.current();
+    assert.equal(ref.code, c.expect, `${name}: reference ${ref.out}`);
+    assert.equal(pre.code, ref.code, `${name}: the preflight disagrees with the server's loader:\n${pre.out}`);
+    assert.match(pre.out, c.expect === 0 ? /RESULT: PASS/ : /RESULT: FAIL/, name);
+    assert.ok(!/SYNTHETIC/.test(pre.out), `${name}: no configuration value is printed`);
+    assert.ok(!pre.out.includes(k.dir), `${name}: no file path is printed`);
+  }
+});
+
+test('2D: under the Codex counterexample the server itself refuses to start, as the preflight now says', T, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-preflight-2d-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'custom.env'), JSON_PROD);
+  const r = await startServer(t, { sqlite: false, nodeEnv: null, expectExit: true, env: { DOTENV_CONFIG_PATH: path.join(dir, 'custom.env') } });
+  assert.equal(r.code, 1);
+  assert.match(r.output, /USE_SQLITE is not "true", and this is not a development or test server/);
+  assert.deepEqual(r.dataFiles, [], 'before creating any data');
+});
+
+test('2D counterfactual: the 2C preflight passes the Codex counterexample that the server refuses', T, async (t) => {
+  const { execFileSync } = require('node:child_process');
+  const c = PREFLIGHT_CASES['Codex counterexample: DOTENV_CONFIG_PATH names a JSON-storage file; server/.env is fine'];
+  const k = preflightCase(t, c);
+  // The tool as it was at ebe5eac, beside a link to this repository's server/.
+  const old = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-preflight-old-'));
+  t.after(() => fs.rmSync(old, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(old, 'tools'));
+  fs.symlinkSync(path.join(root, 'server'), path.join(old, 'server'), 'dir');
+  fs.writeFileSync(path.join(old, 'tools/check.mjs'),
+    execFileSync('git', ['show', 'ebe5eacd36a32620f695d60f65476d6366fefbe9:tools/check-session-config.mjs'], { cwd: root, encoding: 'utf8' }));
+  const before = k.run(path.join(old, 'tools/check.mjs'));
+  assert.equal(before.code, 0, 'the 2C preflight reported PASS');
+  assert.match(before.out, /RESULT: PASS/);
+  assert.equal(k.reference().code, 1, 'while the server\'s own loading fails the policy');
+});

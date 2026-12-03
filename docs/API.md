@@ -70,7 +70,7 @@ Authorization: Bearer <your-jwt-token>
 ### Token Lifecycle
 
 - **Expiration:** Configurable per login — `24h`, `7d` (default), `30d`, or session-only (client uses `24h` TTL, stores token in `sessionStorage` only)
-- **Silent renewal:** `POST /api/auth/renew` — no password required; used automatically by the client when a session is approaching expiry and the user is active. Since batch 2B the session, account and standing are checked again at the moment of issue (after the home-node check for people from other servers), and the new token keeps its predecessor's lineage (`fam`), so signing out or revoking either one reaches both
+- **Silent renewal:** `POST /api/auth/renew` — no password required; used automatically by the client when a session is approaching expiry and the user is active. Since batch 2B the session, account and standing are checked again at the moment of issue (after the home-node check for people from other servers), and the new token keeps its predecessor's lineage (`fam`), so signing out or revoking either one reaches both. Since batch 2D the lineage is read from the session row inside the issuing transaction, so two renewals of the same token at once share one lineage and a sign-out ends both replacements
 - **Grace-period re-auth:** `POST /api/auth/reauth` — accepts expired tokens within a 1-hour window; requires password; used for the re-auth overlay instead of a full logout
 - **Logout:** `POST /api/auth/logout` — revokes this login server-side (its access session, the other access sessions of its refresh family or renewal lineage, and the family's refresh tokens, in one transaction), closes this login's sockets only, and updates user status to offline. Every answer from the route carries `outcome` (batch 2B):
   - `200 { success: true, revoked: true, outcome: "revoked", access: "revoked", refresh: "revoked" | "none", sessionTracking: true }`: revoked now.
@@ -381,6 +381,8 @@ token that did not work).
 #### POST /api/auth/refresh
 
 Refresh the current session by issuing a new JWT token. Requires a valid (non-expired) token and the user's password. Creates a new session; the old one is retired when the new token is first used (v2.146.1), not before. Rate-limited.
+
+**Boundary (batch 2D):** because the password is proven again, this issues a new login (a new refresh family when `supportsRefresh` is set), not a renewal in the old login's lineage. Signing out with the old token before the new one is first used ends the old login only; the new login is ended by signing out with it, by "Logout all other devices", or by an account-wide revocation (Force Logout, ban or disable). The same-login guarantee of `/api/auth/renew` does not extend to it.
 
 **Authentication:** Required (token must not be expired)
 

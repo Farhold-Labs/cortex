@@ -150,6 +150,20 @@ The owner accepted Batch 1 on 2026-12-03 and authorised Batch 2: CORTEX-SEC-002,
 - **Security: signing other devices out ends their refresh tokens (found during batch 2).** "Logout all other devices" and revoking a single session revoked only access sessions, so those devices refreshed straight back in on their next request. Both now revoke the devices' refresh tokens too, in one transaction, and a single revoke closes that device's socket at once.
 - **Tests:** `tests/auth-session-integrity.test.cjs` (35 cases) and `tests/client-logout-result.test.cjs` (10). Synthetic accounts, disposable servers and injected database faults only. Every fix has a counterfactual that strips it from a copy of the server, or of `AuthProvider`, and shows the original defect.
 
+### Batch 2D (renewal lineage and preflight parity; still unreleased)
+Codex's verification of 2B and 2C (`docs/audits/codex/BATCH-02BC-INDEPENDENT-VERIFICATION.md`, at `ebe5eac`) found one blocker and one deployment qualification. The owner authorised exactly those two corrections. Details: `docs/audits/claude/independent-review/14-BATCH-2D-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
+
+- **Security: two renewals of one login can't split it in two (CORTEX-SEC-003, -002).**
+  - The legacy renewal chose the new token's lineage from what the request carried before its home-node await.
+  - Two renewals of one family-less token both saw "none". The first gave the session row a lineage. The second ignored that and minted its token under another one, so a sign-out reported as complete left that token working.
+  - The lineage is now read from the session row inside the issuing transaction, assigned only if it has none, and read back. Both replacements share it, and a sign-out ends both.
+  - Proven with both renewals held at the home node and answered one after the other. On `ebe5eac` the second replacement still worked after the sign-out.
+  - The password-based `/api/auth/refresh` is documented as a new login, not a renewal (`docs/API.md`).
+- **Deployment: the preflight reads settings exactly as the server does (CORTEX-SEC-007).**
+  - `tools/check-session-config.mjs` always read `server/.env`. The server's `import 'dotenv/config'` honours `DOTENV_CONFIG_PATH`, `DOTENV_CONFIG_OVERRIDE` and the other loader options, so a custom settings file could fail at boot while the preflight said PASS (Codex's counterexample).
+  - The preflight now builds dotenv's options the way `dotenv/config` does: from the environment, then from `dotenv_config_…=` arguments. It applies them from the server directory, and says when a custom file was used, without printing its path.
+  - Tested for agreement with the server's own loader in eight cases. Server startup was already fail-closed and is unchanged.
+
 ### Batch 2C (SEC-010: account bans end every login; still unreleased)
 The owner authorised CORTEX-SEC-010 into Batch 2 with an account lifecycle policy (2026-12-03). Details and evidence: `docs/audits/claude/independent-review/13-BATCH-2C-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
 

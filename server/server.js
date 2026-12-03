@@ -6750,13 +6750,30 @@ app.post('/api/auth/renew', loginLimiter, authenticateToken, async (req, res) =>
     // renewed token escaped its family's revocation), or for a family-less
     // legacy token a lineage both session rows carry, so signing out or
     // revoking either one reaches the other.
+    //
+    // Batch 2D. The lineage is read from the session row here, inside the
+    // transaction, never from what the request carried before the await
+    // (req.sessionFamilyId): two renewals of one family-less token both saw
+    // "none" before their wait, the first gave the row a lineage, and the
+    // second minted a token under a second one that the sign-out never
+    // reached. A token's own `fam` claim is fixed when signed, so it stands.
     let issued;
     try {
       issued = atomically(() => {
-        const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: currentFamilyId(req) });
+        const tokenHash = hashToken(req.token);
+        const claimed = typeof req.user?.fam === 'string' ? req.user.fam : null;
+        const stored = !claimed && SESSION_TRACKING_ENABLED ? (db.getSessionByTokenHash(tokenHash)?.familyId || null) : null;
+        const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: claimed || stored });
         if (refusal) return { refuse: refusal };
-        const lineage = currentFamilyId(req) || `lin-${crypto.randomUUID()}`;
-        if (SESSION_TRACKING_ENABLED && db.setSessionFamily) db.setSessionFamily(hashToken(req.token), lineage);
+        let lineage = claimed || stored;
+        if (!lineage && SESSION_TRACKING_ENABLED && db.adoptSessionLineage) {
+          lineage = db.adoptSessionLineage(tokenHash, `lin-${crypto.randomUUID()}`);
+          // The row was just found valid in this transaction; a lineage that
+          // can't be read back is a storage failure, so issue nothing.
+          if (!lineage) throw new Error('the session lineage could not be recorded');
+        }
+        // Tracking off (development only): no rows, nothing to share.
+        if (!lineage) lineage = `lin-${crypto.randomUUID()}`;
         const token = jwt.sign(
           { userId: req.user.userId, handle: req.user.handle, jti: crypto.randomUUID(), fam: lineage, rep: hashToken(req.token) },
           JWT_SECRET,

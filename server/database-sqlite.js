@@ -12577,6 +12577,22 @@ export class DatabaseSQLite {
     ).run(familyId, tokenHash).changes;
   }
 
+  /**
+   * The lineage an access session belongs to, as stored (batch 2D). Gives the
+   * session `proposed` only if it has none yet, then returns whatever the row
+   * now holds: the value a concurrent renewal already wrote, if one did. Call
+   * inside the issuing transaction and mint only against the returned value,
+   * so two renewals of one login can never start two lineages. Null when the
+   * session row does not exist.
+   */
+  adoptSessionLineage(tokenHash, proposed) {
+    this.db.prepare(
+      'UPDATE user_sessions SET family_id = ? WHERE token_hash = ? AND family_id IS NULL'
+    ).run(proposed, tokenHash);
+    const row = this.db.prepare('SELECT family_id FROM user_sessions WHERE token_hash = ?').get(tokenHash);
+    return row?.family_id || null;
+  }
+
   // Cleanup expired and old revoked sessions
   cleanupExpiredSessions() {
     // Delete sessions that are either:
