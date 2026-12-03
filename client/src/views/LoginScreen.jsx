@@ -85,7 +85,7 @@ const CrossPortLoginSection = () => {
 };
 
 const LoginScreen = ({ onAbout }) => {
-  const { login, completeMfaLogin, register } = useAuth();
+  const { login, completeMfaLogin, register, logoutNotice, dismissLogoutNotice } = useAuth();
   const [isRegistering, setIsRegistering] = useState(false);
   // Invite links (v2.67.0): ?invite=<token> lands here. Validated up front so a bad or
   // spent link says so immediately instead of after the form is filled in.
@@ -681,6 +681,15 @@ const LoginScreen = ({ onAbout }) => {
           {inviteError && (
             <div style={{ color: 'var(--accent-orange)', fontSize: '0.85rem', marginBottom: '16px', padding: '10px', background: 'var(--accent-orange)10', border: '1px solid var(--accent-orange)30' }}>
               {inviteError}
+            </div>
+          )}
+          {/* The last sign-out wasn't confirmed by the server (CORTEX-SEC-003). */}
+          {logoutNotice && (
+            <div role="status" data-testid="logout-notice" style={{ color: 'var(--accent-orange)', fontSize: '0.85rem', marginBottom: '16px', padding: '10px', background: 'var(--accent-orange)10', border: '1px solid var(--accent-orange)30' }}>
+              {logoutNotice}
+              <button type="button" onClick={dismissLogoutNotice} aria-label="Dismiss" style={{
+                marginLeft: '8px', background: 'transparent', border: 'none', color: 'var(--accent-orange)', cursor: 'pointer', fontFamily: 'monospace',
+              }}>✕</button>
             </div>
           )}
           {error && <div style={{ color: 'var(--accent-orange)', fontSize: '0.85rem', marginBottom: '16px', padding: '10px', background: 'var(--accent-orange)10', border: '1px solid var(--accent-orange)30' }}>{error}</div>}

@@ -6,6 +6,7 @@ import { unsubscribeFromPush } from '../utils/pwa.js';
 // Every path that ends a session also drops the cached wave list (v2.106.0):
 // it is shown before the network answers, so it must never outlive its owner.
 import { clearAllCache } from '../utils/waveCache.js';
+import { signOutOnServer, LOGOUT_UNCONFIRMED_NOTICE } from '../utils/logoutResult.js';
 import { AuthContext } from '../hooks/useAPI.js';
 import { LoadingSpinner } from '../components/ui/SimpleComponents.jsx';
 
@@ -428,6 +429,12 @@ function AuthProvider({ children }) {
   const logoutTokenRef = useRef(token);
   useEffect(() => { logoutTokenRef.current = token; }, [token]);
 
+  // Shown on the sign-in screen when the last sign-out wasn't confirmed by the
+  // server (CORTEX-SEC-003); cleared by signing in again or dismissing it.
+  const [logoutNotice, setLogoutNotice] = useState(null);
+  const dismissLogoutNotice = useCallback(() => setLogoutNotice(null), []);
+  useEffect(() => { if (token) setLogoutNotice(null); }, [token]);
+
   const logout = useCallback(async () => {
     const token = logoutTokenRef.current;
     // Clean up push subscription before revoking token
@@ -440,17 +447,12 @@ function AuthProvider({ children }) {
         console.error('[Logout] Push cleanup error:', err);
       }
     }
-    // Revoke session on server
-    if (token) {
-      try {
-        await fetch(`${API_URL}/auth/logout`, {
-          method: 'POST',
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-      } catch (err) {
-        console.error('Logout API error:', err);
-      }
-    }
+    // Revoke session on server. The answer is read (CORTEX-SEC-003): this
+    // device is signed out whatever it says, but the person is told when the
+    // server did not confirm that the session ended.
+    const remote = await signOutOnServer(fetch, `${API_URL}/auth/logout`, token);
+    if (remote === 'unconfirmed') console.error('[Logout] The server did not confirm the sign-out');
+    setLogoutNotice(remote === 'unconfirmed' ? LOGOUT_UNCONFIRMED_NOTICE : null);
     // Clear password and local storage
     pendingPasswordRef.current = null;
     storage.removeToken(); storage.removeUser(); clearAllCache(); storage.removeSessionStart(); storage.removeRefreshToken(); storage.removeSessionExpiresAt();
@@ -549,12 +551,14 @@ function AuthProvider({ children }) {
     user, token, login, completeMfaLogin, register, logout, updateUser,
     getPendingPassword, clearPendingPassword,
     sessionExpiring, sessionExpired, isAutoRenewing,
-    sessionExpiresAt, refreshSession, reauth, dismissSessionWarning, triggerSessionExpiry
+    sessionExpiresAt, refreshSession, reauth, dismissSessionWarning, triggerSessionExpiry,
+    logoutNotice, dismissLogoutNotice
   }), [
     user, token, login, completeMfaLogin, register, logout, updateUser,
     getPendingPassword, clearPendingPassword,
     sessionExpiring, sessionExpired, isAutoRenewing,
-    sessionExpiresAt, refreshSession, reauth, dismissSessionWarning, triggerSessionExpiry
+    sessionExpiresAt, refreshSession, reauth, dismissSessionWarning, triggerSessionExpiry,
+    logoutNotice, dismissLogoutNotice
   ]);
 
   // Note: this early return sits *after* every hook above, which is required —
