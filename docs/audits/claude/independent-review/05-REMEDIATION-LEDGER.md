@@ -1,6 +1,6 @@
 # 05 — Remediation ledger
 
-**The single inventory** of the 12 Codex findings and the 7 additional observations from `00-AUDIT-RESPONSE.md`, as of 2026-12-02. Updated the same day for batch 1B, after Codex's independent verification of batch 1 (`docs/audits/codex/BATCH-01-INDEPENDENT-VERIFICATION.md`), for batch 1C, after Codex's verification of 1B (`docs/audits/codex/BATCH-01B-INDEPENDENT-VERIFICATION.md`), and on 2026-12-03 for batch 1D, after Codex's verification of 1C (`docs/audits/codex/BATCH-01C-INDEPENDENT-VERIFICATION.md`). It carries the owner's decisions of the same date. **Update this file as work lands. The audit reports themselves stay unchanged.**
+**The single inventory** of the 12 Codex findings and the 7 additional observations from `00-AUDIT-RESPONSE.md`, as of 2026-12-02. Updated the same day for batch 1B, after Codex's independent verification of batch 1 (`docs/audits/codex/BATCH-01-INDEPENDENT-VERIFICATION.md`), for batch 1C, after Codex's verification of 1B (`docs/audits/codex/BATCH-01B-INDEPENDENT-VERIFICATION.md`), and on 2026-12-03 for batch 1D, after Codex's verification of 1C (`docs/audits/codex/BATCH-01C-INDEPENDENT-VERIFICATION.md`). Updated again on 2026-12-03 for the owner's acceptance of Batch 1, after Codex's verification of 1D (`docs/audits/codex/BATCH-01D-INDEPENDENT-VERIFICATION.md`), and for Batch 2. It carries the owner's decisions of the same date. **Update this file as work lands. The audit reports themselves stay unchanged.**
 
 **Attribution.** The five files directly under `docs/audits/claude/` (not this folder) were written by **Codex**, after the review prompt went to the wrong agent. They are not Claude's response. Claude's response is this folder, `docs/audits/claude/independent-review/`.
 
@@ -33,6 +33,8 @@ The 7 additional observations (A-01 to A-07) resolve to **5 distinct defects** w
 - **Corrected in 1C, awaiting verification**: Claude's corrections after Codex's verification of 1B. Not independently verified.
 - **Corrected in 1D, awaiting verification**: Claude's correction after Codex's verification of 1C. Not independently verified.
 - **Verified (Codex)**: accepted by Codex's independent verification.
+- **Accepted (owner)**: accepted by the owner, with the qualifications recorded under "Batch 1 acceptance".
+- **Implemented in Batch 2, awaiting verification**: Claude's Batch 2 implementation. Not independently verified.
 
 | ID | Title | Severity | Evidence (detail in 01) | Qualifications | Owner decision | Batch | Regression tests | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -48,11 +50,27 @@ The 7 additional observations (A-01 to A-07) resolve to **5 distinct defects** w
 | CORTEX-QUAL-001 | Two server sanitizer copies diverge | Informational | `server.js:1136`, `database-sqlite.js:284` | Concrete consequence: `img` style survives on SQLite. See SEC-008. | Batch 5 | 5 | Policy matrix covering each entry point | Open |
 | CORTEX-QUAL-002 | Duplicate `transition` key; swipe doesn't settle | Low | `Message.jsx:277,306` | — | Fix now | **1** | `tests/client-source-warnings.test.cjs` (with counterfactual) | **Verified (Codex) with qualifications** on 1B: headless Chrome A/B accepted; reduced motion, a real device and the post-threshold action not established (owner phone check) |
 | CORTEX-AI-001 | Startup instruction size | Informational | CLAUDE.md 52 KB, MEMORY.md 15.5 KB | The saving is about 4–5k tokens, not 8k; mandatory rules exist only in personal memory | Batch 7, not authorised | 7 | Rule-retention probe, `/context` before and after (plan in 03) | Open |
-| **CORTEX-SEC-006** | General session tokens in media URLs, so in nginx access and error logs | Medium | `media-proxy.js:130`, `JellyfinEmbed.jsx:47,55`, `PlexEmbed.jsx:52`, `nativeDownload.js`; `landing/nginx.conf` has no log format | **Production exposure UNVERIFIED** (no servers inspected) | Investigate now; scoped media tokens later | **1** (assessment), 1B, 1C and 1D (procedure), 4 (fix) | Batch 4: media routes refuse a general session token in the URL; scoped token expires and fits one resource only. `tests/nginx-exposure-check.test.cjs`: 1B 19 cases; 1C 27 (PM2 and nginx corrupt, truncated and format-damaged archives, completeness verdict, counterfactual against 06A); 1D 43 (Codex's damaged-magic archive, trailing garbage, gzip without a `.gz` name, other compression formats, intact and plain logs still read; counterfactual against 06B) | Application finding: **not corrected** (as planned; batch 4). Codex on 1B: procedure **partially corrected** (a corrupt PM2 archive read as zero). Procedure corrected in 1C (06B; 06A kept as the record). Codex on 1C: procedure **not yet acceptable** (06B's `gzip -cdf` read a `.gz` with damaged magic bytes as text and said COMPLETE). **Procedure corrected in 1D** (06C: one reader per file, strict `gzip -cd`, no fallback to text; 06, 06A and 06B kept as the record), awaiting verification; owner checks not yet run |
+| **CORTEX-SEC-006** | General session tokens in media URLs, so in nginx access and error logs | Medium | `media-proxy.js:130`, `JellyfinEmbed.jsx:47,55`, `PlexEmbed.jsx:52`, `nativeDownload.js`; `landing/nginx.conf` has no log format | **Production exposure UNVERIFIED** (no servers inspected) | Investigate now; scoped media tokens later | **1** (assessment), 1B, 1C and 1D (procedure), 4 (fix) | Batch 4: media routes refuse a general session token in the URL; scoped token expires and fits one resource only. `tests/nginx-exposure-check.test.cjs`: 1B 19 cases; 1C 27 (PM2 and nginx corrupt, truncated and format-damaged archives, completeness verdict, counterfactual against 06A); 1D 43 (Codex's damaged-magic archive, trailing garbage, gzip without a `.gz` name, other compression formats, intact and plain logs still read; counterfactual against 06B) | Application finding: **not corrected** (as planned; batch 4). Codex on 1B: procedure **partially corrected** (a corrupt PM2 archive read as zero). Procedure corrected in 1C (06B; 06A kept as the record). Codex on 1C: procedure **not yet acceptable** (06B's `gzip -cdf` read a `.gz` with damaged magic bytes as text and said COMPLETE). Procedure corrected in 1D (06C: one reader per file, strict `gzip -cd`, no fallback to text; 06, 06A and 06B kept as the record). Codex on 1D: procedure **Verified (Codex)**, acceptable. **Accepted (owner)** with Batch 1. Owner checks with 06C not yet run (a Batch 1 qualification) |
 | **CORTEX-SEC-007** | The JSON backend silently disables revocation, logout and the ban check | Medium (when configured that way) | `server.js:2370, 4861`; `.env.example:32`; 146 `if (db.x)` guards | Production believed SQLite, not verified | Batch 2: must not silently enter that mode | 2 | Boot with the JSON backend and tracking on: refuses (or explicit, logged opt-out) | Open |
 | **CORTEX-SEC-008** | Arbitrary inline style in rendered messages (UI overlay) | Low | `client/src/utils/html.js` (DOMPurify keeps `style`, checked under jsdom); `markdown.js` doesn't escape; encrypted pings skip the server allow-list | Browser effect unverified | Security hardening; browser verification and a written policy | 5 | Browser test: no message content can be placed outside its row; legitimate formatting kept | Open |
 | **CORTEX-FED-002** | Federated relays are fire-and-forget | Low | `server.js:21263–21270` | — | Batch 3 | 3 | Failed relay is queued and delivered on retry | Open |
 | **CORTEX-ARCH-002** | Deprecated `/api/messages*` routes past Sunset (2026-03-01) | Informational | `server.js:29101–29108` | Unknown whether anything calls them; step 7 of 06 counts calls | Investigate; don't remove without compatibility evidence and approval | 6 (investigation) | — | Open |
+
+## Batch 1 acceptance
+
+**Batch 1 is accepted by the owner (2026-12-03), with its documented qualifications**, at commit `6ebf8f8c7450b18c770d4fcece8fac501de776f8` on `fix/audit-batch-1`. The final independent verification is `docs/audits/codex/BATCH-01D-INDEPENDENT-VERIFICATION.md`.
+
+Covered: SUP-001, SEC-001, QUAL-002, QA-001 and the SEC-006 assessment procedure (batches 1, 1B, 1C and 1D). All original findings, review reports, corrective iterations and verification reports are kept unchanged.
+
+**Qualifications that remain open (they do not block Batch 2):**
+- npm version pinning in CI (SUP-001).
+- Physical-device swipe verification (QUAL-002).
+- The owner's nginx and PM2 inspection, run with 06C on each server (SEC-006).
+- 06C's printed completeness verdict must be read; its exit code alone does not show completeness.
+- A broader review of credential logging (beyond the two SEC-001 sinks).
+- Scoped media authorisation, in the future SEC-006 remediation batch (batch 4).
+
+**Acceptance does not authorise a production release, and does not establish repository-wide security.**
 
 ## Batches
 
@@ -61,8 +79,8 @@ The 7 additional observations (A-01 to A-07) resolve to **5 distinct defects** w
 | 1 | SUP-001, SEC-001, QUAL-002, QA-001; SEC-006 assessment | **Yes.** Implemented (07). Codex: partially verified, acceptance on hold |
 | 1B | Batch 1 deficiencies found by Codex | **Yes.** Committed locally as `05d0691` (handoff: `08-BATCH-1B-HANDOFF.md`). Codex: partially verified (SUP-001, QUAL-002, QA-001 accepted with qualifications; SEC-001 and the SEC-006 procedure not yet) |
 | 1C | SEC-001 fixed fields; SEC-006 procedure read integrity | **Yes.** Committed locally as `69cf1aa` (handoff: `09-BATCH-1C-HANDOFF.md`). Codex: SEC-001 accepted; the SEC-006 procedure not yet (damaged gzip header) |
-| 1D | SEC-006 procedure: strict decompression for gzip archives | **Yes.** Implemented and verified locally; one local commit authorised; awaiting Codex verification (handoff: `10-BATCH-1D-HANDOFF.md`). Batch 1 is not declared accepted |
-| 2 | SEC-002, SEC-007, SEC-004 (with A-03), SEC-003 (with A-07), SEC-005 | No. First establish the intended behaviour for each storage backend and account type. |
+| 1D | SEC-006 procedure: strict decompression for gzip archives | **Yes.** Committed locally as `6ebf8f8` (handoff: `10-BATCH-1D-HANDOFF.md`). Codex: verified, acceptable |
+| 2 | SEC-002, SEC-007, SEC-004 (with A-03), SEC-003 (with A-07), SEC-005 | **Yes**, authorised by the owner on 2026-12-03, on branch `fix/audit-batch-2` from `6ebf8f8`. Status below and in `11-BATCH-2-HANDOFF.md` |
 | 3 | FED-001 (deduplication scope included), FED-002 | No |
 | 4 | SEC-006 fix: scoped media authorisation, design first | No. Design review required. |
 | 5 | SEC-008, QUAL-001 | No |
