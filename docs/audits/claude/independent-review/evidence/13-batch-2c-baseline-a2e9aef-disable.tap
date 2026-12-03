@@ -1,0 +1,51 @@
+TAP version 13
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a legacy renewal waiting on the home node issues nothing after a disable
+ok 1 - 2B: a legacy renewal waiting on the home node issues nothing after a disable
+  ---
+  duration_ms: 2915.253931
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a refresh waiting on the home node issues nothing after a disable
+ok 2 - 2B: a refresh waiting on the home node issues nothing after a disable
+  ---
+  duration_ms: 2983.074919
+  type: 'test'
+  ...
+# Subtest: 2C: a sign-in waiting on its password check issues nothing after a disable
+not ok 3 - 2C: a sign-in waiting on its password check issues nothing after a disable
+  ---
+  duration_ms: 2600.433
+  type: 'test'
+  location: '<baseline>/tests/auth-session-integrity.test.cjs:1771:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"token":"<jwt>","refreshToken":"<refresh-token>","sessionExpiresAt":"2027-03-03T20:00:46.108Z","requirePasswordChange":false,"user":{"id":"multi","handle":"multi","email":"multi@example.test","displayName":"multi","avatar":"?","avatarUrl":null,"bio":null,"nodeName":"Local","status":"online","isAdmin":false,"role":"user","preferences":{"theme":"serenity","fontSize":"medium","messageFont":"terminal","scanLines":true,"holidayEffects":true,"waveDensity":"comfy","autoCollapseMessages":false,"autoFocusMessages":false},"preferenceOverrides":{},"birthday":null,"birthdayVisibility":"contacts"}}
+
+    200 !== 403
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 403
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline>/tests/auth-session-integrity.test.cjs:1773:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+1..3
+# tests 3
+# suites 0
+# pass 2
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 21215.124869

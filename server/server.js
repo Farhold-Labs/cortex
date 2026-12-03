@@ -306,6 +306,15 @@ function issueAuthCredentials(user, req, options) {
 }
 
 function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, sessionOnly = false, replaces = null }) {
+  // The account must still be allowed to sign in now, inside this transaction
+  // (batch 2C, CORTEX-SEC-010): callers read it before their password or MFA
+  // await, and a ban or disable landing in that wait must not be outlived by a
+  // refresh token waiting for the ban to be lifted. Callers answer with
+  // answerModeratedAtIssuance().
+  const standing = db.getUserAccountStatus ? db.getUserAccountStatus(user.id) : null;
+  if (standing && (standing.accountStatus === 'disabled' || standing.accountStatus === 'banned')) {
+    throw Object.assign(new Error('account moderated at issuance'), { accountModerated: standing });
+  }
   const policy = getSecurityPolicy();
   // `rep`: the session this one replaces, retired only once this one is used (v2.146.1).
   const base = { userId: user.id, handle: user.handle, ...(replaces ? { rep: hashToken(replaces) } : {}) };
@@ -1093,6 +1102,22 @@ function createSession(userId, token, req) {
  */
 function atomically(fn) {
   return db.atomically ? db.atomically(fn) : fn();
+}
+
+/**
+ * Batch 2C: issuance found the account banned or disabled (it changed during
+ * the caller's await). Answers 403 as sign-in does and returns true; otherwise
+ * false, and the caller handles the error as before.
+ */
+function answerModeratedAtIssuance(err, res) {
+  const standing = err?.accountModerated;
+  if (!standing) return false;
+  res.status(403).json({
+    error: `Account ${standing.accountStatus}`,
+    code: standing.accountStatus === 'disabled' ? 'ACCOUNT_DISABLED' : 'ACCOUNT_BANNED',
+    reason: standing.moderationReason || 'No reason provided',
+  });
+  return true;
 }
 
 /** The answer when a required credential write failed: 503, nothing issued. */
@@ -5883,6 +5908,7 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
     });
   } catch (err) {
     console.error('Registration error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Registration failed' });
   }
 });
@@ -5978,6 +6004,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
     });
   } catch (err) {
     console.error('Login error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Login failed' });
   }
 });
@@ -6824,6 +6851,7 @@ app.post('/api/auth/reauth', loginLimiter, async (req, res) => {
     });
   } catch (err) {
     console.error('Re-auth error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Re-authentication failed' });
   }
 });
@@ -7809,6 +7837,7 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
     });
   } catch (err) {
     console.error('MFA verify error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Failed to verify MFA' });
   }
 });
@@ -16808,6 +16837,7 @@ app.post('/api/cross-port/session', async (req, res) => {
     });
   } catch (err) {
     console.error('Cross-port session error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Failed to create cross-port session' });
   }
 });
@@ -18508,6 +18538,26 @@ app.put('/api/admin/users/:id/role', authenticateToken, requireStepUp, (req, res
 
 // ============ Account Moderation Endpoints (v2.37.0) ============
 
+// Batch 2C (CORTEX-SEC-010): a ban, disable or reinstatement whose revocation
+// could not be recorded changed nothing, and says so.
+function accountModerationIncomplete(res) {
+  return res.status(503).json({
+    success: false, revoked: false, code: 'MODERATION_INCOMPLETE',
+    error: 'The account\'s sessions could not be ended, so its status was not changed. Please try again.',
+  });
+}
+
+// What a completed status change ended. With session tracking off
+// (development only) access tokens can't be revoked, so it does not claim to.
+function loginsEnded(changed) {
+  const ended = changed?.revoked || { sessions: 0, refreshTokens: 0 };
+  return {
+    revoked: SESSION_TRACKING_ENABLED,
+    sessions: ended.sessions,
+    refreshTokens: ended.refreshTokens,
+  };
+}
+
 // Disable user account (moderator+)
 app.post('/api/admin/users/:id/disable', authenticateToken, (req, res) => {
   try {
@@ -18538,10 +18588,18 @@ app.post('/api/admin/users/:id/disable', authenticateToken, (req, res) => {
       return res.status(400).json({ error: `User is already ${targetUser.accountStatus}` });
     }
 
-    db.updateAccountStatus(targetUserId, 'disabled', reason.trim(), admin.id);
+    // The status change and the end of every login (access sessions and
+    // refresh tokens) are one transaction in the database layer (batch 2C,
+    // CORTEX-SEC-010). If it fails nothing changed, and the moderator is told.
+    let changed;
+    try {
+      changed = db.updateAccountStatus(targetUserId, 'disabled', reason.trim(), admin.id);
+    } catch (err) {
+      console.error('[Admin] disable could not be recorded with its revocation:', err.message);
+      return accountModerationIncomplete(res);
+    }
 
-    // Revoke all sessions and disconnect WebSocket
-    if (db.revokeAllUserSessions) db.revokeAllUserSessions(targetUserId);
+    // Only once that is durable: their sockets.
     broadcastToUser(targetUserId, { type: 'account_moderated', status: 'disabled', reason: reason.trim() });
     disconnectUser(targetUserId, 'Account disabled');
 
@@ -18549,7 +18607,7 @@ app.post('/api/admin/users/:id/disable', authenticateToken, (req, res) => {
     if (db.logActivity) db.logActivity(admin.id, 'admin_disable_account', 'user', targetUserId, getRequestMeta(req));
 
     console.log(`Admin ${admin.handle} disabled account: ${targetUser.handle} — ${reason.trim()}`);
-    res.json({ success: true, message: `Account @${targetUser.handle} disabled` });
+    res.json({ success: true, message: `Account @${targetUser.handle} disabled`, ...loginsEnded(changed) });
   } catch (err) {
     console.error('Disable account error:', err);
     res.status(500).json({ error: 'Failed to disable account' });
@@ -18585,9 +18643,18 @@ app.post('/api/admin/users/:id/ban', authenticateToken, (req, res) => {
       return res.status(400).json({ error: `User is already ${targetUser.accountStatus}` });
     }
 
-    db.updateAccountStatus(targetUserId, 'banned', reason.trim(), admin.id);
+    // The status change and the end of every login (access sessions and
+    // refresh tokens) are one transaction in the database layer (batch 2C,
+    // CORTEX-SEC-010). If it fails nothing changed, and the moderator is told.
+    let changed;
+    try {
+      changed = db.updateAccountStatus(targetUserId, 'banned', reason.trim(), admin.id);
+    } catch (err) {
+      console.error('[Admin] ban could not be recorded with its revocation:', err.message);
+      return accountModerationIncomplete(res);
+    }
 
-    if (db.revokeAllUserSessions) db.revokeAllUserSessions(targetUserId);
+    // Only once that is durable: their sockets.
     broadcastToUser(targetUserId, { type: 'account_moderated', status: 'banned', reason: reason.trim() });
     disconnectUser(targetUserId, 'Account banned');
 
@@ -18595,7 +18662,7 @@ app.post('/api/admin/users/:id/ban', authenticateToken, (req, res) => {
     if (db.logActivity) db.logActivity(admin.id, 'admin_ban_account', 'user', targetUserId, getRequestMeta(req));
 
     console.log(`Admin ${admin.handle} banned account: ${targetUser.handle} — ${reason.trim()}`);
-    res.json({ success: true, message: `Account @${targetUser.handle} banned` });
+    res.json({ success: true, message: `Account @${targetUser.handle} banned`, ...loginsEnded(changed) });
   } catch (err) {
     console.error('Ban account error:', err);
     res.status(500).json({ error: 'Failed to ban account' });
@@ -18618,13 +18685,22 @@ app.post('/api/admin/users/:id/reinstate', authenticateToken, (req, res) => {
       return res.status(400).json({ error: 'User account is already active' });
     }
 
-    db.updateAccountStatus(targetUserId, 'active', null, null);
+    // Reinstating makes the person eligible to sign in again; it never brings
+    // back a login from before (batch 2C): those are ended with the change.
+    let changed;
+    try {
+      changed = db.updateAccountStatus(targetUserId, 'active', null, null);
+    } catch (err) {
+      console.error('[Admin] Reinstatement could not be recorded with its revocation:', err.message);
+      return accountModerationIncomplete(res);
+    }
+    disconnectUser(targetUserId, 'Account reinstated; please sign in again');
 
     if (db.logModerationAction) db.logModerationAction(admin.id, 'reinstate_account', 'user', targetUserId, `Reinstated from ${targetUser.accountStatus}`);
     if (db.logActivity) db.logActivity(admin.id, 'admin_reinstate_account', 'user', targetUserId, getRequestMeta(req));
 
     console.log(`Admin ${admin.handle} reinstated account: ${targetUser.handle}`);
-    res.json({ success: true, message: `Account @${targetUser.handle} reinstated` });
+    res.json({ success: true, message: `Account @${targetUser.handle} reinstated`, ...loginsEnded(changed) });
   } catch (err) {
     console.error('Reinstate account error:', err);
     res.status(500).json({ error: 'Failed to reinstate account' });
@@ -18863,14 +18939,27 @@ app.post('/api/admin/moderation-appeals/:id/resolve', authenticateToken, (req, r
     }
 
     const appealId = req.params.id;
-    const result = db.resolveAppeal(appealId, status, adminResponse || null, admin.id);
+    // Resolving the appeal and, if approved, reinstating the account (which
+    // ends every login from before, batch 2C) are one transaction: an approval
+    // is never recorded without its reinstatement, or the other way round.
+    let result;
+    try {
+      result = atomically(() => {
+        const resolved = db.resolveAppeal(appealId, status, adminResponse || null, admin.id);
+        if (resolved && status === 'approved') db.updateAccountStatus(resolved.userId, 'active', null, null);
+        return resolved;
+      });
+    } catch (err) {
+      console.error('[Admin] Appeal resolution could not be recorded:', err.message);
+      return accountModerationIncomplete(res);
+    }
     if (!result) {
       return res.status(404).json({ error: 'Appeal not found' });
     }
 
-    // If approved, reinstate the user
+    // If approved, the user was reinstated above
     if (status === 'approved') {
-      db.updateAccountStatus(result.userId, 'active', null, null);
+      disconnectUser(result.userId, 'Account reinstated; please sign in again');
       if (db.logModerationAction) db.logModerationAction(admin.id, 'reinstate_via_appeal', 'user', result.userId, 'Appeal approved');
       if (db.logActivity) db.logActivity(admin.id, 'admin_reinstate_via_appeal', 'user', result.userId, getRequestMeta(req));
     }

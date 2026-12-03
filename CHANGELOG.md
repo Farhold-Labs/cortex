@@ -150,6 +150,17 @@ The owner accepted Batch 1 on 2026-12-03 and authorised Batch 2: CORTEX-SEC-002,
 - **Security: signing other devices out ends their refresh tokens (found during batch 2).** "Logout all other devices" and revoking a single session revoked only access sessions, so those devices refreshed straight back in on their next request. Both now revoke the devices' refresh tokens too, in one transaction, and a single revoke closes that device's socket at once.
 - **Tests:** `tests/auth-session-integrity.test.cjs` (35 cases) and `tests/client-logout-result.test.cjs` (10). Synthetic accounts, disposable servers and injected database faults only. Every fix has a counterfactual that strips it from a copy of the server, or of `AuthProvider`, and shows the original defect.
 
+### Batch 2C (SEC-010: account bans end every login; still unreleased)
+The owner authorised CORTEX-SEC-010 into Batch 2 with an account lifecycle policy (2026-12-03). Details and evidence: `docs/audits/claude/independent-review/13-BATCH-2C-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
+
+- **Security: a ban or disable ends every login, and lifting it brings none back (CORTEX-SEC-010).**
+  - A ban or disable ended the account's access sessions but not its refresh tokens. Refresh was refused while the status lasted, but an unused refresh token worked again the moment the ban was lifted.
+  - The status change and the revocation of every access session and refresh token are now one transaction in `updateAccountStatus`. The account's sockets close once it commits.
+  - Reinstating (directly, or by approving an appeal) ends any login left over too, including logins from accounts banned before this change. The person signs in again.
+  - If the logins can't be ended, the status isn't changed: the moderator gets `503 MODERATION_INCOMPLETE`, nothing is disconnected, and nothing goes in the moderation log. An appeal approval and its reinstatement are one transaction.
+- **Security: a sign-in can't outlive a ban that lands while it checks the password.** Sign-in, MFA, re-authentication, registration and cross-port sign-in read the account before their await. Credential issue now re-checks the status inside its transaction and answers `403 ACCOUNT_BANNED` / `ACCOUNT_DISABLED`. Before, a ban made during the password check was followed by a fresh refresh token that survived it.
+- **Tests:** 19 new cases in `tests/auth-session-integrity.test.cjs`. They cover ban, disable, reinstatement and appeal; unrelated accounts; failure injection; and a sign-in, renewal and refresh held at their await while the account is moderated. Four new counterfactuals. On the 2B code, 11 of the 13 new non-counterfactual tests fail, all on behaviour.
+
 ### Batch 2B (corrections after Codex's verification of Batch 2; still unreleased)
 Codex found Batch 2 not yet acceptable (`docs/audits/codex/BATCH-02-INDEPENDENT-VERIFICATION.md`). These are the owner-authorised corrections; details and evidence are in `docs/audits/claude/independent-review/12-BATCH-2B-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
 

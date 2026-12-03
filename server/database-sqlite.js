@@ -7017,13 +7017,34 @@ export class DatabaseSQLite {
 
   // === Account Moderation Methods (v2.37.0) ===
 
+  /**
+   * Change an account's moderation status (batch 2C, CORTEX-SEC-010).
+   *
+   * A ban or disable ends every login the account has (access sessions and
+   * refresh tokens) in the same transaction as the status change, so there is
+   * no state in which the account is banned but a refresh token survives to be
+   * redeemed once the ban is lifted. Reinstating ends them too: nothing issued
+   * before the reinstatement is usable after it, which also covers logins left
+   * from a ban recorded before this rule. The person signs in again.
+   *
+   * All or nothing: if the logins can't be ended the status is not changed and
+   * the caller gets the error. `revoked` reports what was ended, or null when
+   * the status did not change.
+   */
   updateAccountStatus(userId, status, reason, moderatedBy) {
-    const now = new Date().toISOString();
-    this.db.prepare(`
-      UPDATE users SET account_status = ?, moderation_reason = ?, moderated_at = ?, moderated_by = ?
-      WHERE id = ?
-    `).run(status, reason, now, moderatedBy, userId);
-    return { userId, status, reason, moderatedAt: now, moderatedBy };
+    return this.db.transaction(() => {
+      const now = new Date().toISOString();
+      const before = this.getUserAccountStatus(userId);
+      this.db.prepare(`
+        UPDATE users SET account_status = ?, moderation_reason = ?, moderated_at = ?, moderated_by = ?
+        WHERE id = ?
+      `).run(status, reason, now, moderatedBy, userId);
+      let revoked = null;
+      if (before && (before.accountStatus !== 'active' || status !== 'active')) {
+        revoked = this.revokeAllLogins(userId, status === 'active' ? 'account-reinstated' : `account-${status}`);
+      }
+      return { userId, status, reason, moderatedAt: now, moderatedBy, revoked };
+    })();
   }
 
   getUserAccountStatus(userId) {

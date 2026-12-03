@@ -202,6 +202,28 @@ if (!USE_SQLITE && SESSION_TRACKING_ENABLED) {
   },
 });
 
+// Batch 2C (CORTEX-SEC-010).
+STRIP['sign-in issuance status check'] = (s) => swap(s,
+  "  if (standing && (standing.accountStatus === 'disabled' || standing.accountStatus === 'banned')) {\n    throw Object.assign(new Error('account moderated at issuance'), { accountModerated: standing });\n  }\n",
+  '', 'sign-in issuance status check');
+
+// Not counterfactuals: test hooks that hold an await open in the disposable
+// copy, so an event can be made to land inside it in a known order.
+const HOOKS = {
+  // Sign-in waits after its password check (the bcrypt await) while the file
+  // "hold-login" exists, and drops "login-arrived" when it gets there.
+  'hold sign-in': (s) => {
+    const route = s.indexOf("app.post('/api/auth/login'");
+    assert.ok(route >= 0, 'hook "hold sign-in": login route not found');
+    const line = '    const validPassword = await bcrypt.compare(password, user.passwordHash);\n';
+    const at = s.indexOf(line, route);
+    assert.ok(at >= 0, 'hook "hold sign-in": password check not found');
+    const hold = "    { const d = process.env.TEST_FAULT_DIR; fs.writeFileSync(path.join(d, 'login-arrived'), '');\n"
+      + "      while (fs.existsSync(path.join(d, 'hold-login'))) await new Promise(r => setTimeout(r, 20)); }\n";
+    return s.slice(0, at + line.length) + hold + s.slice(at + line.length);
+  },
+};
+
 // The same, for database-sqlite.js.
 const DB_STRIP = {
   'SEC-004 admin teardown': (s) => swap(swap(s,
@@ -213,6 +235,20 @@ const DB_STRIP = {
     "        this.revokeCrossPortLoginsForNode(before.nodeName,\n          after.status === 'active' ? 'cross-port-node-restored' : 'cross-port-withdrawn');",
     "        try { this.revokeCrossPortLoginsForNode(before.nodeName,\n          after.status === 'active' ? 'cross-port-node-restored' : 'cross-port-withdrawn'); } catch (err) { console.error('swallowed:', err.message); }",
     'node teardown swallowed'),
+  // Batch 2B and before: a ban or disable ended no refresh token, and lifting
+  // it ended nothing (the routes ended access sessions only; see STRIP below).
+  'SEC-010 account teardown': (s) => swap(s,
+    "      if (before && (before.accountStatus !== 'active' || status !== 'active')) {",
+    '      if (false) {', 'account teardown'),
+  // Batch 2C without the reinstatement half: only a ban or disable ends logins.
+  'reinstatement teardown': (s) => swap(s,
+    "      if (before && (before.accountStatus !== 'active' || status !== 'active')) {",
+    "      if (before && status !== 'active') {", 'reinstatement teardown'),
+  // A teardown failure logged and the status change made anyway.
+  'account teardown swallowed': (s) => swap(s,
+    "        revoked = this.revokeAllLogins(userId, status === 'active' ? 'account-reinstated' : `account-${status}`);",
+    "        try { revoked = this.revokeAllLogins(userId, status === 'active' ? 'account-reinstated' : `account-${status}`); } catch (err) { console.error('swallowed:', err.message); }",
+    'account teardown swallowed'),
   // Batch 2: restoring a node ended nothing.
   'restoration teardown': (s) => swap(s,
     "          && (before.status === 'active' || after.status === 'active')) {",
@@ -249,7 +285,7 @@ server.on('listening', () => console.log('INTEGRITY_PORT=' + server.address().po
  * Resolves to a handle once listening, or to { exited, code, output } if the
  * process ends first (expectExit).
  */
-async function startServer(t, { strip = [], env = {}, sqlite = true, patchDb = null, expectExit = false, homeUrl = 'http://127.0.0.1:9', nodeEnv = 'test' } = {}) {
+async function startServer(t, { strip = [], hooks = [], env = {}, sqlite = true, patchDb = null, expectExit = false, homeUrl = 'http://127.0.0.1:9', nodeEnv = 'test' } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-integrity-'));
   const children = [];
   t.after(() => {
@@ -278,6 +314,7 @@ async function startServer(t, { strip = [], env = {}, sqlite = true, patchDb = n
     if (STRIP[name]) source = STRIP[name](source);
     if (DB_STRIP[name]) dbSource = DB_STRIP[name](dbSource);
   }
+  for (const name of hooks) source = HOOKS[name](source);
   fs.writeFileSync(path.join(serverDir, 'server.js'), source + APPENDED);
   if (patchDb) dbSource = patchDb(dbSource);
   fs.writeFileSync(dbFile, dbSource);
@@ -421,7 +458,9 @@ async function startServer(t, { strip = [], env = {}, sqlite = true, patchDb = n
     return res.body.stepUpToken;
   };
 
-  return { exited: false, output: () => output, api, login, refresh, connect, waitFor, side, sideNoFk, sideAll, fault, stepUp };
+  const faultPresent = (name) => fs.existsSync(path.join(faultDir, name));
+
+  return { exited: false, output: () => output, api, login, refresh, connect, waitFor, side, sideNoFk, sideAll, fault, faultPresent, stepUp };
 }
 
 const T = { timeout: 90000, skip: SKIP };
@@ -1174,6 +1213,12 @@ const REVOCATIONS = {
     const r = await s.api('POST', '/api/admin/users/guest/ban', { token: admin.token, body: { reason: 'synthetic test' } });
     assert.equal(r.status, 200, JSON.stringify(r.body));
   },
+  // Batch 2C
+  'disable': async (s) => {
+    const mod = await s.login('mod');
+    const r = await s.api('POST', '/api/admin/users/guest/disable', { token: mod.token, body: { reason: 'synthetic test' } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+  },
 };
 
 /** Renew a legacy guest token while its home node is asked; revoke meanwhile. */
@@ -1231,8 +1276,10 @@ for (const revoke of Object.keys(REVOCATIONS)) {
 
 test('2B counterfactual: without the re-check, a refresh waiting on the home node mints tokens for a banned account', T, async (t) => {
   // (Sign-out and force logout were already caught by Batch 2's re-read of the
-  // token row; a ban, which leaves refresh rows alone, was not.)
-  const { s, refreshed } = await refreshDuringRevocation(t, 'ban', ['refresh issuance recheck']);
+  // token row; a ban, which left refresh rows alone, was not. Since 2C a ban
+  // revokes the refresh rows too, so that re-read also catches it: the 2C
+  // teardown is stripped as well, to show what the issuance re-check alone does.)
+  const { s, refreshed } = await refreshDuringRevocation(t, 'ban', ['refresh issuance recheck', 'SEC-010 account teardown']);
   assert.equal(refreshed.status, 200);
   const live = s.sideAll("SELECT COUNT(*) AS n FROM refresh_tokens WHERE user_id = 'guest' AND revoked_at IS NULL")[0].n;
   assert.ok(live > 0, 'a new refresh token was issued to the banned account and is waiting for its unban');
@@ -1502,3 +1549,257 @@ test('2B: a restoration whose teardown fails leaves the node withdrawn', T, asyn
   assert.equal(node.body.node.status, 'suspended');
   assert.equal((await s.api('GET', '/api/waves', { token: guest.token })).status, 401);
 });
+
+// ===========================================================================
+// Batch 2C — CORTEX-SEC-010: a ban or disable ends every login, and lifting it
+// brings none back
+
+const MODERATE = {
+  ban: { as: 'admin', path: 'ban', status: 'banned', code: 'ACCOUNT_BANNED' },
+  disable: { as: 'mod', path: 'disable', status: 'disabled', code: 'ACCOUNT_DISABLED' },
+};
+
+const accountStatus = (s, id) => s.sideAll('SELECT account_status AS a FROM users WHERE id = ?', id)[0].a || 'active';
+const liveRefresh = (s, id) => s.sideAll('SELECT COUNT(*) AS n FROM refresh_tokens WHERE user_id = ? AND revoked_at IS NULL', id)[0].n;
+const liveSessions = (s, id) => s.sideAll('SELECT COUNT(*) AS n FROM user_sessions WHERE user_id = ? AND revoked = 0', id)[0].n;
+
+/** Two devices of 'multi' with sockets, and an unrelated 'local' with one; then moderate 'multi'. */
+async function moderateTwoDevices(t, how, strip = []) {
+  const s = await startServer(t, { strip, env: { SOCKET_REVALIDATE_MS: '600000' } });
+  const m = MODERATE[how];
+  const actor = await s.login(m.as);
+  const admin = await s.login('admin');
+  const a = await s.login('multi');
+  const b = await s.login('multi');
+  const other = await s.login('local');
+  const sockA = await s.connect(a.token);
+  const sockB = await s.connect(b.token);
+  const sockOther = await s.connect(other.token);
+  assert.ok(sockA.admitted && sockB.admitted && sockOther.admitted, 'precondition: all three connect');
+  const res = await s.api('POST', `/api/admin/users/multi/${m.path}`, { token: actor.token, body: { reason: 'synthetic test' } });
+  const closed = await s.waitFor(() => sockA.state.closed && sockB.state.closed, 2500);
+  return { s, m, actor, admin, a, b, other, sockOther, res, closed };
+}
+
+const reinstate = (s, admin) => s.api('POST', '/api/admin/users/multi/reinstate', { token: admin.token });
+
+for (const how of Object.keys(MODERATE)) {
+  test(`2C: a ${how} ends every login and socket the account has, and no one else's`, T, async (t) => {
+    const { s, m, a, b, other, sockOther, res, closed } = await moderateTwoDevices(t, how);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.success, true);
+    assert.equal(closed, true, 'both sockets close at once');
+    assert.equal(accountStatus(s, 'multi'), m.status);
+    // Counted before any probe: a refresh attempt while banned ends its own
+    // family on refusal, which would hide a refresh token the ban left behind.
+    assert.equal(liveRefresh(s, 'multi'), 0, 'the ban itself ended every refresh token');
+    assert.equal(liveSessions(s, 'multi'), 0, 'and every access session');
+    for (const d of [a, b]) {
+      const rest = await s.api('GET', '/api/waves', { token: d.token });
+      assert.ok(rest.status === 401 || rest.status === 403, `access token refused: ${rest.status}`);
+      const r = await s.refresh(d.refreshToken);
+      assert.ok(r.status === 401 || r.status === 403, `refresh refused: ${r.status}`);
+      assert.equal(r.body.refreshToken, undefined);
+      assert.equal((await s.connect(d.token)).admitted, false, 'and cannot reconnect');
+    }
+    assert.equal(liveRefresh(s, 'multi'), 0, 'no refresh token is left waiting');
+    assert.equal(liveSessions(s, 'multi'), 0);
+    const signIn = await s.api('POST', '/api/auth/login', { body: { handle: 'multi', password: PASSWORD, supportsRefresh: true } });
+    assert.equal(signIn.status, 403);
+    assert.equal(signIn.body.code, m.code);
+    // Unrelated account untouched.
+    assert.equal(sockOther.state.closed, false);
+    assert.equal((await s.api('GET', '/api/waves', { token: other.token })).status, 200);
+    assert.equal((await s.refresh(other.refreshToken)).status, 200);
+    // The answer says what was ended (checked last: an interface addition).
+    assert.equal(res.body.revoked, true);
+    assert.equal(res.body.refreshTokens, 2, 'both devices\' refresh tokens');
+    assert.ok(res.body.sessions >= 2, 'and their access sessions');
+  });
+
+  test(`2C: lifting a ${how} restores sign-in, never an earlier login`, T, async (t) => {
+    const { s, admin, a, b, other, res } = await moderateTwoDevices(t, how);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const back = await reinstate(s, admin);
+    assert.equal(back.status, 200, JSON.stringify(back.body));
+    assert.equal(back.body.success, true);
+    assert.equal(accountStatus(s, 'multi'), 'active');
+    for (const d of [a, b]) {
+      assert.equal((await s.api('GET', '/api/waves', { token: d.token })).status, 401, 'the old access token stays dead');
+      assert.equal((await s.refresh(d.refreshToken)).status, 401, 'the old refresh token stays dead');
+      assert.equal((await s.connect(d.token)).admitted, false, 'and its socket is refused');
+    }
+    // A new sign-in works in full.
+    const fresh = await s.login('multi');
+    assert.equal((await s.api('GET', '/api/waves', { token: fresh.token })).status, 200);
+    const rotated = await s.refresh(fresh.refreshToken);
+    assert.equal(rotated.status, 200, JSON.stringify(rotated.body));
+    assert.equal((await s.connect(rotated.body.token)).admitted, true);
+    assert.equal((await s.api('GET', '/api/waves', { token: other.token })).status, 200, 'the unrelated account is still signed in');
+  });
+}
+
+test('2C counterfactual: without the teardown, lifting a ban revives the unused refresh token', T, async (t) => {
+  const { s, admin, a, res } = await moderateTwoDevices(t, 'ban', ['SEC-010 account teardown']);
+  assert.equal(res.status, 200);
+  assert.ok(liveRefresh(s, 'multi') >= 2, 'the ban left the refresh tokens live');
+  assert.equal((await reinstate(s, admin)).status, 200);
+  const r = await s.refresh(a.refreshToken);
+  assert.equal(r.status, 200, 'the pre-ban login is back without signing in');
+  assert.equal((await s.api('GET', '/api/waves', { token: r.body.token })).status, 200);
+});
+
+/** An account banned before this rule: its logins were never ended. */
+async function bannedUnderOldRule(t, strip) {
+  const s = await startServer(t, { strip });
+  const admin = await s.login('admin');
+  const a = await s.login('multi');
+  s.side("UPDATE users SET account_status = 'banned', moderation_reason = 'synthetic' WHERE id = 'multi'");
+  assert.equal((await s.api('GET', '/api/waves', { token: a.token })).status, 403, 'precondition: refused while banned');
+  assert.ok(liveRefresh(s, 'multi') > 0, 'precondition: its refresh token was left live');
+  const back = await reinstate(s, admin);
+  assert.equal(back.status, 200, JSON.stringify(back.body));
+  return { s, a };
+}
+
+test('2C: reinstating an account banned before this rule ends the logins that ban left behind', T, async (t) => {
+  const { s, a } = await bannedUnderOldRule(t, []);
+  assert.equal((await s.api('GET', '/api/waves', { token: a.token })).status, 401);
+  assert.equal((await s.refresh(a.refreshToken)).status, 401);
+  assert.equal((await s.connect(a.token)).admitted, false);
+  assert.equal(liveRefresh(s, 'multi'), 0);
+  assert.equal((await s.api('GET', '/api/waves', { token: (await s.login('multi')).token })).status, 200, 'signing in again works');
+});
+
+test('2C counterfactual: if only the ban ends logins, a pre-rule ban\'s login comes back on reinstatement', T, async (t) => {
+  const { s, a } = await bannedUnderOldRule(t, ['reinstatement teardown']);
+  assert.equal((await s.refresh(a.refreshToken)).status, 200);
+});
+
+test('2C: approving an appeal reinstates without reviving a login', T, async (t) => {
+  const s = await startServer(t);
+  const admin = await s.login('admin');
+  const a = await s.login('multi');
+  assert.equal((await s.api('POST', '/api/admin/users/multi/ban', { token: admin.token, body: { reason: 'synthetic test' } })).status, 200);
+  s.side("INSERT INTO moderation_appeals (id, user_id, appeal_text, status, created_at) VALUES ('appeal-syn', 'multi', 'synthetic', 'pending', ?)",
+    new Date().toISOString());
+  const res = await s.api('POST', '/api/admin/moderation-appeals/appeal-syn/resolve', { token: admin.token, body: { status: 'approved' } });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(accountStatus(s, 'multi'), 'active');
+  assert.equal((await s.refresh(a.refreshToken)).status, 401);
+  assert.equal((await s.api('GET', '/api/waves', { token: (await s.login('multi')).token })).status, 200);
+});
+
+// --- Failures are reported as failures, and change nothing
+
+for (const how of Object.keys(MODERATE)) {
+  test(`2C: a ${how} whose revocation fails is reported as failed, changes nothing, and a retry completes`, T, async (t) => {
+    const s = await startServer(t, { env: { SOCKET_REVALIDATE_MS: '600000' } });
+    const m = MODERATE[how];
+    const actor = await s.login(m.as);
+    const a = await s.login('multi');
+    const sock = await s.connect(a.token);
+    s.fault('revokeAllRefreshTokensForUser');
+    const res = await s.api('POST', `/api/admin/users/multi/${m.path}`, { token: actor.token, body: { reason: 'synthetic test' } });
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+    assert.equal(res.body.success, false);
+    assert.equal(res.body.revoked, false);
+    assert.equal(res.body.code, 'MODERATION_INCOMPLETE');
+    assert.equal(accountStatus(s, 'multi'), 'active', 'the status change was rolled back with it');
+    assert.equal((await s.api('GET', '/api/waves', { token: a.token })).status, 200, 'and the access sessions');
+    assert.equal(sock.state.closed, false, 'nothing was disconnected on a failure');
+    const logged = s.sideAll("SELECT COUNT(*) AS n FROM moderation_log WHERE target_id = 'multi'")[0].n;
+    assert.equal(logged, 0, 'nor recorded in the moderation log as done');
+    s.fault('revokeAllRefreshTokensForUser', false);
+    const again = await s.api('POST', `/api/admin/users/multi/${m.path}`, { token: actor.token, body: { reason: 'synthetic test' } });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.ok(await s.waitFor(() => sock.state.closed, 2500));
+    assert.equal(accountStatus(s, 'multi'), m.status);
+    assert.equal(liveRefresh(s, 'multi'), 0, 'the retry ended the refresh token (counted before any probe)');
+    assert.notEqual((await s.refresh(a.refreshToken)).status, 200);
+  });
+}
+
+test('2C: a reinstatement whose revocation fails leaves the account banned, and says so', T, async (t) => {
+  const s = await startServer(t);
+  const admin = await s.login('admin');
+  assert.equal((await s.api('POST', '/api/admin/users/multi/ban', { token: admin.token, body: { reason: 'synthetic test' } })).status, 200);
+  s.fault('revokeAllUserSessions');
+  const res = await reinstate(s, admin);
+  assert.equal(res.status, 503);
+  assert.equal(res.body.code, 'MODERATION_INCOMPLETE');
+  assert.equal(accountStatus(s, 'multi'), 'banned');
+  s.fault('revokeAllUserSessions', false);
+  assert.equal((await reinstate(s, admin)).status, 200);
+  assert.equal(accountStatus(s, 'multi'), 'active');
+});
+
+test('2C counterfactual: with the teardown failure swallowed, a ban is reported done and a login survives it', T, async (t) => {
+  const s = await startServer(t, { strip: ['account teardown swallowed'] });
+  const admin = await s.login('admin');
+  const a = await s.login('multi');
+  s.fault('revokeAllRefreshTokensForUser');
+  const res = await s.api('POST', '/api/admin/users/multi/ban', { token: admin.token, body: { reason: 'synthetic test' } });
+  // (the database copy has the failure swallowed)
+  assert.equal(res.status, 200, 'reported as done');
+  s.fault('revokeAllRefreshTokensForUser', false);
+  assert.ok(liveRefresh(s, 'multi') > 0, 'yet the refresh token was never revoked');
+  assert.equal(accountStatus(s, 'multi'), 'banned', 'and the ban is recorded as in force');
+  // (Lifting it would still end that token: the reinstatement teardown is the
+  // second line of defence. The defect shown is the false "done".)
+  assert.ok(a.refreshToken && admin.token);
+});
+
+// --- Concurrency: a sign-in, renewal or refresh in flight cannot outlive it
+
+/** A sign-in held after its password check while the account is moderated. */
+async function signInDuringModeration(t, how, strip = []) {
+  const s = await startServer(t, { strip, hooks: ['hold sign-in'] });
+  const m = MODERATE[how];
+  const actor = await s.login(m.as);
+  const admin = await s.login('admin');
+  s.fault('hold-login');
+  const pending = s.api('POST', '/api/auth/login', { body: { handle: 'multi', password: PASSWORD, supportsRefresh: true } });
+  assert.ok(await s.waitFor(() => s.faultPresent('login-arrived'), 8000), 'the sign-in reached its hold');
+  const res = await s.api('POST', `/api/admin/users/multi/${m.path}`, { token: actor.token, body: { reason: 'synthetic test' } });
+  assert.equal(res.status, 200, JSON.stringify(res.body));   // completed before the sign-in resumes
+  s.fault('hold-login', false);
+  return { s, m, admin, signIn: await pending };
+}
+
+for (const how of Object.keys(MODERATE)) {
+  test(`2C: a sign-in waiting on its password check issues nothing after a ${how}`, T, async (t) => {
+    const { s, m, admin, signIn } = await signInDuringModeration(t, how);
+    assert.equal(signIn.status, 403, JSON.stringify(signIn.body));
+    assert.equal(signIn.body.code, m.code);
+    assert.equal(signIn.body.token, undefined);
+    assert.equal(signIn.body.refreshToken, undefined);
+    assert.equal(liveRefresh(s, 'multi'), 0);
+    assert.equal(liveSessions(s, 'multi'), 0);
+    assert.equal((await reinstate(s, admin)).status, 200);
+    assert.equal((await s.api('GET', '/api/waves', { token: (await s.login('multi')).token })).status, 200, 'after reinstatement a fresh sign-in works');
+  });
+}
+
+test('2C counterfactual: without the issuance check, that sign-in mints a refresh token after the ban completed', T, async (t) => {
+  // The reinstatement teardown would also end that token (defence in depth),
+  // so it is stripped too, to show what the issuance check alone prevents.
+  const { s, admin, signIn } = await signInDuringModeration(t, 'ban', ['sign-in issuance status check', 'reinstatement teardown']);
+  assert.equal(signIn.status, 200, 'credentials were issued to an account banned during the wait');
+  assert.ok(signIn.body.refreshToken);
+  assert.ok(liveRefresh(s, 'multi') > 0, 'a live refresh token exists after the ban had completed');
+  assert.equal((await reinstate(s, admin)).status, 200);
+  assert.equal((await s.refresh(signIn.body.refreshToken)).status, 200, 'and it works once the ban is lifted');
+});
+
+for (const how of Object.keys(MODERATE)) {
+  test(`2C: a refresh in flight during a ${how} is not revived when it is lifted`, T, async (t) => {
+    const { s, login, refreshed } = await refreshDuringRevocation(t, how);
+    assert.ok(refreshed.status === 401 || refreshed.status === 403, `refused: ${refreshed.status}`);
+    const admin = await s.login('admin');
+    assert.equal((await s.api('POST', '/api/admin/users/guest/reinstate', { token: admin.token })).status, 200);
+    assert.equal((await s.refresh(login.refreshToken)).status, 401, 'the pre-ban refresh token stays dead');
+    assert.equal((await s.api('GET', '/api/waves', { token: login.token })).status, 401);
+    assert.equal(liveRefresh(s, 'guest'), 0);
+  });
+}
