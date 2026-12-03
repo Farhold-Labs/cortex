@@ -7017,13 +7017,34 @@ export class DatabaseSQLite {
 
   // === Account Moderation Methods (v2.37.0) ===
 
+  /**
+   * Change an account's moderation status (batch 2C, CORTEX-SEC-010).
+   *
+   * A ban or disable ends every login the account has (access sessions and
+   * refresh tokens) in the same transaction as the status change, so there is
+   * no state in which the account is banned but a refresh token survives to be
+   * redeemed once the ban is lifted. Reinstating ends them too: nothing issued
+   * before the reinstatement is usable after it, which also covers logins left
+   * from a ban recorded before this rule. The person signs in again.
+   *
+   * All or nothing: if the logins can't be ended the status is not changed and
+   * the caller gets the error. `revoked` reports what was ended, or null when
+   * the status did not change.
+   */
   updateAccountStatus(userId, status, reason, moderatedBy) {
-    const now = new Date().toISOString();
-    this.db.prepare(`
-      UPDATE users SET account_status = ?, moderation_reason = ?, moderated_at = ?, moderated_by = ?
-      WHERE id = ?
-    `).run(status, reason, now, moderatedBy, userId);
-    return { userId, status, reason, moderatedAt: now, moderatedBy };
+    return this.db.transaction(() => {
+      const now = new Date().toISOString();
+      const before = this.getUserAccountStatus(userId);
+      this.db.prepare(`
+        UPDATE users SET account_status = ?, moderation_reason = ?, moderated_at = ?, moderated_by = ?
+        WHERE id = ?
+      `).run(status, reason, now, moderatedBy, userId);
+      let revoked = null;
+      if (before && (before.accountStatus !== 'active' || status !== 'active')) {
+        revoked = this.revokeAllLogins(userId, status === 'active' ? 'account-reinstated' : `account-${status}`);
+      }
+      return { userId, status, reason, moderatedAt: now, moderatedBy, revoked };
+    })();
   }
 
   getUserAccountStatus(userId) {
@@ -10737,6 +10758,34 @@ export class DatabaseSQLite {
     return this.rowToFederationNode(row);
   }
 
+  /** Local rows of the people whose home is `nodeName` (CORTEX-SEC-004). */
+  getCrossPortUserIdsByHomeNode(nodeName) {
+    return this.db.prepare('SELECT id FROM users WHERE is_cross_port = 1 AND home_node = ?')
+      .all(nodeName).map(r => r.id);
+  }
+
+  /**
+   * End every login of everyone whose home is `nodeName` (batch 2B,
+   * CORTEX-SEC-004): access sessions, refresh tokens, and the cached "their
+   * home vouched for them" time, so nothing they held before survives and the
+   * next sign-in asks their home afresh. Called inside the transaction that
+   * changes the node's standing, never on its own.
+   */
+  revokeCrossPortLoginsForNode(nodeName, reason = 'cross-port-withdrawn') {
+    if (!nodeName) return { sessions: 0, refreshTokens: 0 };
+    const now = new Date().toISOString();
+    const people = "SELECT id FROM users WHERE is_cross_port = 1 AND home_node = ?";
+    const sessions = this.db.prepare(
+      `UPDATE user_sessions SET revoked = 1, revoked_at = ? WHERE revoked = 0 AND user_id IN (${people})`
+    ).run(now, nodeName).changes;
+    const refreshTokens = this.db.prepare(
+      `UPDATE refresh_tokens SET revoked_at = ?, revoked_reason = ? WHERE revoked_at IS NULL AND user_id IN (${people})`
+    ).run(now, reason, nodeName).changes;
+    this.db.prepare('UPDATE users SET cross_port_verified_at = NULL WHERE is_cross_port = 1 AND home_node = ?')
+      .run(nodeName);
+    return { sessions, refreshTokens };
+  }
+
   getFederationNodeByName(nodeName) {
     const row = this.db.prepare('SELECT * FROM federation_nodes WHERE node_name = ?').get(nodeName);
     if (!row) return null;
@@ -10755,7 +10804,30 @@ export class DatabaseSQLite {
     return this.getFederationNode(id);
   }
 
+  /**
+   * Batch 2B (CORTEX-SEC-004): a change of standing and the end of the logins
+   * it affects are one transaction. When a node stops being active (suspended,
+   * blocked, declined) or becomes active again, everyone whose home it is
+   * loses every login they had. If any of that fails, the node keeps its old
+   * status and the caller gets the error: there is no state in which the node
+   * is suspended but its people's logins survive, so restoring it can never
+   * bring them back. Restoration ends them too, which also covers logins left
+   * from a withdrawal recorded before this rule (or outside these methods).
+   */
   updateFederationNode(nodeId, updates) {
+    return this.db.transaction(() => {
+      const before = this.getFederationNode(nodeId);
+      const after = this.updateFederationNodeRow(nodeId, updates);
+      if (before && after && before.status !== after.status
+          && (before.status === 'active' || after.status === 'active')) {
+        this.revokeCrossPortLoginsForNode(before.nodeName,
+          after.status === 'active' ? 'cross-port-node-restored' : 'cross-port-withdrawn');
+      }
+      return after;
+    })();
+  }
+
+  updateFederationNodeRow(nodeId, updates) {
     const now = new Date().toISOString();
     const node = this.getFederationNode(nodeId);
     if (!node) return null;
@@ -10795,11 +10867,17 @@ export class DatabaseSQLite {
   }
 
   deleteFederationNode(nodeId) {
-    // Foreign keys are not enforced on every connection; an unpaired ally must
-    // stop holding a key replacement open either way.
-    this.db.prepare('DELETE FROM federation_key_handovers WHERE node_id = ?').run(nodeId);
-    const result = this.db.prepare('DELETE FROM federation_nodes WHERE id = ?').run(nodeId);
-    return result.changes > 0;
+    // Unpairing and the end of its people's logins are one transaction
+    // (batch 2B): if the logins can't be ended, the node stays.
+    return this.db.transaction(() => {
+      const node = this.getFederationNode(nodeId);
+      if (node) this.revokeCrossPortLoginsForNode(node.nodeName, 'cross-port-withdrawn');
+      // Foreign keys are not enforced on every connection; an unpaired ally must
+      // stop holding a key replacement open either way.
+      this.db.prepare('DELETE FROM federation_key_handovers WHERE node_id = ?').run(nodeId);
+      const result = this.db.prepare('DELETE FROM federation_nodes WHERE id = ?').run(nodeId);
+      return result.changes > 0;
+    })();
   }
 
   recordFederationContact(nodeId, success = true) {
@@ -12317,7 +12395,8 @@ export class DatabaseSQLite {
       lastActive: row.last_active,
       expiresAt: row.expires_at,
       revoked: row.revoked === 1,
-      revokedAt: row.revoked_at
+      revokedAt: row.revoked_at,
+      familyId: row.family_id || null
     };
   }
 
@@ -12339,7 +12418,8 @@ export class DatabaseSQLite {
       lastActive: row.last_active,
       expiresAt: row.expires_at,
       revoked: row.revoked === 1,
-      revokedAt: row.revoked_at
+      revokedAt: row.revoked_at,
+      familyId: row.family_id || null
     }));
   }
 
@@ -12393,6 +12473,124 @@ export class DatabaseSQLite {
       `).run(now, userId);
       return result.changes;
     }
+  }
+
+  /**
+   * End one login at sign-out, all or nothing (CORTEX-SEC-003): the access
+   * session presented, the other access sessions of its refresh family, and
+   * the family's refresh tokens, in one transaction. A failure in any part
+   * rolls back every part, so a retry finds the login whole and finishes it;
+   * the route then answers 503 instead of a success it couldn't deliver.
+   * Already-revoked rows count as revoked (sign-out is idempotent).
+   * `tokenHash` is null when access sessions aren't tracked; `familyId` is
+   * null for legacy and "this session only" tokens.
+   */
+  revokeLogin({ userId, tokenHash = null, familyId = null, reason = 'logout' }) {
+    return this.db.transaction(() => ({
+      session: tokenHash ? this.revokeSessionByTokenHash(tokenHash) : false,
+      familySessions: familyId ? this.revokeFamilySessions(userId, familyId) : 0,
+      refreshTokens: familyId ? this.revokeRefreshFamily(familyId, reason) : 0,
+    }))();
+  }
+
+  /**
+   * "Sign out my other devices": every access session but the current one,
+   * and every refresh token outside the current login, in one transaction.
+   * Revoking only access sessions left the other devices' refresh tokens
+   * working, and their next refresh signed them straight back in (batch 2).
+   */
+  revokeOtherLogins(userId, { exceptSessionId = null, exceptFamilyId = null, reason = 'signed-out-elsewhere' } = {}) {
+    return this.db.transaction(() => ({
+      sessions: this.revokeAllUserSessions(userId, exceptSessionId),
+      refreshTokens: this.revokeAllRefreshTokensForUser(userId, reason, exceptFamilyId),
+    }))();
+  }
+
+  /**
+   * Sign one other device out: its access session and, when that device's
+   * login has a refresh family that isn't the caller's own, the whole family.
+   */
+  revokeLoginBySession(userId, sessionId, { familyId = null, reason = 'signed-out-elsewhere' } = {}) {
+    return this.db.transaction(() => ({
+      session: this.revokeSession(sessionId),
+      familySessions: familyId ? this.revokeFamilySessions(userId, familyId) : 0,
+      refreshTokens: familyId ? this.revokeRefreshFamily(familyId, reason) : 0,
+    }))();
+  }
+
+  /**
+   * Every login an account has: all access sessions and all refresh tokens,
+   * in one transaction (batch 2B). Used by an administrator's Force Logout and
+   * when a cross-port person's standing is withdrawn. All or nothing, so a
+   * failure leaves nothing half-done for the caller to report as done.
+   */
+  revokeAllLogins(userId, reason = 'revoked') {
+    return this.db.transaction(() => ({
+      sessions: this.revokeAllUserSessions(userId),
+      refreshTokens: this.revokeAllRefreshTokensForUser(userId, reason),
+    }))();
+  }
+
+  /**
+   * Run `fn` as one transaction that takes the write lock first (batch 2B).
+   * Credential issuance runs its final authorisation check and its writes in
+   * here, so a revocation committed by any connection lands either wholly
+   * before the check (and is seen) or wholly after the writes (and covers
+   * them). Nested calls become savepoints of the outer transaction.
+   */
+  atomically(fn) {
+    if (this.db.inTransaction) return this.db.transaction(fn)();
+    return this.db.transaction(fn).immediate();
+  }
+
+  /**
+   * Whether a login still holds anything usable (batch 2B): an unrevoked,
+   * unexpired refresh token in the family, or an unrevoked, unexpired access
+   * session carrying it. Used to tell a sign-out that already happened from
+   * one that didn't.
+   */
+  loginHasLiveCredentials(userId, familyId) {
+    const now = new Date().toISOString();
+    const refresh = this.db.prepare(`
+      SELECT 1 FROM refresh_tokens
+      WHERE user_id = ? AND family_id = ? AND revoked_at IS NULL AND expires_at > ?
+        AND (absolute_expires_at IS NULL OR absolute_expires_at > ?)
+      LIMIT 1
+    `).get(userId, familyId, now, now);
+    if (refresh) return true;
+    const session = this.db.prepare(`
+      SELECT 1 FROM user_sessions
+      WHERE user_id = ? AND family_id = ? AND revoked = 0 AND expires_at > ?
+      LIMIT 1
+    `).get(userId, familyId, now);
+    return !!session;
+  }
+
+  /**
+   * Give a family-less access session a lineage (batch 2B). A legacy token
+   * renewed through /api/auth/renew shares the lineage with its replacement,
+   * so signing out or revoking either one reaches both.
+   */
+  setSessionFamily(tokenHash, familyId) {
+    return this.db.prepare(
+      'UPDATE user_sessions SET family_id = ? WHERE token_hash = ? AND family_id IS NULL'
+    ).run(familyId, tokenHash).changes;
+  }
+
+  /**
+   * The lineage an access session belongs to, as stored (batch 2D). Gives the
+   * session `proposed` only if it has none yet, then returns whatever the row
+   * now holds: the value a concurrent renewal already wrote, if one did. Call
+   * inside the issuing transaction and mint only against the returned value,
+   * so two renewals of one login can never start two lineages. Null when the
+   * session row does not exist.
+   */
+  adoptSessionLineage(tokenHash, proposed) {
+    this.db.prepare(
+      'UPDATE user_sessions SET family_id = ? WHERE token_hash = ? AND family_id IS NULL'
+    ).run(proposed, tokenHash);
+    const row = this.db.prepare('SELECT family_id FROM user_sessions WHERE token_hash = ?').get(tokenHash);
+    return row?.family_id || null;
   }
 
   // Cleanup expired and old revoked sessions
