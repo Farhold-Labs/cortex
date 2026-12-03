@@ -113,6 +113,18 @@ Codex's verification of 1B (`docs/audits/codex/BATCH-01B-INDEPENDENT-VERIFICATIO
   - The expiry counter no longer puts a path into shell syntax.
   - Tested on synthetic files only, under gawk and mawk, with a counterfactual showing 06A's false zero.
 
+### Batch 1D (correction after Codex's verification of 1C; still unreleased)
+Codex's verification of 1C (`docs/audits/codex/BATCH-01C-INDEPENDENT-VERIFICATION.md`) accepted SEC-001. It found one remaining defect, in the owner's SEC-006 inspection script. Details are in `docs/audits/claude/independent-review/10-BATCH-1D-HANDOFF.md`. The version stays 2.179.1.
+
+- **SEC-006 assessment: a damaged gzip archive is never read as text (`06C-nginx-exposure-check.sh`, with `06C-NGINX-PROCEDURE-REVISED.md`; 06, 06A and 06B kept unchanged as the record).**
+  - 06B read every file with `gzip -cdf`. With `-f`, gzip passes input it does not recognise straight through. A `.gz` whose magic bytes were damaged was therefore "read in full" as text, with zero matches, and the run said INSPECTION COMPLETE.
+  - 06C picks one reader per file before reading, and never falls back to text:
+    - strict `gzip -cd` for `.gz` names and for gzip content;
+    - none for other compression formats (xz, zstd, bzip2, …), which are reported as `UNSUPPORTED COMPRESSION` and make the verdict INCOMPLETE;
+    - `cat` for plain logs.
+  - Damaged magic and trailing garbage are now `CORRUPT ARCHIVE`.
+  - Tested on synthetic files only, under gawk and mawk. The tests cover Codex's exact counterexample, show 06B's false COMPLETE as a counterfactual, and check that intact, multi-member and unsuffixed gzip files and plain logs are still read in full.
+
 ## [2.179.0] - 2026-12-02
 
 Saving throws, finished: conditions from a failed save, advantage and disadvantage, and casting at a higher slot; and a security update to the server's XML parser. No migration.
