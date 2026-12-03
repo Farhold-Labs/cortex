@@ -9,6 +9,7 @@ import jwt from 'jsonwebtoken';
 import { v4 as uuidv4 } from 'uuid';
 import { AccessToken, RoomServiceClient, WebhookReceiver, TrackSource } from 'livekit-server-sdk';
 import { VoiceRoster, voiceRoomName, classifyRoom, directCallRoomName } from './lib/voice-roster.js';
+import { evaluateStoragePolicy } from './lib/storage-policy.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
 import fs from 'fs';
@@ -29,6 +30,7 @@ import * as waveParticipationCrypto from './lib/wave-participation-crypto.js';
 import * as pushSubscriptionCrypto from './lib/push-subscription-crypto.js';
 import * as crawlSecrets from './lib/crawl-secret-crypto.js';
 import { encryptMediaToken, decryptMediaToken, convertLegacy as convertLegacyMediaTokens } from './lib/media-token-crypto.js';
+import { deprecatedCallLine, feedFailureLine } from './lib/log-fields.js';
 import { pickConnection } from './lib/plex-connection-pick.js';
 import { rollDice, DiceError } from './lib/dice.js';
 import * as crewMembershipCrypto from './lib/crew-membership-crypto.js';
@@ -296,7 +298,23 @@ function issueRefreshToken(userId, req, { familyId = null, parentId = null, abso
 // token as the whole session — handing one of those clients a 60-minute token
 // would log it out hourly. Those callers keep the old long-lived JWT until
 // their bundle updates; only clients that say they can rotate get the short one.
-function issueAuthCredentials(user, req, { sessionDuration, supportsRefresh, sessionOnly = false, replaces = null }) {
+function issueAuthCredentials(user, req, options) {
+  // One transaction (batch 2B): the refresh token and the access session are
+  // written together or not at all, so a failed session write can't leave a
+  // refresh family behind it, and the caller's catch answers with a failure.
+  return atomically(() => issueAuthCredentialsNow(user, req, options));
+}
+
+function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, sessionOnly = false, replaces = null }) {
+  // The account must still be allowed to sign in now, inside this transaction
+  // (batch 2C, CORTEX-SEC-010): callers read it before their password or MFA
+  // await, and a ban or disable landing in that wait must not be outlived by a
+  // refresh token waiting for the ban to be lifted. Callers answer with
+  // answerModeratedAtIssuance().
+  const standing = db.getUserAccountStatus ? db.getUserAccountStatus(user.id) : null;
+  if (standing && (standing.accountStatus === 'disabled' || standing.accountStatus === 'banned')) {
+    throw Object.assign(new Error('account moderated at issuance'), { accountModerated: standing });
+  }
   const policy = getSecurityPolicy();
   // `rep`: the session this one replaces, retired only once this one is used (v2.146.1).
   const base = { userId: user.id, handle: user.handle, ...(replaces ? { rep: hashToken(replaces) } : {}) };
@@ -336,7 +354,9 @@ function issueAuthCredentials(user, req, { sessionDuration, supportsRefresh, ses
 // The refresh family behind the current request, when there is one. Legacy and
 // session-only tokens have none, and callers must treat null as "unknown".
 function currentFamilyId(req) {
-  return req.user?.fam || null;
+  // The token's own claim, or (batch 2B) the lineage its session row carries:
+  // a legacy token renewed after it was issued shares one with its successor.
+  return req.user?.fam || req.sessionFamilyId || null;
 }
 
 async function sendNewDeviceEmail(user, deviceLabel, ipAddress, req) {
@@ -447,11 +467,14 @@ function crawlProviderStatus() {
 function crawlFeedSources() {
   try {
     const sources = (db.getCrawlConfig?.().newsSources || [])
+      .map((src, i) => src && { ...src, position: i + 1 })
       .filter(src => src && (src.type === 'rss' || !src.type) && src.url);
-    if (sources.length) return sources.map(s => ({ url: s.url, name: s.name || null }));
+    // position/list identify a feed in log lines (CORTEX-SEC-001, batch 1C):
+    // its place in the admin's list, never its label or URL.
+    if (sources.length) return sources.map(s => ({ url: s.url, name: s.name || null, position: s.position, list: 'settings' }));
   } catch { /* fall through to env */ }
   return (process.env.NEWS_RSS_FEEDS || '').split(',').map(x => x.trim()).filter(Boolean)
-    .map(url => ({ url, name: null }));
+    .map((url, i) => ({ url, name: null, position: i + 1, list: 'env' }));
 }
 
 // Kept for the places that only need the URLs (status logging, counts).
@@ -1035,44 +1058,88 @@ function getSessionDuration(requestedDuration) {
 
 // Create a session record for a token
 // Uses privacy-hardened IP/UA (v2.16.0)
+//
+// Batch 2B: a failure is thrown, not logged and returned as null. With session
+// tracking on, an access token whose session row was never written is refused
+// on every request, so handing it out as a successful sign-in or refresh was a
+// success that wasn't one (and the refresh swap it rode on was half-done).
+// Every caller runs this inside the issuing transaction (`atomically`), so a
+// failure undoes the rest and the route answers that it did not finish.
 function createSession(userId, token, req) {
-  if (!SESSION_TRACKING_ENABLED || !db.hasSessionTable || !db.hasSessionTable()) {
+  // Tracking off is an explicit choice, checked at boot (CORTEX-SEC-002).
+  if (!SESSION_TRACKING_ENABLED) {
     return null;
   }
-  try {
-    const tokenHash = hashToken(token);
-    const decoded = jwt.decode(token);
-    const expiresAt = new Date(decoded.exp * 1000).toISOString();
-    const familyId = typeof decoded.fam === 'string' ? decoded.fam : null;
+  const tokenHash = hashToken(token);
+  const decoded = jwt.decode(token);
+  const expiresAt = new Date(decoded.exp * 1000).toISOString();
+  const familyId = typeof decoded.fam === 'string' ? decoded.fam : null;
 
-    // Privacy hardening: anonymize IP and truncate UA
-    const rawIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'Unknown';
-    const rawUserAgent = req.headers['user-agent'] || 'Unknown';
-    const anonIp = anonymizeIP(rawIp) || 'Unknown';
-    const truncatedUA = truncateUserAgent(rawUserAgent);
+  // Privacy hardening: anonymize IP and truncate UA
+  const rawIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'Unknown';
+  const rawUserAgent = req.headers['user-agent'] || 'Unknown';
+  const anonIp = anonymizeIP(rawIp) || 'Unknown';
+  const truncatedUA = truncateUserAgent(rawUserAgent);
 
-    // Round session creation time to 5-minute intervals for privacy
-    const createdAt = roundTimestamp(new Date(), 5);
+  // Round session creation time to 5-minute intervals for privacy
+  const createdAt = roundTimestamp(new Date(), 5);
 
-    return db.createSession({
-      userId,
-      tokenHash,
-      deviceInfo: truncatedUA,
-      ipAddress: anonIp,
-      expiresAt,
-      createdAt,  // Pass rounded timestamp
-      familyId,
-    });
-  } catch (err) {
-    console.error('[Session] Failed to create session:', err.message);
-    return null;
-  }
+  return db.createSession({
+    userId,
+    tokenHash,
+    deviceInfo: truncatedUA,
+    ipAddress: anonIp,
+    expiresAt,
+    createdAt,  // Pass rounded timestamp
+    familyId,
+  });
 }
 
-// Validate that a session exists and is not revoked
+/**
+ * Run credential issuance as one transaction (batch 2B): the final
+ * authorisation check and every write it makes. Storage without transactions
+ * (the explicitly insecure JSON mode) just runs it.
+ */
+function atomically(fn) {
+  return db.atomically ? db.atomically(fn) : fn();
+}
+
+/**
+ * Batch 2C: issuance found the account banned or disabled (it changed during
+ * the caller's await). Answers 403 as sign-in does and returns true; otherwise
+ * false, and the caller handles the error as before.
+ */
+function answerModeratedAtIssuance(err, res) {
+  const standing = err?.accountModerated;
+  if (!standing) return false;
+  res.status(403).json({
+    error: `Account ${standing.accountStatus}`,
+    code: standing.accountStatus === 'disabled' ? 'ACCOUNT_DISABLED' : 'ACCOUNT_BANNED',
+    reason: standing.moderationReason || 'No reason provided',
+  });
+  return true;
+}
+
+/** The answer when a required credential write failed: 503, nothing issued. */
+function credentialsUnavailable(res, what = 'Signing in') {
+  return res.status(503).json({
+    error: `${what} could not be completed just now. Please try again.`,
+    code: 'SESSION_UNAVAILABLE',
+  });
+}
+
+// Validate that a session exists and is not revoked.
+//
+// CORTEX-SEC-002: this used to ask first whether the session table existed,
+// and answered "valid, no session" when it didn't, or when asking failed. That
+// probe was a v1.18.0 transition measure; a table that can't be read is a
+// fault, not an absence. Now only an explicit SESSION_TRACKING_ENABLED=false
+// skips the check (the boot refuses to start without a usable table), and any
+// failure to look the session up denies, marked `unavailable` so callers can
+// answer "try again" (503) rather than "you are signed out" (401).
 function validateSession(token) {
-  if (!SESSION_TRACKING_ENABLED || !db.hasSessionTable || !db.hasSessionTable()) {
-    return { valid: true, session: null }; // Graceful degradation
+  if (!SESSION_TRACKING_ENABLED) {
+    return { valid: true, session: null, tracked: false };
   }
   try {
     const tokenHash = hashToken(token);
@@ -1096,7 +1163,7 @@ function validateSession(token) {
     return { valid: true, session };
   } catch (err) {
     console.error('[Session] Validation error:', err.message);
-    return { valid: false, reason: 'Session validation unavailable' };
+    return { valid: false, unavailable: true, reason: 'Session validation unavailable' };
   }
 }
 
@@ -1104,10 +1171,6 @@ function validateSession(token) {
 function revokeSessionByToken(token) {
   if (!SESSION_TRACKING_ENABLED) {
     console.log('[Session] Revocation skipped: SESSION_TRACKING_ENABLED is false');
-    return false;
-  }
-  if (!db.hasSessionTable || !db.hasSessionTable()) {
-    console.log('[Session] Revocation skipped: session table not available');
     return false;
   }
   try {
@@ -2127,7 +2190,13 @@ async function fetchNewsFromRSS() {
         provider: 'RSS',
       }));
     } catch (err) {
-      console.error(`RSS feed error (${src.url}):`, err.message);
+      // Fixed fields only (CORTEX-SEC-001, batch 1C). A feed URL can carry a
+      // key in its userinfo, host, path or query, fetch's message quotes the
+      // whole URL, and the admin's label is free text. So the line names the
+      // feed by its position in the configured list, its scheme, and a
+      // failure class from a fixed table (lib/log-fields.js); nothing from
+      // the URL, the label or the error is printed.
+      console.error(feedFailureLine(src, err));
       return [];
     }
   }));
@@ -4857,8 +4926,65 @@ class Database {
   }
 }
 
+// ============ Storage and session enforcement (CORTEX-SEC-002, CORTEX-SEC-007) ============
+//
+// Session revocation, logout, refresh-token revocation and the ban check at
+// sign-in all live in the SQLite backend. Until batch 2 a server without them
+// started anyway and skipped them in silence:
+//   - the legacy JSON backend has no session, refresh-token or account-status
+//     methods, and a server set up from .env.example (USE_SQLITE commented
+//     out) chose it. Logout answered success, the token kept working, and the
+//     banner said SESSIONS=✅;
+//   - on SQLite, a session table that could not be read was treated as "no
+//     table", and every token passed without its revocation check.
+// CLAUDE.md principle 5: if a security control is unavailable, refuse to start.
+//
+// Batch 2B: production may not run with less at all. SQLite and session
+// tracking are mandatory unless NODE_ENV says, explicitly, development or test;
+// no NODE_ENV, or any other value, gets the production rules. The rules and
+// their reasons are in lib/storage-policy.js, which the owner's preflight
+// (tools/check-session-config.mjs) also runs. The weaker modes, for
+// development and tests only, are explicit and shown in the banner:
+//   - SESSION_TRACKING_ENABLED=false on SQLite: access tokens are not tracked,
+//     so they can't be revoked before they expire. Everything else applies.
+//   - ALLOW_INSECURE_JSON_STORAGE=true together with
+//     SESSION_TRACKING_ENABLED=false: the legacy JSON backend, for throwaway
+//     local experiments only. Nothing is revoked and bans are not checked.
+const STORAGE_POLICY = evaluateStoragePolicy(process.env);
+const INSECURE_JSON_STORAGE = !USE_SQLITE;
+
+function refuseToStart(lines) {
+  for (const line of lines) console.error(line);
+  process.exit(1);
+}
+
+if (!STORAGE_POLICY.ok) refuseToStart(STORAGE_POLICY.refusals);
+
 // Initialize database - use SQLite or JSON based on USE_SQLITE environment variable
 const db = USE_SQLITE ? new DatabaseSQLite() : new Database();
+
+// Session tracking on SQLite needs its table. A table that is missing or can't
+// be read means revocation can't be enforced, so the server does not start.
+if (USE_SQLITE && SESSION_TRACKING_ENABLED) {
+  let sessionTable = false;
+  try { sessionTable = db.hasSessionTable() === true; } catch { sessionTable = false; }
+  if (!sessionTable) {
+    refuseToStart([
+      'FATAL: session tracking is enabled, but the user_sessions table is missing or could not be read.',
+      '   Without it no session can be revoked. Check the database file. (On a development or test server only,',
+      '   SESSION_TRACKING_ENABLED=false starts without session revocation, as an explicit choice.)',
+    ]);
+  }
+}
+if (INSECURE_JSON_STORAGE) {
+  console.warn('⚠️  INSECURE JSON STORAGE (ALLOW_INSECURE_JSON_STORAGE=true): sessions are not revoked, signing out ends');
+  console.warn('   nothing on the server, and bans are not checked at sign-in. For throwaway local experiments only.');
+} else if (!SESSION_TRACKING_ENABLED) {
+  console.warn('⚠️  SESSION_TRACKING_ENABLED=false: access tokens cannot be revoked before they expire.');
+}
+// One fixed line an operator can look for after a restart (batch 2B): the
+// effective result, never a configuration value.
+console.log(`🔒 Session storage: ${USE_SQLITE ? 'SQLite' : 'legacy JSON'}, session tracking ${SESSION_TRACKING_ENABLED ? 'on, session table readable' : 'OFF'}; ${STORAGE_POLICY.rules} rules`);
 
 // v2.156.1: Jellyfin and Plex tokens stored in the old XOR form are converted
 // to AES-256-GCM, each table in one transaction. A token that still can't be
@@ -5538,6 +5664,16 @@ function pingFilePaths({ content, encrypted, mediaUrl, declared }) {
 }
 
 // ============ Auth Middleware ============
+
+// A session that could not be checked is refused, as "try again" (503), never
+// admitted (CORTEX-SEC-002). A 401 would tell the client it was signed out.
+function sessionCheckUnavailable(res) {
+  return res.status(503).json({
+    error: 'Your session could not be checked just now. Please try again.',
+    code: 'SESSION_CHECK_UNAVAILABLE',
+  });
+}
+
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
   // Support both Authorization header and query string token (for media streaming)
@@ -5555,6 +5691,10 @@ function authenticateToken(req, res, next) {
     // Validate session if session tracking is enabled
     const validation = validateSession(token);
     if (!validation.valid) {
+      // The check could not be made (CORTEX-SEC-002): deny, but say "try
+      // again" rather than "signed out", so a passing database fault doesn't
+      // sign everyone out.
+      if (validation.unavailable) return sessionCheckUnavailable(res);
       return res.status(401).json({ error: validation.reason });
     }
     // A login ended for reuse, whose sessions predate per-login tracking.
@@ -5565,6 +5705,7 @@ function authenticateToken(req, res, next) {
 
     req.user = decoded;
     req.sessionId = validation.session?.id || null;
+    req.sessionFamilyId = validation.session?.familyId || null;
     req.token = token; // Store token for logout/session operations
 
     // Check account moderation status (v2.37.0)
@@ -5580,18 +5721,21 @@ function authenticateToken(req, res, next) {
       }
     }
 
+    // A token for an account that no longer exists admits nothing (batch 2:
+    // the socket handshake let `null` through, and this path did too).
+    const account = db.findUserById(decoded.userId);
+    if (!account) {
+      return res.status(401).json({ error: 'Account not found', code: 'SESSION_REVOKED' });
+    }
+
     // A remote person's standing is borrowed, and withdrawing it takes effect
     // on their next request rather than whenever their token happens to expire
     // (S-1, v2.105.2). One local read, and only for cross-port rows.
-    const withdrawn = crossPortStandingWithdrawn(db.findUserById(decoded.userId));
+    const withdrawn = crossPortStandingWithdrawn(account);
     if (withdrawn) {
       console.warn(`[cross-port] refusing ${decoded.userId}: ${withdrawn}`);
-      try {
-        if (db.revokeAllUserSessions) db.revokeAllUserSessions(decoded.userId);
-        disconnectUser(decoded.userId, 'Home server no longer authorises this session');
-      } catch (err) {
-        console.error('[cross-port] could not tear down sessions:', err.message);
-      }
+      revokeCrossPortLogins(decoded.userId);
+      disconnectUser(decoded.userId, 'Home server no longer authorises this session');
       return res.status(401).json({
         error: 'Your home server no longer authorises this session. Please sign in again.',
         code: 'SESSION_REVOKED',
@@ -5764,6 +5908,7 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
     });
   } catch (err) {
     console.error('Registration error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Registration failed' });
   }
 });
@@ -5859,6 +6004,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
     });
   } catch (err) {
     console.error('Login error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Login failed' });
   }
 });
@@ -5872,7 +6018,53 @@ app.get('/api/auth/me', authenticateToken, (req, res) => {
     isCrossPort: !!(user.is_cross_port || user.isCrossPort), homeNode: user.home_node || user.homeNode || null });
 });
 
-app.post('/api/auth/logout', authenticateToken, (req, res) => {
+// What a sign-out answer says (batch 2B). The client counts a sign-out as
+// confirmed only when `revoked` is true AND `outcome` is 'revoked' or
+// 'already_revoked'; anything else, including an older server's answer
+// without `outcome`, is shown to the person as not confirmed.
+//   outcome 'revoked'          200  this login's access session and refresh
+//                                    family were revoked, in one transaction
+//   outcome 'already_revoked'  200  the token was valid but its login had
+//                                    already ended: its session row is revoked
+//                                    and nothing in its lineage is still live
+//   outcome 'unsupported'      200  revoked: false. Tracking is off (development
+//                                    only): the refresh family was revoked, the
+//                                    access token can't be. Or JSON storage:
+//                                    nothing can be.
+//   outcome 'failed'           503  LOGOUT_INCOMPLETE: nothing changed; retry
+// Errors before the route (401, 403, 503 SESSION_CHECK_UNAVAILABLE) carry no
+// outcome and confirm nothing.
+
+/**
+ * Before the ordinary check: a sign-out with a token whose login already ended
+ * (signed out elsewhere, revoked from another device) is answered as such,
+ * when that can be established. Established means: the token is genuine and
+ * unexpired, its session row belongs to it and is revoked, it has a lineage
+ * (a refresh family, or a renewal lineage), and nothing in that lineage is
+ * still live. A token with no lineage can't be checked for successors, so it
+ * falls through to the ordinary 401, which the client treats as unconfirmed.
+ * This path changes nothing and returns nothing but the verdict.
+ */
+function answerIfAlreadySignedOut(req, res, next) {
+  if (!SESSION_TRACKING_ENABLED || !db.getSessionByTokenHash || !db.loginHasLiveCredentials) return next();
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) return next();
+  let decoded;
+  try { decoded = jwt.verify(token, JWT_SECRET); } catch { return next(); }
+  try {
+    const row = db.getSessionByTokenHash(hashToken(token));
+    if (!row || !row.revoked || row.userId !== decoded.userId) return next();
+    const lineage = decoded.fam || row.familyId;
+    if (!lineage) return next();
+    if (db.loginHasLiveCredentials(decoded.userId, lineage)) return next();
+    return res.json({ success: true, revoked: true, outcome: 'already_revoked', sessionTracking: true });
+  } catch {
+    return next(); // the ordinary check answers (503 if the store is down)
+  }
+}
+
+app.post('/api/auth/logout', answerIfAlreadySignedOut, authenticateToken, (req, res) => {
   db.updateUserStatus(req.user.userId, 'offline');
 
   // Clean up push subscriptions for this user (prevents stale subs when switching users on same browser)
@@ -5883,35 +6075,71 @@ app.post('/api/auth/logout', authenticateToken, (req, res) => {
     console.error(`Failed to clean push subscriptions for ${req.user.handle}:`, err.message);
   }
 
-  // Revoke the current session
-  if (req.token) {
-    const revoked = revokeSessionByToken(req.token);
-    if (revoked) {
-      // This device's realtime feed goes with the session (v2.105.2).
-      disconnectUser(req.user.userId, 'Signed out');
-      console.log(`📱 Session revoked for: ${req.user.handle}`);
-    } else {
-      console.log(`📱 Session revocation skipped for: ${req.user.handle} (no session found or tracking disabled)`);
-    }
-  } else {
-    console.log(`📱 Logout without token for: ${req.user.handle}`);
+  // Logging out ends this login: its access session, and its refresh family
+  // (v2.75.0: "log out" has to mean the session is gone, not paused), in one
+  // transaction (CORTEX-SEC-003). Either write failing used to be logged and
+  // answered with success, so a device could be told it was signed out while
+  // its refresh token, or its access token, still worked. Now a failure
+  // changes nothing and answers 503 LOGOUT_INCOMPLETE; the client clears its
+  // own credentials either way and tells the person the server didn't confirm.
+  const familyId = currentFamilyId(req);
+  if (!db.revokeLogin) {
+    // Only the explicitly insecure JSON storage lacks it (development only,
+    // see the boot checks): nothing can be revoked there, and the answer says so.
+    return res.json({ success: false, revoked: false, outcome: 'unsupported', sessionTracking: false });
+  }
+  let result;
+  try {
+    result = db.revokeLogin({
+      userId: req.user.userId,
+      tokenHash: SESSION_TRACKING_ENABLED && req.token ? hashToken(req.token) : null,
+      familyId,
+      reason: 'logout',
+    });
+  } catch (err) {
+    console.error('[Auth] Logout could not revoke the login:', err.message);
+    result = null;
+  }
+  // With tracking on, the access session row must actually have been marked
+  // (batch 2B): a revocation that touched nothing is not a revocation.
+  if (!result || (SESSION_TRACKING_ENABLED && result.session !== true)) {
+    return res.status(503).json({
+      error: 'Signing out on the server did not finish. Please try again.',
+      code: 'LOGOUT_INCOMPLETE',
+      revoked: false,
+      outcome: 'failed',
+    });
   }
 
-  // Logging out must end the refresh family too (v2.75.0). Revoking only the
-  // access token would leave a months-long refresh token alive in storage —
-  // "log out" has to mean the session is gone, not paused.
-  const familyId = currentFamilyId(req);
-  if (familyId && db.revokeRefreshFamily) {
-    try {
-      db.revokeRefreshFamily(familyId, 'logout');
-    } catch (err) {
-      console.error('[Auth] Refresh family revocation on logout failed:', err.message);
-    }
-  }
+  // This device's realtime feed goes with the session (v2.105.2), and only
+  // this device's (CORTEX-SEC-005): closing every socket on the account made
+  // the person's other devices drop and reconnect.
+  disconnectLogin(req.user.userId, { token: req.token, familyId }, 'Signed out');
+  console.log(`📱 Signed out: ${req.user.handle}`);
 
   // Log logout
   if (db.logActivity) db.logActivity(req.user.userId, 'logout', 'user', req.user.userId, getRequestMeta(req));
-  res.json({ success: true });
+
+  if (!SESSION_TRACKING_ENABLED) {
+    // Batch 2B: this used to answer `revoked: true` although the access token
+    // went on working until it expired (tracking off is development only).
+    return res.json({
+      success: false,
+      revoked: false,
+      outcome: 'unsupported',
+      access: 'not-revocable',
+      refresh: familyId && !familyId.startsWith('lin-') ? 'revoked' : 'none',
+      sessionTracking: false,
+    });
+  }
+  res.json({
+    success: true,
+    revoked: true,
+    outcome: 'revoked',
+    access: 'revoked',
+    refresh: familyId && !familyId.startsWith('lin-') ? 'revoked' : 'none',
+    sessionTracking: true,
+  });
 });
 
 // ============ Step-up re-authentication (v2.75.0) ============
@@ -6031,6 +6259,89 @@ function crossPortStandingWithdrawn(user) {
   if (!node) return `${user.home_node} is no longer a peer`;
   if (node.status !== 'active') return `${user.home_node} is ${node.status}`;
   return null;
+}
+
+/**
+ * The authorisation decision made again at the moment credentials are issued
+ * (batch 2B). Renewal and refresh check the session, the account and its
+ * standing, then await (the home node, a password hash), then issue. A
+ * sign-out, a session revocation, a ban or a node suspension that completed
+ * during the await used to go unseen, and the replacement it issued outlived
+ * the revocation. Callers run this and their writes in one `atomically`
+ * transaction with no await between them: a revocation either committed
+ * before (and this sees it) or commits after (and covers what was written).
+ *
+ * Returns null to proceed, or the refusal: { status, body, withdrawn, moderated }.
+ */
+function authorisationAtIssuance({ token = null, userId, familyId = null }) {
+  if (token) {
+    const v = validateSession(token);
+    if (!v.valid) {
+      if (v.unavailable) {
+        return { status: 503, body: { error: 'Your session could not be checked just now. Please try again.', code: 'SESSION_CHECK_UNAVAILABLE' } };
+      }
+      return { status: 401, body: { error: 'Session ended. Please sign in again.', code: 'SESSION_REVOKED' } };
+    }
+  }
+  if (familyId && deadRefreshFamilies.has(familyId)) {
+    return { status: 401, body: { error: 'This session was ended for security reasons. Please sign in again.', code: 'SESSION_REVOKED' } };
+  }
+  const account = db.findUserById(userId);
+  if (!account) return { status: 401, body: { error: 'Account not found', code: 'SESSION_REVOKED' } };
+  if (db.getUserAccountStatus) {
+    const status = db.getUserAccountStatus(userId);
+    if (status && (status.accountStatus === 'disabled' || status.accountStatus === 'banned')) {
+      return {
+        moderated: status.accountStatus,
+        status: 403,
+        body: {
+          error: `Account ${status.accountStatus}`,
+          code: status.accountStatus === 'disabled' ? 'ACCOUNT_DISABLED' : 'ACCOUNT_BANNED',
+          reason: status.moderationReason || 'No reason provided',
+        },
+      };
+    }
+  }
+  if (crossPortStandingWithdrawn(account)) {
+    return {
+      withdrawn: true,
+      status: 401,
+      body: { error: 'Your home server no longer authorises this session. Please sign in again.', code: 'SESSION_REVOKED' },
+    };
+  }
+  return null;
+}
+
+/**
+ * End every login of a cross-port person whose home node no longer vouches
+ * for them: their access sessions and refresh tokens (CORTEX-SEC-004). Used by
+ * the REST check, the socket handshake, the socket sweep and the admin routes
+ * that suspend or remove a node. Only explicit withdrawal reaches here; an
+ * unreachable home node is handled by verifyCrossPortStanding's offline grace.
+ * Callers close the sockets. A failure is logged, not thrown: the refusal does
+ * not depend on it, because standing is read from the node row on every
+ * request and every handshake.
+ */
+function revokeCrossPortLogins(userId) {
+  try {
+    // One transaction (batch 2B), the same one Force Logout uses.
+    if (db.revokeAllLogins) db.revokeAllLogins(userId, 'cross-port-withdrawn');
+    return true;
+  } catch (err) {
+    console.error('[cross-port] could not revoke sessions:', err.message);
+    return false;
+  }
+}
+
+/**
+ * Close the sockets of everyone whose home is the node (by the list taken
+ * before its standing changed). Their logins were already ended, in the same
+ * transaction as the change (db.updateFederationNode / deleteFederationNode,
+ * batch 2B); a socket missed here still fails the sweep's session check.
+ */
+function disconnectCrossPortPeople(userIds) {
+  for (const id of userIds) disconnectUser(id, 'Home server no longer authorises this session');
+  return userIds.length;
 }
 
 async function verifyCrossPortStanding(user) {
@@ -6185,8 +6496,9 @@ app.post('/api/auth/token/refresh', refreshLimiter, async (req, res) => {
   if (user.is_cross_port) {
     const standing = await verifyCrossPortStanding(user);
     if (standing.state !== 'ok') {
-      db.revokeRefreshFamily(record.familyId, `cross-port-${standing.state}`);
-      if (db.revokeAllUserSessions) db.revokeAllUserSessions(user.id);
+      // Every login the person has, in one transaction (batch 2B); the answer
+      // below is a refusal whatever this manages.
+      revokeCrossPortLogins(user.id);
       disconnectUser(user.id, 'Home server no longer authorises this session');
       if (db.logActivity) {
         db.logActivity(user.id, 'cross_port_session_revoked', 'user', user.id,
@@ -6206,68 +6518,97 @@ app.post('/api/auth/token/refresh', refreshLimiter, async (req, res) => {
   // received the new one, the answer was lost: send the same new token again.
   // Only when the new one is confirmed does a second presentation of this one
   // mean two parties hold it, and then only this login ends.
-  // Decided here, after the only await above, from the row as it is now: two
-  // presentations racing each other must not both mint a token.
-  record = db.getRefreshTokenById(record.id) || record;
-  if (record.revokedAt) {
-    return res.status(401).json({ error: 'Session ended. Please sign in again.', code: 'SESSION_REVOKED' });
-  }
-  let resend = null;
-  if (record.usedAt) {
-    const child = db.getLiveChildRefreshToken(record.id);
-    const secret = child && !child.confirmedAt ? openSwapSecret(child.pendingSecret) : null;
-    if (!secret) {
-      endLoginForReuse(record, req);
-      return res.status(401).json({
-        error: 'This session was ended for security reasons. Please sign in again.',
-        code: 'SESSION_REVOKED',
-      });
-    }
-    resend = { child, secret };
-  }
-
+  //
+  // Batch 2B: everything from here to the response is decided and written in
+  // one transaction, after the only await above, from the rows as they are
+  // now. The token's row must still exist and be live, the account and its
+  // standing are checked again, and the new refresh token, the access session
+  // and the "used" mark commit together or not at all. A sign-out, revocation,
+  // ban or node suspension that completed during the await is seen here; one
+  // that comes after finds these rows and revokes them too. Two presentations
+  // racing each other still cannot both mint a token.
+  let outcome;
   try {
-    const policy = getSecurityPolicy();
+    outcome = atomically(() => {
+      const current = db.getRefreshTokenById(record.id);
+      if (!current || current.revokedAt) {
+        return { refuse: { status: 401, body: { error: 'Session ended. Please sign in again.', code: 'SESSION_REVOKED' } } };
+      }
+      const refusal = authorisationAtIssuance({ userId: current.userId, familyId: current.familyId });
+      if (refusal) return { refuse: refusal };
 
-    // The new refresh token: the one already sent, if this is a resend, or a
-    // fresh one. The presented token is not retired by this — only by the client
-    // confirming the new one.
-    const next = resend
-      ? { id: resend.child.id, token: resend.secret, expiresAt: resend.child.expiresAt }
-      : issueRefreshToken(user.id, req, {
-          familyId: record.familyId,
-          parentId: record.id,
-          absoluteExpiresAt: record.absoluteExpiresAt,
-        });
-    if (resend) console.log(`🔁 [Auth] Resent an unconfirmed refresh swap for ${user.handle}: its answer never arrived`);
+      let resend = null;
+      if (current.usedAt) {
+        const child = db.getLiveChildRefreshToken(current.id);
+        const secret = child && !child.confirmedAt ? openSwapSecret(child.pendingSecret) : null;
+        if (!secret) return { reuse: current };
+        resend = { child, secret };
+      }
 
-    // `rt` names the refresh token this access token travelled with: using it
-    // is the client's receipt for that token.
-    const accessToken = jwt.sign(
-      { userId: user.id, handle: user.handle, jti: crypto.randomUUID(), fam: record.familyId, rt: next.id },
-      JWT_SECRET,
-      { expiresIn: `${policy.accessTokenMinutes}m` }
-    );
-    createSession(user.id, accessToken, req);
+      const policy = getSecurityPolicy();
+      // The new refresh token: the one already sent, if this is a resend, or a
+      // fresh one. The presented token is not retired by this — only by the client
+      // confirming the new one.
+      const next = resend
+        ? { id: resend.child.id, token: resend.secret, expiresAt: resend.child.expiresAt }
+        : issueRefreshToken(user.id, req, {
+            familyId: current.familyId,
+            parentId: current.id,
+            absoluteExpiresAt: current.absoluteExpiresAt,
+          });
 
-    if (!resend) db.markRefreshTokenUsed(record.id);
+      // `rt` names the refresh token this access token travelled with: using it
+      // is the client's receipt for that token.
+      const accessToken = jwt.sign(
+        { userId: user.id, handle: user.handle, jti: crypto.randomUUID(), fam: current.familyId, rt: next.id },
+        JWT_SECRET,
+        { expiresIn: `${policy.accessTokenMinutes}m` }
+      );
+      createSession(user.id, accessToken, req);
 
-    res.json({
-      token: accessToken,
-      refreshToken: next.token,
-      sessionExpiresAt: next.expiresAt,
-      user: {
-        id: user.id, handle: user.handle, email: user.email, displayName: user.displayName,
-        avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null,
-        nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin,
-        role: user.role || (user.isAdmin ? 'admin' : 'user'),
-        preferences: resolvePreferences(user), preferenceOverrides: user.preferences || {},
-      },
+      if (!resend) db.markRefreshTokenUsed(current.id);
+      return { accessToken, next, resent: !!resend };
     });
   } catch (err) {
+    // Nothing was written: the presented token is as it was, and a retry works.
     console.error('[Auth] Rotation failed:', err.message);
-    res.status(500).json({ error: 'Refresh failed' });
+    return credentialsUnavailable(res, 'Refreshing your session');
   }
+
+  if (outcome.reuse) {
+    endLoginForReuse(outcome.reuse, req);
+    return res.status(401).json({
+      error: 'This session was ended for security reasons. Please sign in again.',
+      code: 'SESSION_REVOKED',
+    });
+  }
+  if (outcome.refuse) {
+    const r = outcome.refuse;
+    if (r.moderated) {
+      try { db.revokeRefreshFamily(record.familyId, `account-${r.moderated}`); } catch (err) {
+        console.error('[Auth] Could not revoke a moderated account\'s refresh family:', err.message);
+      }
+      disconnectUser(record.userId, `Account ${r.moderated}`);
+    } else if (r.withdrawn) {
+      revokeCrossPortLogins(record.userId);
+      disconnectUser(record.userId, 'Home server no longer authorises this session');
+    }
+    return res.status(r.status).json(r.body);
+  }
+  if (outcome.resent) console.log(`🔁 [Auth] Resent an unconfirmed refresh swap for ${user.handle}: its answer never arrived`);
+
+  res.json({
+    token: outcome.accessToken,
+    refreshToken: outcome.next.token,
+    sessionExpiresAt: outcome.next.expiresAt,
+    user: {
+      id: user.id, handle: user.handle, email: user.email, displayName: user.displayName,
+      avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null,
+      nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin,
+      role: user.role || (user.isAdmin ? 'admin' : 'user'),
+      preferences: resolvePreferences(user), preferenceOverrides: user.preferences || {},
+    },
+  });
 });
 
 // The client's explicit receipt for a refresh swap (v2.146.1). authenticateToken
@@ -6317,12 +6658,26 @@ app.post('/api/auth/refresh', loginLimiter, authenticateToken, async (req, res) 
     // Also an upgrade point (v2.81.2): this is where a legacy session lands
     // when its token nears expiry, and the user has just proved their password.
     // Issuing rotating credentials here migrates them without a full logout.
-    const creds = issueAuthCredentials(user, req, {
-      sessionDuration,
-      supportsRefresh: req.body.supportsRefresh === true,
-      sessionOnly: req.body.sessionOnly === true,
-      replaces: req.token || null,
-    });
+    //
+    // Batch 2B: the session and the account are checked again after the
+    // password comparison (an await), in the same transaction as the issue.
+    let creds;
+    try {
+      creds = atomically(() => {
+        const refusal = authorisationAtIssuance({ token: req.token, userId: user.id, familyId: currentFamilyId(req) });
+        if (refusal) return { refuse: refusal };
+        return issueAuthCredentialsNow(user, req, {
+          sessionDuration,
+          supportsRefresh: req.body.supportsRefresh === true,
+          sessionOnly: req.body.sessionOnly === true,
+          replaces: req.token || null,
+        });
+      });
+    } catch (err) {
+      console.error('[Auth] Session refresh could not be issued:', err.message);
+      return credentialsUnavailable(res, 'Refreshing your session');
+    }
+    if (creds.refuse) return res.status(creds.refuse.status).json(creds.refuse.body);
     const token = creds.token;
     console.log(`🔄 Session refreshed for: ${user.handle}${creds.refreshToken ? ' (rotating)' : ` with ${sessionDuration} session`}`);
 
@@ -6363,8 +6718,8 @@ app.post('/api/auth/renew', loginLimiter, authenticateToken, async (req, res) =>
     if (renewing?.is_cross_port) {
       const standing = await verifyCrossPortStanding(renewing);
       if (standing.state !== 'ok') {
-        revokeSessionByToken(req.token);
-        if (db.revokeAllUserSessions) db.revokeAllUserSessions(renewing.id);
+        // Every login the person has, in one transaction (batch 2B).
+        revokeCrossPortLogins(renewing.id);
         disconnectUser(renewing.id, 'Home server no longer authorises this session');
         if (db.logActivity) {
           db.logActivity(renewing.id, 'cross_port_session_revoked', 'user', renewing.id,
@@ -6385,12 +6740,61 @@ app.post('/api/auth/renew', loginLimiter, authenticateToken, async (req, res) =>
     // `rep`: the old session is retired when this token is first used, not
     // when it is sent (v2.146.1). Until then the client may still hold only
     // the old one.
-    const newToken = jwt.sign(
-      { userId: req.user.userId, handle: req.user.handle, jti: crypto.randomUUID(), rep: hashToken(req.token) },
-      JWT_SECRET,
-      { expiresIn: originalDurationSecs }
-    );
-    createSession(req.user.userId, newToken, req);
+    //
+    // Batch 2B. The await above (the home node) used to be followed straight
+    // by the issue, so a sign-out, session revocation, ban or suspension that
+    // completed meanwhile was never seen, and the new token outlived it. Now
+    // the decision is made again, from the rows as they are, in the same
+    // transaction as the issue. And the new token keeps its predecessor's
+    // lineage: the refresh family when there is one (it was dropped, so a
+    // renewed token escaped its family's revocation), or for a family-less
+    // legacy token a lineage both session rows carry, so signing out or
+    // revoking either one reaches the other.
+    //
+    // Batch 2D. The lineage is read from the session row here, inside the
+    // transaction, never from what the request carried before the await
+    // (req.sessionFamilyId): two renewals of one family-less token both saw
+    // "none" before their wait, the first gave the row a lineage, and the
+    // second minted a token under a second one that the sign-out never
+    // reached. A token's own `fam` claim is fixed when signed, so it stands.
+    let issued;
+    try {
+      issued = atomically(() => {
+        const tokenHash = hashToken(req.token);
+        const claimed = typeof req.user?.fam === 'string' ? req.user.fam : null;
+        const stored = !claimed && SESSION_TRACKING_ENABLED ? (db.getSessionByTokenHash(tokenHash)?.familyId || null) : null;
+        const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: claimed || stored });
+        if (refusal) return { refuse: refusal };
+        let lineage = claimed || stored;
+        if (!lineage && SESSION_TRACKING_ENABLED && db.adoptSessionLineage) {
+          lineage = db.adoptSessionLineage(tokenHash, `lin-${crypto.randomUUID()}`);
+          // The row was just found valid in this transaction; a lineage that
+          // can't be read back is a storage failure, so issue nothing.
+          if (!lineage) throw new Error('the session lineage could not be recorded');
+        }
+        // Tracking off (development only): no rows, nothing to share.
+        if (!lineage) lineage = `lin-${crypto.randomUUID()}`;
+        const token = jwt.sign(
+          { userId: req.user.userId, handle: req.user.handle, jti: crypto.randomUUID(), fam: lineage, rep: hashToken(req.token) },
+          JWT_SECRET,
+          { expiresIn: originalDurationSecs }
+        );
+        createSession(req.user.userId, token, req);
+        return { token };
+      });
+    } catch (err) {
+      console.error('[Auth] Session renewal could not be issued:', err.message);
+      return credentialsUnavailable(res, 'Renewing your session');
+    }
+    if (issued.refuse) {
+      const r = issued.refuse;
+      if (r.withdrawn) {
+        revokeCrossPortLogins(req.user.userId);
+        disconnectUser(req.user.userId, 'Home server no longer authorises this session');
+      }
+      return res.status(r.status).json(r.body);
+    }
+    const newToken = issued.token;
     const user = db.findUserById(req.user.userId);
 
     if (db.logActivity) db.logActivity(req.user.userId, 'session_auto_renew', 'user', req.user.userId, getRequestMeta(req));
@@ -6464,6 +6868,7 @@ app.post('/api/auth/reauth', loginLimiter, async (req, res) => {
     });
   } catch (err) {
     console.error('Re-auth error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Re-authentication failed' });
   }
 });
@@ -6521,7 +6926,17 @@ app.post('/api/auth/sessions/:id/revoke', authenticateToken, requireStepUp, (req
       return res.status(400).json({ error: 'Use logout to revoke current session' });
     }
 
-    const revoked = db.revokeSession(sessionId);
+    // The device's whole login goes, not just this access session: its
+    // refresh token used to keep working, and its next refresh signed it back
+    // in (batch 2). Never the caller's own login, which an older session of
+    // this device would share.
+    const ownFamily = currentFamilyId(req);
+    const familyId = session.familyId && session.familyId !== ownFamily ? session.familyId : null;
+    const { session: revoked } = db.revokeLoginBySession
+      ? db.revokeLoginBySession(req.user.userId, sessionId, { familyId })
+      : { session: db.revokeSession(sessionId) };
+    // Its socket closes now, not at the next sweep.
+    disconnectRevokedSessions(req.user.userId);
     if (revoked) {
       console.log(`📱 Session ${sessionId} revoked by user: ${req.user.handle}`);
       if (db.logActivity) db.logActivity(req.user.userId, 'session_revoked', 'session', sessionId, getRequestMeta(req));
@@ -6545,7 +6960,11 @@ app.post('/api/auth/sessions/revoke-all', authenticateToken, requireStepUp, (req
     const currentSession = db.getSessionByTokenHash(currentTokenHash);
     const currentSessionId = currentSession?.id || null;
 
-    const revoked = db.revokeAllUserSessions(req.user.userId, currentSessionId);
+    // Their refresh tokens too, in the same transaction (batch 2): revoking
+    // only access sessions let each device refresh straight back in.
+    const revoked = db.revokeOtherLogins
+      ? db.revokeOtherLogins(req.user.userId, { exceptSessionId: currentSessionId, exceptFamilyId: currentFamilyId(req) }).sessions
+      : db.revokeAllUserSessions(req.user.userId, currentSessionId);
     // "Sign out my other devices" has to reach those devices' sockets, which is
     // the whole point of asking (v2.105.2) — and only theirs.
     disconnectRevokedSessions(req.user.userId);
@@ -7435,6 +7854,7 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
     });
   } catch (err) {
     console.error('MFA verify error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Failed to verify MFA' });
   }
 });
@@ -16434,6 +16854,7 @@ app.post('/api/cross-port/session', async (req, res) => {
     });
   } catch (err) {
     console.error('Cross-port session error:', err);
+    if (answerModeratedAtIssuance(err, res)) return;
     res.status(500).json({ error: 'Failed to create cross-port session' });
   }
 });
@@ -17957,6 +18378,15 @@ app.post('/api/admin/users/:id/reset-password', authenticateToken, async (req, r
 });
 
 // Force logout all sessions for a user (moderator+)
+//
+// Batch 2B. This used to set the person's presence to offline and nothing
+// else: every access token, refresh token and live connection carried on, and
+// the answer said so in small print, while the activity log recorded an
+// "Admin Force Logout". It now does what the name says, with the same
+// account-wide revocation used elsewhere: every access session and every
+// refresh token, in one transaction, then every socket. If the revocation
+// fails, nothing changed and the answer is 503, never success. A moderator
+// may only force out someone of lower rank (the same rule as disable and ban).
 app.post('/api/admin/users/:id/force-logout', authenticateToken, (req, res) => {
   try {
     const admin = db.findUserById(req.user.userId);
@@ -17968,12 +18398,32 @@ app.post('/api/admin/users/:id/force-logout', authenticateToken, (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    // Update user status to offline
-    db.updateUserStatus(targetUserId, 'offline');
+    // Cannot moderate users of equal or higher role
+    if (ROLE_HIERARCHY[getUserRole(targetUser)] >= ROLE_HIERARCHY[getUserRole(admin)]) {
+      return res.status(403).json({ error: 'Cannot moderate users of equal or higher role' });
+    }
 
-    // Note: True session invalidation would require token version tracking or token blacklisting
-    // For now, we just update status. The user's existing tokens remain valid until expiry.
-    // Full implementation would need a tokenVersion field in users table that gets checked on every request.
+    if (!db.revokeAllLogins) {
+      return res.status(501).json({
+        success: false, revoked: false, code: 'FORCE_LOGOUT_UNSUPPORTED',
+        error: 'This storage cannot revoke sessions.',
+      });
+    }
+
+    let ended;
+    try {
+      ended = db.revokeAllLogins(targetUserId, 'force-logout');
+    } catch (err) {
+      console.error('[Admin] Force logout could not revoke the logins:', err.message);
+      return res.status(503).json({
+        success: false, revoked: false, code: 'FORCE_LOGOUT_INCOMPLETE',
+        error: 'The sessions could not be ended. Nothing was changed; please try again.',
+      });
+    }
+
+    // Only after the revocation is durable: their sockets, and their presence.
+    disconnectUser(targetUserId, 'Signed out by a moderator');
+    db.updateUserStatus(targetUserId, 'offline');
 
     // Log the action
     if (db.logModerationAction) {
@@ -17985,9 +18435,22 @@ app.post('/api/admin/users/:id/force-logout', authenticateToken, (req, res) => {
 
     console.log(`Admin ${admin.handle} forced logout for user ${targetUser.handle}`);
 
+    if (!SESSION_TRACKING_ENABLED) {
+      // Development only: refresh tokens and sockets are gone, access tokens
+      // can't be revoked and work until they expire.
+      return res.json({
+        success: false, revoked: false, outcome: 'unsupported',
+        refreshTokens: ended.refreshTokens,
+        message: 'Refresh tokens revoked and connections closed, but session tracking is off: access tokens remain valid until they expire.',
+      });
+    }
     res.json({
       success: true,
-      message: 'User status set to offline. Note: Existing tokens remain valid until expiry.'
+      revoked: true,
+      outcome: 'revoked',
+      sessions: ended.sessions,
+      refreshTokens: ended.refreshTokens,
+      message: `Signed @${targetUser.handle} out everywhere.`,
     });
   } catch (err) {
     console.error('Force logout error:', err);
@@ -18092,6 +18555,26 @@ app.put('/api/admin/users/:id/role', authenticateToken, requireStepUp, (req, res
 
 // ============ Account Moderation Endpoints (v2.37.0) ============
 
+// Batch 2C (CORTEX-SEC-010): a ban, disable or reinstatement whose revocation
+// could not be recorded changed nothing, and says so.
+function accountModerationIncomplete(res) {
+  return res.status(503).json({
+    success: false, revoked: false, code: 'MODERATION_INCOMPLETE',
+    error: 'The account\'s sessions could not be ended, so its status was not changed. Please try again.',
+  });
+}
+
+// What a completed status change ended. With session tracking off
+// (development only) access tokens can't be revoked, so it does not claim to.
+function loginsEnded(changed) {
+  const ended = changed?.revoked || { sessions: 0, refreshTokens: 0 };
+  return {
+    revoked: SESSION_TRACKING_ENABLED,
+    sessions: ended.sessions,
+    refreshTokens: ended.refreshTokens,
+  };
+}
+
 // Disable user account (moderator+)
 app.post('/api/admin/users/:id/disable', authenticateToken, (req, res) => {
   try {
@@ -18122,10 +18605,18 @@ app.post('/api/admin/users/:id/disable', authenticateToken, (req, res) => {
       return res.status(400).json({ error: `User is already ${targetUser.accountStatus}` });
     }
 
-    db.updateAccountStatus(targetUserId, 'disabled', reason.trim(), admin.id);
+    // The status change and the end of every login (access sessions and
+    // refresh tokens) are one transaction in the database layer (batch 2C,
+    // CORTEX-SEC-010). If it fails nothing changed, and the moderator is told.
+    let changed;
+    try {
+      changed = db.updateAccountStatus(targetUserId, 'disabled', reason.trim(), admin.id);
+    } catch (err) {
+      console.error('[Admin] disable could not be recorded with its revocation:', err.message);
+      return accountModerationIncomplete(res);
+    }
 
-    // Revoke all sessions and disconnect WebSocket
-    if (db.revokeAllUserSessions) db.revokeAllUserSessions(targetUserId);
+    // Only once that is durable: their sockets.
     broadcastToUser(targetUserId, { type: 'account_moderated', status: 'disabled', reason: reason.trim() });
     disconnectUser(targetUserId, 'Account disabled');
 
@@ -18133,7 +18624,7 @@ app.post('/api/admin/users/:id/disable', authenticateToken, (req, res) => {
     if (db.logActivity) db.logActivity(admin.id, 'admin_disable_account', 'user', targetUserId, getRequestMeta(req));
 
     console.log(`Admin ${admin.handle} disabled account: ${targetUser.handle} — ${reason.trim()}`);
-    res.json({ success: true, message: `Account @${targetUser.handle} disabled` });
+    res.json({ success: true, message: `Account @${targetUser.handle} disabled`, ...loginsEnded(changed) });
   } catch (err) {
     console.error('Disable account error:', err);
     res.status(500).json({ error: 'Failed to disable account' });
@@ -18169,9 +18660,18 @@ app.post('/api/admin/users/:id/ban', authenticateToken, (req, res) => {
       return res.status(400).json({ error: `User is already ${targetUser.accountStatus}` });
     }
 
-    db.updateAccountStatus(targetUserId, 'banned', reason.trim(), admin.id);
+    // The status change and the end of every login (access sessions and
+    // refresh tokens) are one transaction in the database layer (batch 2C,
+    // CORTEX-SEC-010). If it fails nothing changed, and the moderator is told.
+    let changed;
+    try {
+      changed = db.updateAccountStatus(targetUserId, 'banned', reason.trim(), admin.id);
+    } catch (err) {
+      console.error('[Admin] ban could not be recorded with its revocation:', err.message);
+      return accountModerationIncomplete(res);
+    }
 
-    if (db.revokeAllUserSessions) db.revokeAllUserSessions(targetUserId);
+    // Only once that is durable: their sockets.
     broadcastToUser(targetUserId, { type: 'account_moderated', status: 'banned', reason: reason.trim() });
     disconnectUser(targetUserId, 'Account banned');
 
@@ -18179,7 +18679,7 @@ app.post('/api/admin/users/:id/ban', authenticateToken, (req, res) => {
     if (db.logActivity) db.logActivity(admin.id, 'admin_ban_account', 'user', targetUserId, getRequestMeta(req));
 
     console.log(`Admin ${admin.handle} banned account: ${targetUser.handle} — ${reason.trim()}`);
-    res.json({ success: true, message: `Account @${targetUser.handle} banned` });
+    res.json({ success: true, message: `Account @${targetUser.handle} banned`, ...loginsEnded(changed) });
   } catch (err) {
     console.error('Ban account error:', err);
     res.status(500).json({ error: 'Failed to ban account' });
@@ -18202,13 +18702,22 @@ app.post('/api/admin/users/:id/reinstate', authenticateToken, (req, res) => {
       return res.status(400).json({ error: 'User account is already active' });
     }
 
-    db.updateAccountStatus(targetUserId, 'active', null, null);
+    // Reinstating makes the person eligible to sign in again; it never brings
+    // back a login from before (batch 2C): those are ended with the change.
+    let changed;
+    try {
+      changed = db.updateAccountStatus(targetUserId, 'active', null, null);
+    } catch (err) {
+      console.error('[Admin] Reinstatement could not be recorded with its revocation:', err.message);
+      return accountModerationIncomplete(res);
+    }
+    disconnectUser(targetUserId, 'Account reinstated; please sign in again');
 
     if (db.logModerationAction) db.logModerationAction(admin.id, 'reinstate_account', 'user', targetUserId, `Reinstated from ${targetUser.accountStatus}`);
     if (db.logActivity) db.logActivity(admin.id, 'admin_reinstate_account', 'user', targetUserId, getRequestMeta(req));
 
     console.log(`Admin ${admin.handle} reinstated account: ${targetUser.handle}`);
-    res.json({ success: true, message: `Account @${targetUser.handle} reinstated` });
+    res.json({ success: true, message: `Account @${targetUser.handle} reinstated`, ...loginsEnded(changed) });
   } catch (err) {
     console.error('Reinstate account error:', err);
     res.status(500).json({ error: 'Failed to reinstate account' });
@@ -18447,14 +18956,27 @@ app.post('/api/admin/moderation-appeals/:id/resolve', authenticateToken, (req, r
     }
 
     const appealId = req.params.id;
-    const result = db.resolveAppeal(appealId, status, adminResponse || null, admin.id);
+    // Resolving the appeal and, if approved, reinstating the account (which
+    // ends every login from before, batch 2C) are one transaction: an approval
+    // is never recorded without its reinstatement, or the other way round.
+    let result;
+    try {
+      result = atomically(() => {
+        const resolved = db.resolveAppeal(appealId, status, adminResponse || null, admin.id);
+        if (resolved && status === 'approved') db.updateAccountStatus(resolved.userId, 'active', null, null);
+        return resolved;
+      });
+    } catch (err) {
+      console.error('[Admin] Appeal resolution could not be recorded:', err.message);
+      return accountModerationIncomplete(res);
+    }
     if (!result) {
       return res.status(404).json({ error: 'Appeal not found' });
     }
 
-    // If approved, reinstate the user
+    // If approved, the user was reinstated above
     if (status === 'approved') {
-      db.updateAccountStatus(result.userId, 'active', null, null);
+      disconnectUser(result.userId, 'Account reinstated; please sign in again');
       if (db.logModerationAction) db.logModerationAction(admin.id, 'reinstate_via_appeal', 'user', result.userId, 'Appeal approved');
       if (db.logActivity) db.logActivity(admin.id, 'admin_reinstate_via_appeal', 'user', result.userId, getRequestMeta(req));
     }
@@ -19955,9 +20477,32 @@ app.put('/api/admin/federation/nodes/:id', authenticateToken, (req, res) => {
     updates.status = req.body.status;
   }
 
-  const node = db.updateFederationNode(nodeId, updates);
+  // Suspending or blocking a node is deliberate and takes effect at once
+  // (CORTEX-SEC-004): its people's logins end and their sockets close now,
+  // not at their next request or the next sweep. Batch 2B: the logins end in
+  // the same transaction as the status change (db.updateFederationNode), and
+  // restoring a node ends any its people still had. If that fails, nothing
+  // changed and the answer says so; it is never reported as done.
+  let before;
+  let people = [];
+  let node;
+  try {
+    before = db.getFederationNode(nodeId);
+    if (before && db.getCrossPortUserIdsByHomeNode) people = db.getCrossPortUserIdsByHomeNode(before.nodeName);
+    node = db.updateFederationNode(nodeId, updates);
+  } catch (err) {
+    console.error('[cross-port] node update failed; nothing was changed:', err.message);
+    return res.status(503).json({
+      error: 'The node could not be updated, and its people could not be signed out. Nothing was changed; please try again.',
+      code: 'FEDERATION_UPDATE_INCOMPLETE',
+    });
+  }
   if (!node) {
     return res.status(404).json({ error: 'Federation node not found' });
+  }
+  if (before?.status === 'active' && node.status !== 'active') {
+    const ended = disconnectCrossPortPeople(people);
+    if (ended) console.log(`[cross-port] ${ended} account(s) signed out: their home node is now ${node.status}`);
   }
 
   // Refresh decoy targets on status change (v2.28.0)
@@ -19972,11 +20517,29 @@ app.delete('/api/admin/federation/nodes/:id', authenticateToken, (req, res) => {
   if (!requireRole(user, ROLES.ADMIN, res)) return;
 
   const nodeId = sanitizeInput(req.params.id);
-  const deleted = db.deleteFederationNode(nodeId);
+  // Unpairing ends its people's logins at once (CORTEX-SEC-004), in the same
+  // transaction as the deletion (batch 2B): if they can't be ended, the node
+  // stays and the answer says so.
+  let people = [];
+  let deleted;
+  try {
+    const before = db.getFederationNode(nodeId);
+    if (before && db.getCrossPortUserIdsByHomeNode) people = db.getCrossPortUserIdsByHomeNode(before.nodeName);
+    deleted = db.deleteFederationNode(nodeId);
+  } catch (err) {
+    console.error('[cross-port] node removal failed; nothing was changed:', err.message);
+    return res.status(503).json({
+      error: 'The node could not be removed, and its people could not be signed out. Nothing was changed; please try again.',
+      code: 'FEDERATION_UPDATE_INCOMPLETE',
+    });
+  }
 
   if (!deleted) {
     return res.status(404).json({ error: 'Federation node not found' });
   }
+
+  const ended = disconnectCrossPortPeople(people);
+  if (ended) console.log(`[cross-port] ${ended} account(s) signed out: their home node was removed`);
 
   res.json({ success: true });
 });
@@ -29098,12 +29661,22 @@ app.post('/api/pings/:id/reparent', authenticateToken, (req, res) => {
 // DEPRECATED: These endpoints are deprecated as of v1.10.0. Use /api/pings/* instead.
 // They will be removed in a future version.
 
+// The templates below are the routes that use deprecatedEndpoint; `token` is
+// authenticateToken's query fallback, the one parameter worth naming.
+const DEPRECATED_ROUTES = ['/api/messages', '/api/messages/:id', '/api/messages/:id/react', '/api/messages/:id/read'];
+const DEPRECATED_QUERY_NAMES = ['token'];
+
 // Middleware to add deprecation headers and log usage
 const deprecatedEndpoint = (req, res, next) => {
   res.set('X-Deprecated', 'true');
   res.set('X-Deprecated-Message', 'This endpoint is deprecated. Use /api/pings/* instead.');
   res.set('Sunset', 'Sat, 01 Mar 2026 00:00:00 GMT');
-  console.warn(`⚠️ DEPRECATED: ${req.method} ${req.originalUrl} called by user ${req.user?.userId || 'unknown'}`);
+  // Fixed fields only (CORTEX-SEC-001, batch 1C): authenticateToken accepts
+  // `?token=`, and a caller chooses the path segments and the query's
+  // parameter names. So the line holds the method, the matched route
+  // template, the recognised parameter names (others counted) and the
+  // server-generated user id; nothing the caller typed.
+  console.warn(`⚠️ ${deprecatedCallLine(req, { routes: DEPRECATED_ROUTES, queryNames: DEPRECATED_QUERY_NAMES })}`);
   next();
 };
 
@@ -32084,6 +32657,15 @@ wss.on('connection', (ws, req) => {
           // revocation; it just takes the slow door.
           const validation = validateSession(message.token);
           const deadLogin = decoded.fam && deadRefreshFamilies.has(decoded.fam);
+          if (validation.unavailable) {
+            // Not checked is not admitted (CORTEX-SEC-002). 1013: try again
+            // later; the client reconnects on its own.
+            ws.send(JSON.stringify({
+              type: 'auth_error', error: 'Session could not be checked', code: 'SESSION_CHECK_UNAVAILABLE',
+            }));
+            ws.close(1013, 'Session check unavailable');
+            return;
+          }
           if (!validation.valid || deadLogin) {
             ws.send(JSON.stringify({
               type: 'auth_error', error: validation.reason || 'Session ended', code: 'SESSION_REVOKED',
@@ -32093,8 +32675,14 @@ wss.on('connection', (ws, req) => {
           }
           settleHandshake(decoded);
 
-          userId = decoded.userId;
-          const user = db.findUserById(userId);
+          const user = db.findUserById(decoded.userId);
+          // An account that no longer exists is refused (batch 2; `user &&`
+          // below used to let it through).
+          if (!user) {
+            ws.send(JSON.stringify({ type: 'auth_error', error: 'Account not found', code: 'SESSION_REVOKED' }));
+            ws.close(1008, 'Account not found');
+            return;
+          }
 
           // Check account moderation status (v2.37.0)
           if (user && (user.accountStatus === 'disabled' || user.accountStatus === 'banned')) {
@@ -32103,6 +32691,23 @@ wss.on('connection', (ws, req) => {
             ws.close(1008, `Account ${user.accountStatus}`);
             return;
           }
+
+          // CORTEX-SEC-004: the same standing question authenticateToken asks,
+          // before the socket is registered. Only the sweep asked it, a minute
+          // later, and the sweep closed without revoking, so the client's
+          // reconnect three seconds later was admitted again, every minute.
+          const withdrawn = crossPortStandingWithdrawn(user);
+          if (withdrawn) {
+            console.warn(`[cross-port] refusing socket for ${decoded.userId}: ${withdrawn}`);
+            revokeCrossPortLogins(decoded.userId);
+            ws.send(JSON.stringify({
+              type: 'auth_error', error: 'Home server no longer authorises this session', code: 'SESSION_REVOKED',
+            }));
+            ws.close(1008, 'Home server no longer authorises this session');
+            return;
+          }
+
+          userId = decoded.userId;
 
           ws.userId = userId;
           ws.userName = user?.displayName || 'Unknown';
@@ -32412,6 +33017,32 @@ function disconnectFamily(userId, familyId, reason = 'Session ended') {
   return closed;
 }
 
+/**
+ * Close the sockets of one login at sign-out (CORTEX-SEC-005): those opened
+ * with this access token, or with any token of its refresh family. Other
+ * devices' sockets are left alone, whatever state their sessions are in (the
+ * sweep deals with those).
+ */
+function disconnectLogin(userId, { token = null, familyId = null } = {}, reason = 'Signed out') {
+  const sockets = clients.get(userId);
+  if (!sockets || !sockets.size) return 0;
+  let closed = 0;
+  for (const ws of [...sockets]) {
+    if (!ws.authToken) continue;
+    const ours = (token && ws.authToken === token)
+      || (familyId && jwt.decode(ws.authToken)?.fam === familyId);
+    if (!ours) continue;
+    try {
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'auth_error', error: reason, code: 'SESSION_REVOKED' }));
+      }
+      ws.close(1008, reason);
+      closed++;
+    } catch { /* already gone */ }
+  }
+  return closed;
+}
+
 function disconnectRevokedSessions(userId, reason = 'Signed out on another device') {
   const sockets = clients.get(userId);
   if (!sockets || !sockets.size) return 0;
@@ -32455,7 +33086,12 @@ const socketRevalidateInterval = setInterval(() => {
       reason = `Account ${user.accountStatus}`;
     } else {
       reason = crossPortStandingWithdrawn(user);
-      if (reason) reason = 'Home server no longer authorises this session';
+      if (reason) {
+        reason = 'Home server no longer authorises this session';
+        // Close AND revoke (CORTEX-SEC-004, A-03): closing alone let the
+        // client's reconnect, three seconds later, back in.
+        revokeCrossPortLogins(userId);
+      }
     }
 
     // Per socket, because two devices are two sessions and only one of them
@@ -33456,7 +34092,7 @@ server.listen(PORT, BIND_HOST, () => {
 ║  📦 Archives: Personal wave archiving                      ║
 ╠════════════════════════════════════════════════════════════╣
 ║  PORT=${PORT} | JWT=${JWT_SECRET === 'cortex-default-secret-CHANGE-ME' ? '⚠️ DEFAULT' : '✅ Custom'} | CORS=${ALLOWED_ORIGINS ? '✅' : '⚠️ All'}
-║  FEDERATION=${process.env.FEDERATION_ENABLED === 'true' ? '✅' : '❌'} | SESSIONS=${SESSION_TRACKING_ENABLED ? '✅' : '❌'}
+║  FEDERATION=${process.env.FEDERATION_ENABLED === 'true' ? '✅' : '❌'} | SESSIONS=${SESSION_TRACKING_ENABLED ? '✅' : '❌'} | STORAGE=${INSECURE_JSON_STORAGE ? '⚠️ JSON (insecure)' : 'SQLite'}
 ║  Server: http://localhost:${PORT}
 ╚════════════════════════════════════════════════════════════╝
 `);

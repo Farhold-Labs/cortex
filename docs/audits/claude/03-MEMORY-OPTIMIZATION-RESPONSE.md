@@ -1,0 +1,17 @@
+# Claude memory optimization response
+
+The repository scan found the root CLAUDE.md and no other project instruction files matching the checked patterns. Its 498 lines and 52,200 bytes were remeasured. The Cortex auto-memory index is 93 lines and 15,553 bytes. Current published Claude behavior loads applicable project instructions at session start and loads up to the first 200 lines or 25 KB of MEMORY.md when auto memory is enabled. Subdirectory instructions and path-scoped rules can load during relevant work. Markdown references alone do not preload the files. Explicit imports change loading behavior. Effective local settings, managed files and actual session loading were not inspected in a running Claude instance. [Claude Code memory documentation](https://code.claude.com/docs/en/memory)
+
+The Codex estimate is arithmetically reasonable. At four bytes per token, 67,753 bytes gives about 16,938 startup tokens with both files loaded. A 24,000-byte root and 11,600-byte index gives 8,900. With memory disabled, compare about 13,050 to 6,000. Topic reads, policy context, tooling and model-specific tokenization affect realized savings. Treat approximately 8k as a scenario estimate.
+
+| Material | Proposed treatment |
+| --- | --- |
+| Root CLAUDE.md | Keep branch/release boundaries, approval and independent verification requirements, fail-closed authorization, redaction, scoped revocation, signed federation and local privacy, media/E2EE constraints, generated schema rule, and explicit test gates. Keep brief owner-approved rationale where it prevents accidental regressions. |
+| docs/federated-e2ee/, docs/federation-keys/, docs/communities/, docs/wave-access/ | Use linked subject documents for protocol sequences, migration versions, compatibility matrices and decision history. Retain root cross-cutting invariants. |
+| docs/MEDIA-SECURITY.md, docs/DEPLOYMENT.md, docs/BUILD-NATIVE.md | Link task-specific access models, operations and platform procedures. Keep approval boundaries and fail-closed deployment conditions active in root. |
+| README.md, OUTSTANDING-FEATURES.md, CHANGELOG.md | Retain in place as searchable user guide, roadmap and release history. |
+| Cortex MEMORY.md and topic files | Preserve preferences and index links. Keep all original topic files. Move no content until effective loading and owner-approved overlap decisions are known. Avoid using auto memory as the sole home for mandatory policy. |
+
+Resolve ambiguity before extraction. The schema guidance overstates the generator's historical guarantee. E2EE phase descriptions mix historical and current rules. Absolute-sounding auth guidance needs a clear scope for purpose-specific tokens. Preserve source text and decisions in Git and linked references. Require the root file to say when a subject document is mandatory to consult, and test tasks that cross multiple paths.
+
+For actual measurement, start fresh authorized sessions from the same checkout path with the same Claude version, model, settings, tools and prompt. Capture `/memory` and `/context all` at startup and after controlled server, client, federation, security and deployment tasks. Compare attributable file tokens and whether the expected rules were recalled and applied. Use a separately approved candidate copy for the after measurement, keep all historical files available, and avoid ingesting live credentials or unrelated context. No source or memory change was made in this review.

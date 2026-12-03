@@ -1,0 +1,1414 @@
+TAP version 13
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-002: a session table that cannot be read denies REST and sockets with "try again"
+ok 1 - SEC-002: a session table that cannot be read denies REST and sockets with "try again"
+  ---
+  duration_ms: 6078.067958
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-002: a failed session lookup is 503 (try again), not 401 (signed out); then it recovers
+ok 2 - SEC-002: a failed session lookup is 503 (try again), not 401 (signed out); then it recovers
+  ---
+  duration_ms: 3709.472752
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-002: with tracking on and no usable session table, the server refuses to start
+ok 3 - SEC-002: with tracking on and no usable session table, the server refuses to start
+  ---
+  duration_ms: 3409.365348
+  type: 'test'
+  ...
+# Subtest: SEC-002: SESSION_TRACKING_ENABLED=false is an explicit, visible choice and still works
+ok 4 - SEC-002: SESSION_TRACKING_ENABLED=false is an explicit, visible choice and still works
+  ---
+  duration_ms: 3615.006089
+  type: 'test'
+  ...
+# Subtest: SEC-007: without USE_SQLITE=true the server refuses to start, before creating any data
+ok 5 - SEC-007: without USE_SQLITE=true the server refuses to start, before creating any data
+  ---
+  duration_ms: 1252.551246
+  type: 'test'
+  ...
+# Subtest: SEC-007: the JSON opt-in alone is refused while session tracking is claimed
+ok 6 - SEC-007: the JSON opt-in alone is refused while session tracking is claimed
+  ---
+  duration_ms: 1299.001993
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-007: the explicit restricted JSON mode starts, says so, and logout says it revoked nothing
+ok 7 - SEC-007: the explicit restricted JSON mode starts, says so, and logout says it revoked nothing
+  ---
+  duration_ms: 2096.708649
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: a socket is refused while the home node is suspended, on every reconnect
+ok 8 - SEC-004: a socket is refused while the home node is suspended, on every reconnect
+  ---
+  duration_ms: 3227.313079
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: when the sweep finds standing withdrawn it revokes, so restoring the node revives nothing
+ok 9 - SEC-004: when the sweep finds standing withdrawn it revokes, so restoring the node revives nothing
+  ---
+  duration_ms: 4136.921509
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: an admin who suspends a node signs its people out at once, and no one else
+ok 10 - SEC-004: an admin who suspends a node signs its people out at once, and no one else
+  ---
+  duration_ms: 3564.50965
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: an admin who deletes a node signs its people out at once, and no one else
+ok 11 - SEC-004: an admin who deletes a node signs its people out at once, and no one else
+  ---
+  duration_ms: 3190.755005
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: after an admin restores a node, its people sign in again and are admitted
+ok 12 - SEC-004: after an admin restores a node, its people sign in again and are admitted
+  ---
+  duration_ms: 3019.920902
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: a socket for an account that no longer exists is refused
+ok 13 - SEC-004: a socket for an account that no longer exists is refused
+  ---
+  duration_ms: 6977.637553
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-004: an unreachable home node is not a withdrawal; the offline grace still applies
+ok 14 - SEC-004: an unreachable home node is not a withdrawal; the offline grace still applies
+  ---
+  duration_ms: 5717.410499
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003: when revokeRefreshFamily fails, logout answers 503, changes nothing, and a retry completes
+not ok 15 - SEC-003: when revokeRefreshFamily fails, logout answers 503, changes nothing, and a retry completes
+  ---
+  duration_ms: 3103.678633
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:720:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    + actual - expected
+
+    + undefined
+    - 'failed'
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 'failed'
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:727:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003: when revokeSessionByTokenHash fails, logout answers 503, changes nothing, and a retry completes
+not ok 16 - SEC-003: when revokeSessionByTokenHash fails, logout answers 503, changes nothing, and a retry completes
+  ---
+  duration_ms: 2929.264758
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:720:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    + actual - expected
+
+    + undefined
+    - 'failed'
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 'failed'
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:727:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003: a normal logout ends the login; a repeat is told the session is already gone
+not ok 17 - SEC-003: a normal logout ends the login; a repeat is told the session is already gone
+  ---
+  duration_ms: 3005.641763
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:761:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    batch 2B: confirmation is stated
+    + actual - expected
+
+    + undefined
+    - 'revoked'
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 'revoked'
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:768:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-003: logout while the session store is down is 503 (try again), and nothing is claimed
+ok 18 - SEC-003: logout while the session store is down is 503 (try again), and nothing is claimed
+  ---
+  duration_ms: 3358.720986
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-005: logging out device A closes A's socket only; B keeps its socket, REST and refresh
+ok 19 - SEC-005: logging out device A closes A's socket only; B keeps its socket, REST and refresh
+  ---
+  duration_ms: 7457.97695
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: SEC-005: account-wide actions still close every device (ban)
+ok 20 - SEC-005: account-wide actions still close every device (ban)
+  ---
+  duration_ms: 2919.9169
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: "Logout all other devices" ends their refresh tokens too, and keeps this device
+ok 21 - "Logout all other devices" ends their refresh tokens too, and keeps this device
+  ---
+  duration_ms: 4026.578965
+  type: 'test'
+  ...
+# Subtest: revoking one other session ends that device's login and closes its socket at once
+ok 22 - revoking one other session ends that device's login and closes its socket at once
+  ---
+  duration_ms: 3174.306213
+  type: 'test'
+  ...
+# Subtest: 2B unit: the storage policy
+not ok 23 - 2B unit: the storage policy
+  ---
+  duration_ms: 1.870438
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:952:1'
+  failureType: 'testCodeFailure'
+  error: "Cannot find module '<baseline-snapshot-0287437>/server/lib/storage-policy.js' imported from <baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs"
+  code: 'ERR_MODULE_NOT_FOUND'
+  stack: |-
+    finalizeResolution (node:internal/modules/esm/resolve:274:11)
+    moduleResolve (node:internal/modules/esm/resolve:864:10)
+    defaultResolve (node:internal/modules/esm/resolve:990:11)
+    #cachedDefaultResolve (node:internal/modules/esm/loader:718:20)
+    #resolveAndMaybeBlockOnLoaderThread (node:internal/modules/esm/loader:735:38)
+    ModuleLoader.resolveSync (node:internal/modules/esm/loader:764:52)
+    #resolve (node:internal/modules/esm/loader:700:17)
+    ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:620:35)
+    onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:649:32)
+    TracingChannel.tracePromise (node:diagnostics_channel:350:14)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: production refuses the JSON opt-in (the Batch 2 counterexample), before creating any data
+not ok 24 - 2B: production refuses the JSON opt-in (the Batch 2 counterexample), before creating any data
+  ---
+  duration_ms: 1297.955219
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:994:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    the server started; it was expected to refuse:
+    SECURE_JSON_STORAGE=true): sessions are not revoked, signing out ends
+       nothing on the server, and bans are not checked at sign-in. For throwaway local experiments only.
+    📁 Using JSON file storage
+    ========================================
+    ⚠️  SECURITY WARNING: ALLOWED_ORIGINS not set
+       Set ALLOWED_ORIGINS=https://your-domain.com
+       for proper CORS security in production
+    ========================================
+    📤 Federation queue processor started (20-40s jitter)
+
+    ╔════════════════════════════════════════════════════════════╗
+    ║   ██████╗ ██████╗ ██████╗ ████████╗███████╗██╗  ██╗        ║
+    ║  ██╔════╝██╔═══██╗██╔══██╗╚══██╔══╝██╔════╝╚██╗██╔╝        ║
+    ║  ██║     ██║   ██║██████╔╝   ██║   █████╗   ╚███╔╝         ║
+    ║  ██║     ██║   ██║██╔══██╗   ██║   ██╔══╝   ██╔██╗         ║
+    ║  ╚██████╗╚██████╔╝██║  ██║   ██║   ███████╗██╔╝ ██╗        ║
+    ║   ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝        ║
+    ║  SECURE COMMUNICATIONS SYSTEM v2.179.1                 ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  🔒 Security: Rate limiting, XSS protection, Helmet        ║
+    ║  🌐 Federation: Server-to-server communication             ║
+    ║  👥 Groups: Create groups, manage members, group waves     ║
+    ║  🆔 Identity: UUID-based with changeable handles           ║
+    ║  📝 Profiles: Change password, display name, avatar        ║
+    ║  📦 Archives: Personal wave archiving                      ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  PORT=0 | JWT=✅ Custom | CORS=⚠️ All
+    ║  FEDERATION=✅ | SESSIONS=❌ | STORAGE=⚠️ JSON (insecure)
+    ║  Server: http://localhost:0
+    ╚════════════════════════════════════════════════════════════╝
+
+    🔐 Privacy retention enabled (activity: 30d, sessions: 30d)
+    Daily alert generation error: db.getAllAlerts is not a function
+    📆 Alert sweep enabled (every 15 min)
+    📬 Follower digest sweep enabled (every 5 min)
+    📅 Calendar reminder job enabled (checking every 5 min)
+    INTEGRITY_PORT=36047
+    Email service disabled: SMTP_HOST not configured
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  operator: 'fail'
+  stack: |-
+    startServer (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:337:26)
+    async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:995:13)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# Subtest: 2B: production refuses SESSION_TRACKING_ENABLED=false on SQLite
+not ok 25 - 2B: production refuses SESSION_TRACKING_ENABLED=false on SQLite
+  ---
+  duration_ms: 2656.278348
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1011:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    the server started; it was expected to refuse:
+     membership data from plaintext table...
+    Loaded 0 crews with 0 member mappings into cache
+    ========================================
+    ⚠️  SECURITY WARNING: ALLOWED_ORIGINS not set
+       Set ALLOWED_ORIGINS=https://your-domain.com
+       for proper CORS security in production
+    ========================================
+    📤 Federation queue processor started (20-40s jitter)
+    🔐 Wave participation cache initialized: 0 waves, 0 mappings
+    🔐 Push subscription cache initialized: 0 users, 0 subscriptions
+    🔐 Crew membership cache initialized: 0 crews, 0 mappings
+
+    ╔════════════════════════════════════════════════════════════╗
+    ║   ██████╗ ██████╗ ██████╗ ████████╗███████╗██╗  ██╗        ║
+    ║  ██╔════╝██╔═══██╗██╔══██╗╚══██╔══╝██╔════╝╚██╗██╔╝        ║
+    ║  ██║     ██║   ██║██████╔╝   ██║   █████╗   ╚███╔╝         ║
+    ║  ██║     ██║   ██║██╔══██╗   ██║   ██╔══╝   ██╔██╗         ║
+    ║  ╚██████╗╚██████╔╝██║  ██║   ██║   ███████╗██╔╝ ██╗        ║
+    ║   ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝        ║
+    ║  SECURE COMMUNICATIONS SYSTEM v2.179.1                 ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  🔒 Security: Rate limiting, XSS protection, Helmet        ║
+    ║  🌐 Federation: Server-to-server communication             ║
+    ║  👥 Groups: Create groups, manage members, group waves     ║
+    ║  🆔 Identity: UUID-based with changeable handles           ║
+    ║  📝 Profiles: Change password, display name, avatar        ║
+    ║  📦 Archives: Personal wave archiving                      ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  PORT=0 | JWT=✅ Custom | CORS=⚠️ All
+    ║  FEDERATION=✅ | SESSIONS=❌ | STORAGE=SQLite
+    ║  Server: http://localhost:0
+    ╚════════════════════════════════════════════════════════════╝
+
+    🔐 Privacy retention enabled (activity: 30d, sessions: 30d)
+    📆 Alert sweep enabled (every 15 min)
+    📬 Follower digest sweep enabled (every 5 min)
+    📅 Calendar reminder job enabled (checking every 5 min)
+    INTEGRITY_PORT=32929
+    Email service disabled: SMTP_HOST not configured
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  operator: 'fail'
+  stack: |-
+    startServer (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:337:26)
+    async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1012:13)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# Subtest: 2B: production refuses missing or invalid storage settings, naming the setting
+not ok 26 - 2B: production refuses missing or invalid storage settings, naming the setting
+  ---
+  duration_ms: 1419.667073
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1022:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    The input did not match the regular expression /USE_SQLITE is not "true", and this is not a development or test server/. Input:
+
+    '⚠️  WARNING: WAVE_PARTICIPATION_KEY not set - participation data will be stored in plaintext\n' +
+      '⚠️  WARNING: PUSH_SUBSCRIPTION_KEY not set - push subscriptions will be stored in plaintext\n' +
+      'WARNING: CREW_MEMBERSHIP_KEY not set - crew membership data will be stored in plaintext\n' +
+      '⚠️  LiveKit not configured - voice calling will not work\n' +
+      '   Set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET in .env\n' +
+      '⚠️  FIREBASE_SERVICE_ACCOUNT_PATH not set — FCM push disabled\n' +
+      '⚠️  Web Push disabled: Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in .env\n' +
+      '⚠️  WARNING: EMAIL_ENCRYPTION_KEY not set. Email addresses will not be encrypted.\n' +
+      '   Generate a key with: openssl rand -hex 32\n' +
+      'FATAL: USE_SQLITE is not "true", so this server would use the legacy JSON storage.\n' +
+      '   JSON storage cannot revoke sessions, end a login on sign-out, or check bans at sign-in.\n' +
+      '   Set USE_SQLITE=true in server/.env (the supported storage).\n' +
+      '   For a throwaway local experiment only: ALLOW_INSECURE_JSON_STORAGE=true and SESSION_TRACKING_ENABLED=false.\n'
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected:
+  actual: |-
+    ⚠️  WARNING: WAVE_PARTICIPATION_KEY not set - participation data will be stored in plaintext
+    ⚠️  WARNING: PUSH_SUBSCRIPTION_KEY not set - push subscriptions will be stored in plaintext
+    WARNING: CREW_MEMBERSHIP_KEY not set - crew membership data will be stored in plaintext
+    ⚠️  LiveKit not configured - voice calling will not work
+       Set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET in .env
+    ⚠️  FIREBASE_SERVICE_ACCOUNT_PATH not set — FCM push disabled
+    ⚠️  Web Push disabled: Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in .env
+    ⚠️  WARNING: EMAIL_ENCRYPTION_KEY not set. Email addresses will not be encrypted.
+       Generate a key with: openssl rand -hex 32
+    FATAL: USE_SQLITE is not "true", so this server would use the legacy JSON storage.
+       JSON storage cannot revoke sessions, end a login on sign-out, or check bans at sign-in.
+       Set USE_SQLITE=true in server/.env (the supported storage).
+       For a throwaway local experiment only: ALLOW_INSECURE_JSON_STORAGE=true and SESSION_TRACKING_ENABLED=false.
+
+  operator: 'match'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1032:12)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: with no NODE_ENV at all, the development opt-ins are refused (production rules)
+not ok 27 - 2B: with no NODE_ENV at all, the development opt-ins are refused (production rules)
+  ---
+  duration_ms: 1702.728659
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1036:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    the server started; it was expected to refuse:
+    BASE_SERVICE_ACCOUNT_PATH not set — FCM push disabled
+    ⚠️  Web Push disabled: Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in .env
+    📝 Initializing empty database
+    ✅ Database initialized
+    ⚠️  INSECURE JSON STORAGE (ALLOW_INSECURE_JSON_STORAGE=true): sessions are not revoked, signing out ends
+       nothing on the server, and bans are not checked at sign-in. For throwaway local experiments only.
+    📁 Using JSON file storage
+    📤 Federation queue processor started (20-40s jitter)
+
+    ╔════════════════════════════════════════════════════════════╗
+    ║   ██████╗ ██████╗ ██████╗ ████████╗███████╗██╗  ██╗        ║
+    ║  ██╔════╝██╔═══██╗██╔══██╗╚══██╔══╝██╔════╝╚██╗██╔╝        ║
+    ║  ██║     ██║   ██║██████╔╝   ██║   █████╗   ╚███╔╝         ║
+    ║  ██║     ██║   ██║██╔══██╗   ██║   ██╔══╝   ██╔██╗         ║
+    ║  ╚██████╗╚██████╔╝██║  ██║   ██║   ███████╗██╔╝ ██╗        ║
+    ║   ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝        ║
+    ║  SECURE COMMUNICATIONS SYSTEM v2.179.1                 ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  🔒 Security: Rate limiting, XSS protection, Helmet        ║
+    ║  🌐 Federation: Server-to-server communication             ║
+    ║  👥 Groups: Create groups, manage members, group waves     ║
+    ║  🆔 Identity: UUID-based with changeable handles           ║
+    ║  📝 Profiles: Change password, display name, avatar        ║
+    ║  📦 Archives: Personal wave archiving                      ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  PORT=0 | JWT=✅ Custom | CORS=⚠️ All
+    ║  FEDERATION=✅ | SESSIONS=❌ | STORAGE=⚠️ JSON (insecure)
+    ║  Server: http://localhost:0
+    ╚════════════════════════════════════════════════════════════╝
+
+    🔐 Privacy retention enabled (activity: 30d, sessions: 30d)
+    Daily alert generation error: db.getAllAlerts is not a function
+    📆 Alert sweep enabled (every 15 min)
+    📬 Follower digest sweep enabled (every 5 min)
+    📅 Calendar reminder job enabled (checking every 5 min)
+    INTEGRITY_PORT=40981
+    Email service disabled: SMTP_HOST not configured
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  operator: 'fail'
+  stack: |-
+    startServer (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:337:26)
+    async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1037:13)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: production refuses to start when the session table is unusable
+ok 28 - 2B: production refuses to start when the session table is unusable
+  ---
+  duration_ms: 2638.080956
+  type: 'test'
+  ...
+# Subtest: 2B: a valid production configuration starts, says so in one line, and signs in and out
+not ok 29 - 2B: a valid production configuration starts, says so in one line, and signs in and out
+  ---
+  duration_ms: 2433.007402
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1049:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    The input did not match the regular expression /🔒 Session storage: SQLite, session tracking on, session table readable; production \(NODE_ENV is not development or test\) rules/. Input:
+
+    '⚠️  WARNING: WAVE_PARTICIPATION_KEY not set - participation data will be stored in plaintext\n' +
+      '⚠️  WARNING: PUSH_SUBSCRIPTION_KEY not set - push subscriptions will be stored in plaintext\n' +
+      'WARNING: CREW_MEMBERSHIP_KEY not set - crew membership data will be stored in plaintext\n' +
+      '⚠️  LiveKit not configured - voice calling will not work\n' +
+      '   Set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET in .env\n' +
+      '⚠️  FIREBASE_SERVICE_ACCOUNT_PATH not set — FCM push disabled\n' +
+      '⚠️  Web Push disabled: Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in .env\n' +
+      '⚠️  WARNING: EMAIL_ENCRYPTION_KEY not set. Email addresses will not be encrypted.\n' +
+      '   Generate a key with: openssl rand -hex 32\n' +
+      '📂 Connected to SQLite database\n' +
+      '🗄️  Using SQLite database\n' +
+      '📂 Loading wave participation data from plaintext table...\n' +
+      '✅ Loaded 0 waves with 0 participant mappings into cache\n' +
+      '📂 Loading push subscription data from plaintext table...\n' +
+      '✅ Loaded 0 users with 0 push subscriptions into cache\n' +
+      'Loading crew membership data from plaintext table...\n' +
+      'Loaded 0 crews with 0 member mappings into cache\n' +
+      '========================================\n' +
+      '⚠️  SECURITY WARNING: ALLOWED_ORIGINS not set\n' +
+      '   Set ALLOWED_ORIGINS=https://your-domain.com\n' +
+      '   for proper CORS security in production\n' +
+      '========================================\n' +
+      '📤 Federation queue processor started (20-40s jitter)\n' +
+      '🔐 Wave participation cache initialized: 0 waves, 0 mappings\n' +
+      '🔐 Push subscription cache initialized: 0 users, 0 subscriptions\n' +
+      '🔐 Crew membership cache initialized: 0 crews, 0 mappings\n' +
+      '\n' +
+      '╔════════════════════════════════════════════════════════════╗\n' +
+      '║   ██████╗ ██████╗ ██████╗ ████████╗███████╗██╗  ██╗        ║\n' +
+      '║  ██╔════╝██╔═══██╗██╔══██╗╚══██╔══╝██╔════╝╚██╗██╔╝        ║\n' +
+      '║  ██║     ██║   ██║██████╔╝   ██║   █████╗   ╚███╔╝         ║\n' +
+      '║  ██║     ██║   ██║██╔══██╗   ██║   ██╔══╝   ██╔██╗         ║\n' +
+      '║  ╚██████╗╚██████╔╝██║  ██║   ██║   ███████╗██╔╝ ██╗        ║\n' +
+      '║   ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝        ║\n' +
+      '║  SECURE COMMUNICATIONS SYSTEM v2.179.1                 ║\n' +
+      '╠════════════════════════════════════════════════════════════╣\n' +
+      '║  🔒 Security: Rate limiting, XSS protection, Helmet        ║\n' +
+      '║  🌐 Federation: Server-to-server communication             ║\n' +
+      '║  👥 Groups: Create groups, manage members, group waves     ║\n' +
+      '║  🆔 Identity: UUID-based with changeable handles           ║\n' +
+      '║  📝 Profiles: Change password, display name, avatar        ║\n' +
+      '║  📦 Archives: Personal wave archiving                      ║\n' +
+      '╠════════════════════════════════════════════════════════════╣\n' +
+      '║  PORT=0 | JWT=✅ Custom | CORS=⚠️ All\n' +
+      '║  FEDERATION=✅ | SESSIONS=✅ | STORAGE=SQLite\n' +
+      '║  Server: http://localhost:0\n' +
+      '╚════════════════════════════════════════════════════════════╝\n' +
+      '\n' +
+      '📱 Session management enabled (cleanup every hour)\n' +
+      '🔐 Privacy retention enabled (activity: 30d, sessions: 30d)\n' +
+      '📆 Alert sweep enabled (every 15 min)\n' +
+      '📬 Follower digest sweep enabled (every 5 min)\n' +
+      '📅 Calendar reminder job enabled (checking every 5 min)\n' +
+      'INTEGRITY_PORT=46419\n' +
+      'Email service disabled: SMTP_HOST not configured\n'
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected:
+  actual: |-
+    ⚠️  WARNING: WAVE_PARTICIPATION_KEY not set - participation data will be stored in plaintext
+    ⚠️  WARNING: PUSH_SUBSCRIPTION_KEY not set - push subscriptions will be stored in plaintext
+    WARNING: CREW_MEMBERSHIP_KEY not set - crew membership data will be stored in plaintext
+    ⚠️  LiveKit not configured - voice calling will not work
+       Set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET in .env
+    ⚠️  FIREBASE_SERVICE_ACCOUNT_PATH not set — FCM push disabled
+    ⚠️  Web Push disabled: Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in .env
+    ⚠️  WARNING: EMAIL_ENCRYPTION_KEY not set. Email addresses will not be encrypted.
+       Generate a key with: openssl rand -hex 32
+    📂 Connected to SQLite database
+    🗄️  Using SQLite database
+    📂 Loading wave participation data from plaintext table...
+    ✅ Loaded 0 waves with 0 participant mappings into cache
+    📂 Loading push subscription data from plaintext table...
+    ✅ Loaded 0 users with 0 push subscriptions into cache
+    Loading crew membership data from plaintext table...
+    Loaded 0 crews with 0 member mappings into cache
+    ========================================
+    ⚠️  SECURITY WARNING: ALLOWED_ORIGINS not set
+       Set ALLOWED_ORIGINS=https://your-domain.com
+       for proper CORS security in production
+    ========================================
+    📤 Federation queue processor started (20-40s jitter)
+    🔐 Wave participation cache initialized: 0 waves, 0 mappings
+    🔐 Push subscription cache initialized: 0 users, 0 subscriptions
+    🔐 Crew membership cache initialized: 0 crews, 0 mappings
+
+    ╔════════════════════════════════════════════════════════════╗
+    ║   ██████╗ ██████╗ ██████╗ ████████╗███████╗██╗  ██╗        ║
+    ║  ██╔════╝██╔═══██╗██╔══██╗╚══██╔══╝██╔════╝╚██╗██╔╝        ║
+    ║  ██║     ██║   ██║██████╔╝   ██║   █████╗   ╚███╔╝         ║
+    ║  ██║     ██║   ██║██╔══██╗   ██║   ██╔══╝   ██╔██╗         ║
+    ║  ╚██████╗╚██████╔╝██║  ██║   ██║   ███████╗██╔╝ ██╗        ║
+    ║   ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝        ║
+    ║  SECURE COMMUNICATIONS SYSTEM v2.179.1                 ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  🔒 Security: Rate limiting, XSS protection, Helmet        ║
+    ║  🌐 Federation: Server-to-server communication             ║
+    ║  👥 Groups: Create groups, manage members, group waves     ║
+    ║  🆔 Identity: UUID-based with changeable handles           ║
+    ║  📝 Profiles: Change password, display name, avatar        ║
+    ║  📦 Archives: Personal wave archiving                      ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  PORT=0 | JWT=✅ Custom | CORS=⚠️ All
+    ║  FEDERATION=✅ | SESSIONS=✅ | STORAGE=SQLite
+    ║  Server: http://localhost:0
+    ╚════════════════════════════════════════════════════════════╝
+
+    📱 Session management enabled (cleanup every hour)
+    🔐 Privacy retention enabled (activity: 30d, sessions: 30d)
+    📆 Alert sweep enabled (every 15 min)
+    📬 Follower digest sweep enabled (every 5 min)
+    📅 Calendar reminder job enabled (checking every 5 min)
+    INTEGRITY_PORT=46419
+    Email service disabled: SMTP_HOST not configured
+
+  operator: 'match'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1051:10)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: development keeps its explicit opt-ins (JSON storage; tracking off on SQLite)
+not ok 30 - 2B: development keeps its explicit opt-ins (JSON storage; tracking off on SQLite)
+  ---
+  duration_ms: 1510.384649
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1061:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    The input did not match the regular expression /Session storage: legacy JSON, session tracking OFF; development\/test/. Input:
+
+    'ℹ️  Wave participation encryption disabled (set WAVE_PARTICIPATION_KEY to enable)\n' +
+      'ℹ️  Push subscription encryption disabled (set PUSH_SUBSCRIPTION_KEY to enable)\n' +
+      'Crew membership encryption disabled (set CREW_MEMBERSHIP_KEY to enable)\n' +
+      '⚠️  LiveKit not configured - voice calling will not work\n' +
+      '   Set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET in .env\n' +
+      '⚠️  FIREBASE_SERVICE_ACCOUNT_PATH not set — FCM push disabled\n' +
+      '⚠️  Web Push disabled: Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in .env\n' +
+      '📝 Initializing empty database\n' +
+      '✅ Database initialized\n' +
+      '⚠️  INSECURE JSON STORAGE (ALLOW_INSECURE_JSON_STORAGE=true): sessions are not revoked, signing out ends\n' +
+      '   nothing on the server, and bans are not checked at sign-in. For throwaway local experiments only.\n' +
+      '📁 Using JSON file storage\n' +
+      '📤 Federation queue processor started (20-40s jitter)\n' +
+      '\n' +
+      '╔════════════════════════════════════════════════════════════╗\n' +
+      '║   ██████╗ ██████╗ ██████╗ ████████╗███████╗██╗  ██╗        ║\n' +
+      '║  ██╔════╝██╔═══██╗██╔══██╗╚══██╔══╝██╔════╝╚██╗██╔╝        ║\n' +
+      '║  ██║     ██║   ██║██████╔╝   ██║   █████╗   ╚███╔╝         ║\n' +
+      '║  ██║     ██║   ██║██╔══██╗   ██║   ██╔══╝   ██╔██╗         ║\n' +
+      '║  ╚██████╗╚██████╔╝██║  ██║   ██║   ███████╗██╔╝ ██╗        ║\n' +
+      '║   ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝        ║\n' +
+      '║  SECURE COMMUNICATIONS SYSTEM v2.179.1                 ║\n' +
+      '╠════════════════════════════════════════════════════════════╣\n' +
+      '║  🔒 Security: Rate limiting, XSS protection, Helmet        ║\n' +
+      '║  🌐 Federation: Server-to-server communication             ║\n' +
+      '║  👥 Groups: Create groups, manage members, group waves     ║\n' +
+      '║  🆔 Identity: UUID-based with changeable handles           ║\n' +
+      '║  📝 Profiles: Change password, display name, avatar        ║\n' +
+      '║  📦 Archives: Personal wave archiving                      ║\n' +
+      '╠════════════════════════════════════════════════════════════╣\n' +
+      '║  PORT=0 | JWT=✅ Custom | CORS=⚠️ All\n' +
+      '║  FEDERATION=✅ | SESSIONS=❌ | STORAGE=⚠️ JSON (insecure)\n' +
+      '║  Server: http://localhost:0\n' +
+      '╚════════════════════════════════════════════════════════════╝\n' +
+      '\n' +
+      '🔐 Privacy retention enabled (activity: 30d, sessions: 30d)\n' +
+      'Daily alert generation error: db.getAllAlerts is not a function\n' +
+      '📆 Alert sweep enabled (every 15 min)\n' +
+      '📬 Follower digest sweep enabled (every 5 min)\n' +
+      '📅 Calendar reminder job enabled (checking every 5 min)\n' +
+      'INTEGRITY_PORT=43965\n' +
+      'Email service disabled: SMTP_HOST not configured\n'
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected:
+  actual: |-
+    ℹ️  Wave participation encryption disabled (set WAVE_PARTICIPATION_KEY to enable)
+    ℹ️  Push subscription encryption disabled (set PUSH_SUBSCRIPTION_KEY to enable)
+    Crew membership encryption disabled (set CREW_MEMBERSHIP_KEY to enable)
+    ⚠️  LiveKit not configured - voice calling will not work
+       Set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET in .env
+    ⚠️  FIREBASE_SERVICE_ACCOUNT_PATH not set — FCM push disabled
+    ⚠️  Web Push disabled: Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in .env
+    📝 Initializing empty database
+    ✅ Database initialized
+    ⚠️  INSECURE JSON STORAGE (ALLOW_INSECURE_JSON_STORAGE=true): sessions are not revoked, signing out ends
+       nothing on the server, and bans are not checked at sign-in. For throwaway local experiments only.
+    📁 Using JSON file storage
+    📤 Federation queue processor started (20-40s jitter)
+
+    ╔════════════════════════════════════════════════════════════╗
+    ║   ██████╗ ██████╗ ██████╗ ████████╗███████╗██╗  ██╗        ║
+    ║  ██╔════╝██╔═══██╗██╔══██╗╚══██╔══╝██╔════╝╚██╗██╔╝        ║
+    ║  ██║     ██║   ██║██████╔╝   ██║   █████╗   ╚███╔╝         ║
+    ║  ██║     ██║   ██║██╔══██╗   ██║   ██╔══╝   ██╔██╗         ║
+    ║  ╚██████╗╚██████╔╝██║  ██║   ██║   ███████╗██╔╝ ██╗        ║
+    ║   ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝        ║
+    ║  SECURE COMMUNICATIONS SYSTEM v2.179.1                 ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  🔒 Security: Rate limiting, XSS protection, Helmet        ║
+    ║  🌐 Federation: Server-to-server communication             ║
+    ║  👥 Groups: Create groups, manage members, group waves     ║
+    ║  🆔 Identity: UUID-based with changeable handles           ║
+    ║  📝 Profiles: Change password, display name, avatar        ║
+    ║  📦 Archives: Personal wave archiving                      ║
+    ╠════════════════════════════════════════════════════════════╣
+    ║  PORT=0 | JWT=✅ Custom | CORS=⚠️ All
+    ║  FEDERATION=✅ | SESSIONS=❌ | STORAGE=⚠️ JSON (insecure)
+    ║  Server: http://localhost:0
+    ╚════════════════════════════════════════════════════════════╝
+
+    🔐 Privacy retention enabled (activity: 30d, sessions: 30d)
+    Daily alert generation error: db.getAllAlerts is not a function
+    📆 Alert sweep enabled (every 15 min)
+    📬 Follower digest sweep enabled (every 5 min)
+    📅 Calendar reminder job enabled (checking every 5 min)
+    INTEGRITY_PORT=43965
+    Email service disabled: SMTP_HOST not configured
+
+  operator: 'match'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1064:10)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# Subtest: 2B: the owner's preflight reports the effective result and never prints a value
+not ok 31 - 2B: the owner's preflight reports the effective result and never prints a value
+  ---
+  duration_ms: 133.408106
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1069:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    node:internal/modules/cjs/loader:1424
+      throw err;
+      ^
+
+    Error: Cannot find module '<baseline-snapshot-0287437>/tools/check-session-config.mjs'
+        at Module._resolveFilename (node:internal/modules/cjs/loader:1421:15)
+        at defaultResolveImpl (node:internal/modules/cjs/loader:1059:19)
+        at resolveForCJSWithHooks (node:internal/modules/cjs/loader:1064:22)
+        at Module._load (node:internal/modules/cjs/loader:1227:37)
+        at TracingChannel.traceSync (node:diagnostics_channel:328:14)
+        at wrapModuleLoad (node:internal/modules/cjs/loader:245:24)
+        at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+        at node:internal/main/run_main_module:33:47 {
+      code: 'MODULE_NOT_FOUND',
+      requireStack: []
+    }
+
+    Node.js v24.12.0
+
+
+    1 !== 0
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 0
+  actual: 1
+  operator: 'strictEqual'
+  stack: |-
+    Module._resolveFilename (node:internal/modules/cjs/loader:1421:15)
+    defaultResolveImpl (node:internal/modules/cjs/loader:1059:19)
+    resolveForCJSWithHooks (node:internal/modules/cjs/loader:1064:22)
+    Module._load (node:internal/modules/cjs/loader:1227:37)
+    TracingChannel.traceSync (node:diagnostics_channel:328:14)
+    wrapModuleLoad (node:internal/modules/cjs/loader:245:24)
+    Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    node:internal/main/run_main_module:33:47 {
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1083:10)
+    Test.runInAsyncScope (node:async_hooks:214:14)
+    Test.run (node:internal/test_runner/test:1106:25)
+    Test.processPendingSubtests (node:internal/test_runner/test:788:18)
+    Test.postRun (node:internal/test_runner/test:1235:19)
+    Test.run (node:internal/test_runner/test:1163:12)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: with tracking off, logout no longer claims a revocation it could not make
+not ok 32 - 2B: with tracking off, logout no longer claims a revocation it could not make
+  ---
+  duration_ms: 2872.504878
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1106:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+
+    true !== false
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: false
+  actual: true
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1111:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: "already revoked" is said only when the whole login is gone
+not ok 33 - 2B: "already revoked" is said only when the whole login is gone
+  ---
+  duration_ms: 3152.199478
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1134:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    + actual - expected
+
+    + undefined
+    - 'revoked'
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 'revoked'
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1151:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a legacy renewal waiting on the home node issues nothing after a sign-out
+not ok 34 - 2B: a legacy renewal waiting on the home node issues nothing after a sign-out
+  ---
+  duration_ms: 3134.946299
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1194:3'
+  failureType: 'testCodeFailure'
+  error: 'refused: 200 {"token":"<synthetic-jwt>","user":{"id":"guest","handle":"guest","email":"guest@example.test","displayName":"guest","avatar":"?","avatarUrl":null,"bio":null,"nodeName":"Local","status":"offline","isAdmin":false,"role":"user","preferences":{"theme":"serenity","fontSize":"medium","messageFont":"terminal","scanLines":true,"holidayEffects":true,"waveDensity":"comfy","autoCollapseMessages":false,"autoFocusMessages":false},"preferenceOverrides":{}}}'
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: '=='
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1196:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a legacy renewal waiting on the home node issues nothing after a admin force logout
+not ok 35 - 2B: a legacy renewal waiting on the home node issues nothing after a admin force logout
+  ---
+  duration_ms: 2035.116457
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1194:3'
+  failureType: 'testCodeFailure'
+  error: 'refused: 200 {"token":"<synthetic-jwt>","user":{"id":"guest","handle":"guest","email":"guest@example.test","displayName":"guest","avatar":"?","avatarUrl":null,"bio":null,"nodeName":"Local","status":"offline","isAdmin":false,"role":"user","preferences":{"theme":"serenity","fontSize":"medium","messageFont":"terminal","scanLines":true,"holidayEffects":true,"waveDensity":"comfy","autoCollapseMessages":false,"autoFocusMessages":false},"preferenceOverrides":{}}}'
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: '=='
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1196:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a legacy renewal waiting on the home node issues nothing after a ban
+not ok 36 - 2B: a legacy renewal waiting on the home node issues nothing after a ban
+  ---
+  duration_ms: 3128.907135
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1194:3'
+  failureType: 'testCodeFailure'
+  error: 'refused: 200 {"token":"<synthetic-jwt>","user":{"id":"guest","handle":"guest","email":"guest@example.test","displayName":"guest","avatar":"?","avatarUrl":null,"bio":null,"nodeName":"Local","status":"online","isAdmin":false,"role":"user","preferences":{"theme":"serenity","fontSize":"medium","messageFont":"terminal","scanLines":true,"holidayEffects":true,"waveDensity":"comfy","autoCollapseMessages":false,"autoFocusMessages":false},"preferenceOverrides":{}}}'
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: '=='
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1196:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a refresh waiting on the home node issues nothing after a sign-out
+ok 37 - 2B: a refresh waiting on the home node issues nothing after a sign-out
+  ---
+  duration_ms: 3133.830659
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a refresh waiting on the home node issues nothing after a admin force logout
+not ok 38 - 2B: a refresh waiting on the home node issues nothing after a admin force logout
+  ---
+  duration_ms: 3019.491108
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1223:3'
+  failureType: 'testCodeFailure'
+  error: 'refused: 200 {"token":"<synthetic-jwt>","refreshToken":"<synthetic-refresh-token>","sessionExpiresAt":"2027-03-03T17:59:26.094Z","user":{"id":"guest","handle":"guest","email":"guest@example.test","displayName":"guest","avatar":"?","avatarUrl":null,"bio":null,"nodeName":"Local","status":"online","isAdmin":false,"role":"user","preferences":{"theme":"serenity","fontSize":"medium","messageFont":"terminal","scanLines":true,"holidayEffects":true,"waveDensity":"comfy","autoCollapseMessages":false,"autoFocusMessages":false},"preferenceOverrides":{}}}'
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: '=='
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1225:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a refresh waiting on the home node issues nothing after a ban
+not ok 39 - 2B: a refresh waiting on the home node issues nothing after a ban
+  ---
+  duration_ms: 2949.886537
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1223:3'
+  failureType: 'testCodeFailure'
+  error: 'refused: 200 {"token":"<synthetic-jwt>","refreshToken":"<synthetic-refresh-token>","sessionExpiresAt":"2027-03-03T17:59:29.043Z","user":{"id":"guest","handle":"guest","email":"guest@example.test","displayName":"guest","avatar":"?","avatarUrl":null,"bio":null,"nodeName":"Local","status":"online","isAdmin":false,"role":"user","preferences":{"theme":"serenity","fontSize":"medium","messageFont":"terminal","scanLines":true,"holidayEffects":true,"waveDensity":"comfy","autoCollapseMessages":false,"autoFocusMessages":false},"preferenceOverrides":{}}}'
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: '=='
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1225:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: normal renewal and refresh still work, including within the offline grace
+ok 40 - 2B: normal renewal and refresh still work, including within the offline grace
+  ---
+  duration_ms: 2572.430148
+  type: 'test'
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a renewed token keeps its lineage, so signing out with it ends the refresh family
+not ok 41 - 2B: a renewed token keeps its lineage, so signing out with it ends the refresh family
+  ---
+  duration_ms: 2094.970725
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1281:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+
+    200 !== 401
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1285:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: signing out with a legacy token also ends the renewal it was replaced by
+not ok 42 - 2B: signing out with a legacy token also ends the renewal it was replaced by
+  ---
+  duration_ms: 4374.949783
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1297:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+
+    200 !== 401
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1303:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: when the access session cannot be written, refresh says so, changes nothing, and a retry works
+not ok 43 - 2B: when the access session cannot be written, refresh says so, changes nothing, and a retry works
+  ---
+  duration_ms: 2933.453016
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1321:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"token":"<synthetic-jwt>","refreshToken":"<synthetic-refresh-token>","sessionExpiresAt":"2027-03-03T17:59:41.020Z","user":{"id":"local","handle":"local","email":"local@example.test","displayName":"local","avatar":"?","avatarUrl":null,"bio":null,"nodeName":"Local","status":"online","isAdmin":false,"role":"user","preferences":{"theme":"serenity","fontSize":"medium","messageFont":"terminal","scanLines":true,"holidayEffects":true,"waveDensity":"comfy","autoCollapseMessages":false,"autoFocusMessages":false},"preferenceOverrides":{}}}
+
+    200 !== 503
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 503
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1323:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: Force Logout ends every login the person has, closes their sockets, and no one else's
+not ok 44 - 2B: Force Logout ends every login the person has, closes their sockets, and no one else's
+  ---
+  duration_ms: 5580.551671
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1365:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    both devices' sockets close at once
+
+    false !== true
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1368:10)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a Force Logout whose revocation fails is reported as failed, and changes nothing
+not ok 45 - 2B: a Force Logout whose revocation fails is reported as failed, and changes nothing
+  ---
+  duration_ms: 3720.562377
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1390:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+
+    200 !== 503
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 503
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1397:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: Force Logout follows the moderation hierarchy
+not ok 46 - 2B: Force Logout follows the moderation hierarchy
+  ---
+  duration_ms: 2724.940934
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1407:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    not upward
+
+    200 !== 403
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 403
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1412:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a node suspend whose teardown fails is refused whole, and a retry completes it
+not ok 47 - 2B: a node suspend whose teardown fails is refused whole, and a retry completes it
+  ---
+  duration_ms: 2900.73066
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1435:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"success":true,"node":{"id":"fed-1","nodeName":"their.node","baseUrl":"http://127.0.0.1:9","publicKey":"key","nextPublicKey":null,"nextKeyReceivedAt":null,"previousPublicKey":null,"previousKeyUntil":null,"status":"suspended","addedBy":null,"lastContactAt":null,"failureCount":0,"protocolVersion":1,"createdAt":"2026-12-03T17:59:53.744Z","updatedAt":"2026-12-03T17:59:55.949Z"}}
+
+    200 !== 503
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 503
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1437:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: a node delete whose teardown fails is refused whole, and a retry completes it
+not ok 48 - 2B: a node delete whose teardown fails is refused whole, and a retry completes it
+  ---
+  duration_ms: 2509.116746
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1435:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"success":true}
+
+    200 !== 503
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 503
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1437:12)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# 📦 Creating new SQLite database...
+# ✅ SQLite database created
+# Subtest: 2B: restoring a node never brings back a login whose teardown had failed
+not ok 49 - 2B: restoring a node never brings back a login whose teardown had failed
+  ---
+  duration_ms: 2970.826256
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1479:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+
+    200 !== 401
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1481:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# Subtest: 2B: a restoration whose teardown fails leaves the node withdrawn
+not ok 50 - 2B: a restoration whose teardown fails leaves the node withdrawn
+  ---
+  duration_ms: 3022.689859
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1493:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+
+    200 !== 503
+
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 503
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/auth-session-integrity.test.cjs:1500:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1113:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+  ...
+# Subtest: the rule that reads a sign-out answer
+    # Subtest: confirmed only when the server states it
+    ok 1 - confirmed only when the server states it
+      ---
+      duration_ms: 1.347847
+      type: 'test'
+      ...
+    # Subtest: unconfirmed: failures, no answer, anything ambiguous
+    ok 2 - unconfirmed: failures, no answer, anything ambiguous
+      ---
+      duration_ms: 0.458372
+      type: 'test'
+      ...
+    # Subtest: unconfirmed: the Batch 2 counterexamples
+    not ok 3 - unconfirmed: the Batch 2 counterexamples
+      ---
+      duration_ms: 2.000039
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:64:11'
+      failureType: 'testCodeFailure'
+      error: |-
+        Expected values to be strictly equal:
+        + actual - expected
+
+        + 'confirmed'
+        - 'unconfirmed'
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected: 'unconfirmed'
+      actual: 'confirmed'
+      operator: 'strictEqual'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:66:12)
+        Test.runInAsyncScope (node:async_hooks:214:14)
+        Test.run (node:internal/test_runner/test:1106:25)
+        Test.start (node:internal/test_runner/test:1003:17)
+        TestContext.test (node:internal/test_runner/test:378:20)
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:64:11)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3)
+      ...
+    # Subtest: signOutOnServer
+    not ok 4 - signOutOnServer
+      ---
+      duration_ms: 0.998732
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:82:11'
+      failureType: 'testCodeFailure'
+      error: |-
+        Expected values to be strictly equal:
+        + actual - expected
+
+        + 'confirmed'
+        - 'unconfirmed'
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected: 'unconfirmed'
+      actual: 'confirmed'
+      operator: 'strictEqual'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:85:12)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:82:3)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3)
+      ...
+    1..4
+not ok 51 - the rule that reads a sign-out answer
+  ---
+  duration_ms: 10.771377
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:49:1'
+  failureType: 'subtestsFailed'
+  error: '2 subtests failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# Subtest: AuthProvider: logout always clears this device, and says when the server did not confirm
+    # Subtest: revoked (200)
+    ok 1 - revoked (200)
+      ---
+      duration_ms: 290.690496
+      type: 'test'
+      ...
+    # Subtest: already revoked (200)
+    ok 2 - already revoked (200)
+      ---
+      duration_ms: 86.211083
+      type: 'test'
+      ...
+    # Subtest: LOGOUT_INCOMPLETE (503)
+    ok 3 - LOGOUT_INCOMPLETE (503)
+      ---
+      duration_ms: 38.473445
+      type: 'test'
+      ...
+    # Subtest: unsupported, tracking off (200)
+    ok 4 - unsupported, tracking off (200)
+      ---
+      duration_ms: 38.439107
+      type: 'test'
+      ...
+    # Subtest: Batch 2 tracking-off answer (200)
+    not ok 5 - Batch 2 tracking-off answer (200)
+      ---
+      duration_ms: 42.148752
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:13'
+      failureType: 'testCodeFailure'
+      error: |-
+        The input did not match the regular expression /server didn't confirm that this session ended/. Input:
+
+        ''
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected:
+      actual: ''
+      operator: 'match'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:228:19)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:5)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+      ...
+    # Subtest: bare success (200)
+    not ok 6 - bare success (200)
+      ---
+      duration_ms: 40.402021
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:13'
+      failureType: 'testCodeFailure'
+      error: |-
+        The input did not match the regular expression /server didn't confirm that this session ended/. Input:
+
+        ''
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected:
+      actual: ''
+      operator: 'match'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:228:19)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:5)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+      ...
+    # Subtest: token refused (401)
+    not ok 7 - token refused (401)
+      ---
+      duration_ms: 66.178772
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:13'
+      failureType: 'testCodeFailure'
+      error: |-
+        The input did not match the regular expression /server didn't confirm that this session ended/. Input:
+
+        ''
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected:
+      actual: ''
+      operator: 'match'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:228:19)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:5)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+      ...
+    # Subtest: banned (403)
+    not ok 8 - banned (403)
+      ---
+      duration_ms: 51.216337
+      type: 'test'
+      location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:13'
+      failureType: 'testCodeFailure'
+      error: |-
+        The input did not match the regular expression /server didn't confirm that this session ended/. Input:
+
+        ''
+
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected:
+      actual: ''
+      operator: 'match'
+      stack: |-
+        TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:228:19)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async TestContext.<anonymous> (<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:222:5)
+        async Test.run (node:internal/test_runner/test:1113:7)
+        async Test.processPendingSubtests (node:internal/test_runner/test:788:7)
+      ...
+    # Subtest: no answer (network)
+    ok 9 - no answer (network)
+      ---
+      duration_ms: 34.349658
+      type: 'test'
+      ...
+    1..9
+not ok 52 - AuthProvider: logout always clears this device, and says when the server did not confirm
+  ---
+  duration_ms: 864.922551
+  type: 'test'
+  location: '<baseline-snapshot-0287437>/tests/client-logout-result.test.cjs:219:1'
+  failureType: 'subtestsFailed'
+  error: '4 subtests failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+1..52
+# tests 65
+# suites 0
+# pass 29
+# fail 36
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 159393.807398
