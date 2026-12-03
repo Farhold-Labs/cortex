@@ -12,6 +12,12 @@
 //     answer, and sets the notice only when the server did not confirm.
 // The counterfactual runs the same AuthProvider with its logout block put
 // back to the baseline (6ebf8f8) text, and shows no notice is ever set.
+//
+// Batch 2B: confirmation must be stated (`revoked: true` and an `outcome` of
+// 'revoked' or 'already_revoked'). A second counterfactual bundles the Batch 2
+// rule (0287437), which read a bare 2xx, most 401s and a moderation 403 as
+// confirmed, and shows it suppressed the notice for the answers the
+// independent verification named.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -42,35 +48,61 @@ const OLD_LOGOUT = `    if (token) {
 
 test('the rule that reads a sign-out answer', async (t) => {
   const { classifyLogoutResponse: c, signOutOnServer } = await import('../client/src/utils/logoutResult.js');
-  await t.test('confirmed: revoked, or already ended', () => {
-    assert.equal(c({ status: 200, body: { success: true, revoked: true } }), 'confirmed');
-    assert.equal(c({ status: 200, body: { success: true } }), 'confirmed', 'an older server without the field');
-    assert.equal(c({ status: 401, body: { error: 'Session revoked' } }), 'confirmed');
-    assert.equal(c({ status: 401, body: { code: 'SESSION_REVOKED' } }), 'confirmed');
-    assert.equal(c({ status: 403, body: { code: 'ACCOUNT_BANNED' } }), 'confirmed');
+  await t.test('confirmed only when the server states it', () => {
+    assert.equal(c({ status: 200, body: { success: true, revoked: true, outcome: 'revoked' } }), 'confirmed');
+    assert.equal(c({ status: 200, body: { success: true, revoked: true, outcome: 'already_revoked' } }), 'confirmed');
   });
-  await t.test('unconfirmed: failures, no answer, an expired access token, nothing revoked', () => {
-    assert.equal(c({ status: 503, body: { code: 'LOGOUT_INCOMPLETE' } }), 'unconfirmed');
+  await t.test('unconfirmed: failures, no answer, anything ambiguous', () => {
+    assert.equal(c({ status: 503, body: { code: 'LOGOUT_INCOMPLETE', outcome: 'failed' } }), 'unconfirmed');
     assert.equal(c({ status: 503, body: { code: 'SESSION_CHECK_UNAVAILABLE' } }), 'unconfirmed');
     assert.equal(c({ status: 500, body: null }), 'unconfirmed');
     assert.equal(c({ status: 429, body: {} }), 'unconfirmed');
     assert.equal(c({ status: 401, body: { code: 'TOKEN_EXPIRED' } }), 'unconfirmed', 'its refresh token may still work');
-    assert.equal(c({ status: 200, body: { success: true, revoked: false } }), 'unconfirmed');
     assert.equal(c({ networkError: true }), 'unconfirmed');
     assert.equal(c({}), 'unconfirmed');
   });
+  await t.test('unconfirmed: the Batch 2 counterexamples', () => {
+    // A tracking-off server's Batch 2 answer, while the access token still worked.
+    assert.equal(c({ status: 200, body: { success: true, revoked: true, sessionTracking: false } }), 'unconfirmed');
+    // Its batch 2B answer.
+    assert.equal(c({ status: 200, body: { success: false, revoked: false, outcome: 'unsupported', access: 'not-revocable' } }), 'unconfirmed');
+    // A success status with nothing stated.
+    assert.equal(c({ status: 200, body: { success: true } }), 'unconfirmed', 'an older server without `outcome`');
+    assert.equal(c({ status: 200, body: null }), 'unconfirmed');
+    assert.equal(c({ status: 204, body: null }), 'unconfirmed');
+    assert.equal(c({ status: 200, body: { revoked: true, outcome: 'something-else' } }), 'unconfirmed');
+    assert.equal(c({ status: 200, body: { revoked: 'true', outcome: 'revoked' } }), 'unconfirmed');
+    // A refused token proves only that this token was refused.
+    assert.equal(c({ status: 401, body: { error: 'Session revoked' } }), 'unconfirmed');
+    assert.equal(c({ status: 401, body: { code: 'SESSION_REVOKED' } }), 'unconfirmed');
+    // Moderation ends access sessions; refresh families survive until refresh.
+    assert.equal(c({ status: 403, body: { code: 'ACCOUNT_BANNED' } }), 'unconfirmed');
+    assert.equal(c({ status: 403, body: { code: 'ACCOUNT_DISABLED' } }), 'unconfirmed');
+  });
   await t.test('signOutOnServer', async () => {
     const answer = (status, body) => async () => ({ status, json: async () => body });
-    assert.equal(await signOutOnServer(answer(200, { revoked: true }), 'u', 't'), 'confirmed');
+    assert.equal(await signOutOnServer(answer(200, { revoked: true, outcome: 'revoked' }), 'u', 't'), 'confirmed');
+    assert.equal(await signOutOnServer(answer(200, { revoked: true }), 'u', 't'), 'unconfirmed');
     assert.equal(await signOutOnServer(answer(503, { code: 'LOGOUT_INCOMPLETE' }), 'u', 't'), 'unconfirmed');
     assert.equal(await signOutOnServer(async () => { throw new TypeError('network'); }, 'u', 't'), 'unconfirmed');
     assert.equal(await signOutOnServer(async () => ({ status: 502, json: async () => { throw new SyntaxError('html'); } }), 'u', 't'), 'unconfirmed');
+    assert.equal(await signOutOnServer(async () => ({ status: 200, json: async () => { throw new SyntaxError('empty'); } }), 'u', 't'), 'unconfirmed');
     assert.equal(await signOutOnServer(answer(200, {}), 'u', null), 'none');
   });
 });
 
 /** Bundle the real AuthProvider (optionally with its logout block replaced). */
-async function bundle(replaceLogout) {
+// The Batch 2 rule (0287437), verbatim.
+const BATCH2_CLASSIFIER = `export function classifyLogoutResponse({ status, body, networkError = false } = {}) {
+  if (networkError || typeof status !== 'number') return 'unconfirmed';
+  if (status >= 200 && status < 300) return body && body.revoked === false ? 'unconfirmed' : 'confirmed';
+  if (status === 401) return body && body.code === 'TOKEN_EXPIRED' ? 'unconfirmed' : 'confirmed';
+  if (status === 403 && body && (body.code === 'ACCOUNT_DISABLED' || body.code === 'ACCOUNT_BANNED')) return 'confirmed';
+  return 'unconfirmed';
+}`;
+const LOGOUT_RESULT = path.join(root, 'client/src/utils/logoutResult.js');
+
+async function bundle(replaceLogout, { batch2Classifier = false } = {}) {
   const entry = `
     import React, { useContext } from 'react';
     import { createRoot } from 'react-dom/client';
@@ -98,6 +130,18 @@ async function bundle(replaceLogout) {
       });
     },
   }] : [];
+  if (batch2Classifier) plugins.push({
+    name: 'batch2-classifier',
+    setup(build) {
+      build.onLoad({ filter: /logoutResult\.js$/ }, () => {
+        const src = fs.readFileSync(LOGOUT_RESULT, 'utf8');
+        const start = src.indexOf('export function classifyLogoutResponse');
+        const end = src.indexOf('/** Ask the server to end this login');
+        assert.ok(start > 0 && end > start, 'counterfactual no longer matches logoutResult.js; update it');
+        return { contents: src.slice(0, start) + BATCH2_CLASSIFIER + '\n\n' + src.slice(end), loader: 'js' };
+      });
+    },
+  });
   const out = await esbuild.build({
     stdin: { contents: entry, resolveDir: path.join(root, 'client/src'), loader: 'jsx' },
     bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic',
@@ -160,11 +204,17 @@ async function logoutWith(code, answer) {
 }
 
 const ANSWERS = {
-  'revoked (200)': { status: 200, body: { success: true, revoked: true } },
-  'LOGOUT_INCOMPLETE (503)': { status: 503, body: { code: 'LOGOUT_INCOMPLETE', error: 'x' } },
-  'already ended (401)': { status: 401, body: { error: 'Session revoked' } },
+  'revoked (200)': { status: 200, body: { success: true, revoked: true, outcome: 'revoked' } },
+  'already revoked (200)': { status: 200, body: { success: true, revoked: true, outcome: 'already_revoked' } },
+  'LOGOUT_INCOMPLETE (503)': { status: 503, body: { code: 'LOGOUT_INCOMPLETE', error: 'x', outcome: 'failed' } },
+  'unsupported, tracking off (200)': { status: 200, body: { success: false, revoked: false, outcome: 'unsupported' } },
+  'Batch 2 tracking-off answer (200)': { status: 200, body: { success: true, revoked: true, sessionTracking: false } },
+  'bare success (200)': { status: 200, body: { success: true } },
+  'token refused (401)': { status: 401, body: { error: 'Session revoked' } },
+  'banned (403)': { status: 403, body: { code: 'ACCOUNT_BANNED' } },
   'no answer (network)': 'network',
 };
+const CONFIRMING = new Set(['revoked (200)', 'already revoked (200)']);
 
 test('AuthProvider: logout always clears this device, and says when the server did not confirm', { timeout: 60000 }, async (t) => {
   const code = await bundle(false);
@@ -174,9 +224,8 @@ test('AuthProvider: logout always clears this device, and says when the server d
       assert.equal(r.calledLogout, true);
       assert.equal(r.token, null, 'signed out locally');
       assert.equal(r.stored, null, 'credentials removed from storage');
-      const expectNotice = label.startsWith('LOGOUT_INCOMPLETE') || label.startsWith('no answer');
-      if (expectNotice) assert.match(r.notice || '', /server didn't confirm that this session ended/);
-      else assert.equal(r.notice, null);
+      if (CONFIRMING.has(label)) assert.equal(r.notice, null);
+      else assert.match(r.notice || '', /server didn't confirm that this session ended/);
     });
   }
 });
@@ -187,5 +236,14 @@ test('AuthProvider counterfactual: the baseline logout never tells the person, w
     const r = await logoutWith(code, answer);
     assert.equal(r.token, null);
     assert.equal(r.notice, null, 'a failed server sign-out looked exactly like a successful one');
+  }
+});
+
+test('AuthProvider counterfactual: the Batch 2 rule hid the notice for answers that confirmed nothing', { timeout: 60000 }, async () => {
+  const code = await bundle(false, { batch2Classifier: true });
+  for (const label of ['Batch 2 tracking-off answer (200)', 'bare success (200)', 'token refused (401)', 'banned (403)']) {
+    const r = await logoutWith(code, ANSWERS[label]);
+    assert.equal(r.token, null);
+    assert.equal(r.notice, null, `${label}: shown as a confirmed sign-out`);
   }
 });
