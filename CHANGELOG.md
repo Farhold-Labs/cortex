@@ -151,6 +151,8 @@ The owner accepted Batch 1 on 2026-12-03 and authorised Batch 2: CORTEX-SEC-002,
 - **Tests:** `tests/auth-session-integrity.test.cjs` (35 cases) and `tests/client-logout-result.test.cjs` (10). Synthetic accounts, disposable servers and injected database faults only. Every fix has a counterfactual that strips it from a copy of the server, or of `AuthProvider`, and shows the original defect.
 
 ### Batch 2D (renewal lineage and preflight parity; still unreleased)
+**Batch 2 accepted by the owner on 2026-12-03, with its documented qualifications**, after Codex's final verification at `ec64401` (`docs/audits/codex/BATCH-02D-INDEPENDENT-VERIFICATION.md`). Acceptance is not a release: deploying it needs every server to pass `tools/check-session-config.mjs` first (`docs/DEPLOYMENT.md`). The qualifications are listed in the remediation ledger.
+
 Codex's verification of 2B and 2C (`docs/audits/codex/BATCH-02BC-INDEPENDENT-VERIFICATION.md`, at `ebe5eac`) found one blocker and one deployment qualification. The owner authorised exactly those two corrections. Details: `docs/audits/claude/independent-review/14-BATCH-2D-HANDOFF.md`. Not independently verified yet. The version stays 2.179.1.
 
 - **Security: two renewals of one login can't split it in two (CORTEX-SEC-003, -002).**
