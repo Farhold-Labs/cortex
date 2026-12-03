@@ -103,6 +103,23 @@ Covered: SUP-001, SEC-001, QUAL-002, QA-001 and the SEC-006 assessment procedure
 
 **Acceptance does not authorise a production release or deployment, and does not establish repository-wide security.** Batches 3 to 7 and the deferred findings remain open.
 
+## Integration (PR #1249)
+
+PR #1249 (`fix/audit-batch-2` → `develop`) failed two CI jobs at `a918804`: a test that read Git history in CI's single-commit checkout, and a new DOMPurify advisory (GHSA-qm7q-q8h9-jg8q, published 2026-12-03, after the audit). The owner authorised exactly two corrections:
+- `41f3f92`: the historical preflight became a verbatim fixture, with no Git history needed;
+- `760c328`: DOMPurify 3.4.17 → 3.4.18, with no exemption and no other dependency moved.
+
+The handoff is `15-INTEGRATION-CORRECTIONS-HANDOFF.md` (`1ba5db3`).
+
+**Codex verified both corrections** (`docs/audits/codex/INTEGRATION-CORRECTIONS-VERIFICATION.md`, at `1ba5db3`: "acceptable for updating PR #1249"), and **the owner accepted them (2026-12-03)**. Batches 1 and 2 are not reopened.
+
+**Qualifications:**
+- GitHub CI on the updated tip had not been verified at the time of Codex's review.
+- Rendering compatibility was established in jsdom for sampled behaviour; no browser, native or advisory-payload run was made.
+- Codex's `BATCH-02` report keeps its extra blank line at EOF, byte-for-byte (the documented `git diff --check` exception).
+
+Integration does not authorise deployment or release. Promotion to `qa` and `master` follows the normal review requirements.
+
 ## Batches
 
 | Batch | Scope | Authorised |
