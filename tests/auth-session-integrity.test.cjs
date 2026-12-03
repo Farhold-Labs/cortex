@@ -2013,19 +2013,35 @@ test('2D: under the Codex counterexample the server itself refuses to start, as 
   assert.deepEqual(r.dataFiles, [], 'before creating any data');
 });
 
+// The preflight before batch 2D, kept verbatim as a fixture so this
+// counterfactual needs no Git history (CI checks out one commit; reading it
+// with `git show` failed there, PR #1249). Source: tools/check-session-config.mjs
+// at ebe5eacd36a32620f695d60f65476d6366fefbe9, Git blob
+// b49e5bfbd316b382519bccadaf2d2dda7757edcd; the test checks that hash, so an
+// edited fixture can't pass for the original.
+const PREFLIGHT_2C_FIXTURE = path.join(root, 'tests/fixtures/preflight-ebe5eac/check-session-config.mjs');
+const PREFLIGHT_2C_BLOB = 'b49e5bfbd316b382519bccadaf2d2dda7757edcd';
+
 test('2D counterfactual: the 2C preflight passes the Codex counterexample that the server refuses', T, async (t) => {
-  const { execFileSync } = require('node:child_process');
   const c = PREFLIGHT_CASES['Codex counterexample: DOTENV_CONFIG_PATH names a JSON-storage file; server/.env is fine'];
   const k = preflightCase(t, c);
-  // The tool as it was at ebe5eac, beside a link to this repository's server/.
+  // The fixture is byte-for-byte the tool at ebe5eac (Git's blob hash, computed here).
+  const bytes = fs.readFileSync(PREFLIGHT_2C_FIXTURE);
+  const blob = require('node:crypto').createHash('sha1')
+    .update(Buffer.concat([Buffer.from(`blob ${bytes.length}\0`), bytes])).digest('hex');
+  assert.equal(blob, PREFLIGHT_2C_BLOB, 'the historical fixture is unchanged');
+  // Placed as it sat in the repository (tools/, beside server/), since it
+  // finds the storage policy and dotenv through ../server.
   const old = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-preflight-old-'));
   t.after(() => fs.rmSync(old, { recursive: true, force: true }));
   fs.mkdirSync(path.join(old, 'tools'));
   fs.symlinkSync(path.join(root, 'server'), path.join(old, 'server'), 'dir');
-  fs.writeFileSync(path.join(old, 'tools/check.mjs'),
-    execFileSync('git', ['show', 'ebe5eacd36a32620f695d60f65476d6366fefbe9:tools/check-session-config.mjs'], { cwd: root, encoding: 'utf8' }));
+  fs.copyFileSync(PREFLIGHT_2C_FIXTURE, path.join(old, 'tools/check.mjs'));
   const before = k.run(path.join(old, 'tools/check.mjs'));
   assert.equal(before.code, 0, 'the 2C preflight reported PASS');
   assert.match(before.out, /RESULT: PASS/);
   assert.equal(k.reference().code, 1, 'while the server\'s own loading fails the policy');
+  const after = k.current();
+  assert.equal(after.code, 1, 'and the corrected preflight rejects it');
+  assert.match(after.out, /RESULT: FAIL/);
 });
