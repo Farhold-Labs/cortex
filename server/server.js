@@ -1040,7 +1040,8 @@ function getSessionDuration(requestedDuration) {
 // Create a session record for a token
 // Uses privacy-hardened IP/UA (v2.16.0)
 function createSession(userId, token, req) {
-  if (!SESSION_TRACKING_ENABLED || !db.hasSessionTable || !db.hasSessionTable()) {
+  // Tracking off is an explicit choice, checked at boot (CORTEX-SEC-002).
+  if (!SESSION_TRACKING_ENABLED) {
     return null;
   }
   try {
@@ -1073,10 +1074,18 @@ function createSession(userId, token, req) {
   }
 }
 
-// Validate that a session exists and is not revoked
+// Validate that a session exists and is not revoked.
+//
+// CORTEX-SEC-002: this used to ask first whether the session table existed,
+// and answered "valid, no session" when it didn't, or when asking failed. That
+// probe was a v1.18.0 transition measure; a table that can't be read is a
+// fault, not an absence. Now only an explicit SESSION_TRACKING_ENABLED=false
+// skips the check (the boot refuses to start without a usable table), and any
+// failure to look the session up denies, marked `unavailable` so callers can
+// answer "try again" (503) rather than "you are signed out" (401).
 function validateSession(token) {
-  if (!SESSION_TRACKING_ENABLED || !db.hasSessionTable || !db.hasSessionTable()) {
-    return { valid: true, session: null }; // Graceful degradation
+  if (!SESSION_TRACKING_ENABLED) {
+    return { valid: true, session: null, tracked: false };
   }
   try {
     const tokenHash = hashToken(token);
@@ -1100,7 +1109,7 @@ function validateSession(token) {
     return { valid: true, session };
   } catch (err) {
     console.error('[Session] Validation error:', err.message);
-    return { valid: false, reason: 'Session validation unavailable' };
+    return { valid: false, unavailable: true, reason: 'Session validation unavailable' };
   }
 }
 
@@ -1108,10 +1117,6 @@ function validateSession(token) {
 function revokeSessionByToken(token) {
   if (!SESSION_TRACKING_ENABLED) {
     console.log('[Session] Revocation skipped: SESSION_TRACKING_ENABLED is false');
-    return false;
-  }
-  if (!db.hasSessionTable || !db.hasSessionTable()) {
-    console.log('[Session] Revocation skipped: session table not available');
     return false;
   }
   try {
@@ -4867,8 +4872,70 @@ class Database {
   }
 }
 
+// ============ Storage and session enforcement (CORTEX-SEC-002, CORTEX-SEC-007) ============
+//
+// Session revocation, logout, refresh-token revocation and the ban check at
+// sign-in all live in the SQLite backend. Until batch 2 a server without them
+// started anyway and skipped them in silence:
+//   - the legacy JSON backend has no session, refresh-token or account-status
+//     methods, and a server set up from .env.example (USE_SQLITE commented
+//     out) chose it. Logout answered success, the token kept working, and the
+//     banner said SESSIONS=✅;
+//   - on SQLite, a session table that could not be read was treated as "no
+//     table", and every token passed without its revocation check.
+// CLAUDE.md principle 5: if a security control is unavailable, refuse to start.
+// The two remaining ways to run with less are explicit and shown in the banner:
+//   - SESSION_TRACKING_ENABLED=false on SQLite: access tokens are not tracked,
+//     so they can't be revoked before they expire. Everything else applies.
+//   - ALLOW_INSECURE_JSON_STORAGE=true together with
+//     SESSION_TRACKING_ENABLED=false: the legacy JSON backend, for throwaway
+//     local experiments only. Nothing is revoked and bans are not checked.
+const ALLOW_INSECURE_JSON_STORAGE = process.env.ALLOW_INSECURE_JSON_STORAGE === 'true';
+const INSECURE_JSON_STORAGE = !USE_SQLITE;
+
+function refuseToStart(lines) {
+  for (const line of lines) console.error(line);
+  process.exit(1);
+}
+
+if (!USE_SQLITE && !ALLOW_INSECURE_JSON_STORAGE) {
+  refuseToStart([
+    'FATAL: USE_SQLITE is not "true", so this server would use the legacy JSON storage.',
+    '   JSON storage cannot revoke sessions, end a login on sign-out, or check bans at sign-in.',
+    '   Set USE_SQLITE=true in server/.env (the supported storage).',
+    '   For a throwaway local experiment only: ALLOW_INSECURE_JSON_STORAGE=true and SESSION_TRACKING_ENABLED=false.',
+  ]);
+}
+if (!USE_SQLITE && SESSION_TRACKING_ENABLED) {
+  refuseToStart([
+    'FATAL: ALLOW_INSECURE_JSON_STORAGE=true, but SESSION_TRACKING_ENABLED is not "false".',
+    '   JSON storage cannot track or revoke sessions. Set SESSION_TRACKING_ENABLED=false to acknowledge that,',
+    '   or set USE_SQLITE=true.',
+  ]);
+}
+
 // Initialize database - use SQLite or JSON based on USE_SQLITE environment variable
 const db = USE_SQLITE ? new DatabaseSQLite() : new Database();
+
+// Session tracking on SQLite needs its table. A table that is missing or can't
+// be read means revocation can't be enforced, so the server does not start.
+if (USE_SQLITE && SESSION_TRACKING_ENABLED) {
+  let sessionTable = false;
+  try { sessionTable = db.hasSessionTable() === true; } catch { sessionTable = false; }
+  if (!sessionTable) {
+    refuseToStart([
+      'FATAL: session tracking is enabled, but the user_sessions table is missing or could not be read.',
+      '   Without it no session can be revoked. Check the database file; SESSION_TRACKING_ENABLED=false',
+      '   starts the server without session revocation, as an explicit choice.',
+    ]);
+  }
+}
+if (INSECURE_JSON_STORAGE) {
+  console.warn('⚠️  INSECURE JSON STORAGE (ALLOW_INSECURE_JSON_STORAGE=true): sessions are not revoked, signing out ends');
+  console.warn('   nothing on the server, and bans are not checked at sign-in. For throwaway local experiments only.');
+} else if (!SESSION_TRACKING_ENABLED) {
+  console.warn('⚠️  SESSION_TRACKING_ENABLED=false: access tokens cannot be revoked before they expire.');
+}
 
 // v2.156.1: Jellyfin and Plex tokens stored in the old XOR form are converted
 // to AES-256-GCM, each table in one transaction. A token that still can't be
@@ -5548,6 +5615,16 @@ function pingFilePaths({ content, encrypted, mediaUrl, declared }) {
 }
 
 // ============ Auth Middleware ============
+
+// A session that could not be checked is refused, as "try again" (503), never
+// admitted (CORTEX-SEC-002). A 401 would tell the client it was signed out.
+function sessionCheckUnavailable(res) {
+  return res.status(503).json({
+    error: 'Your session could not be checked just now. Please try again.',
+    code: 'SESSION_CHECK_UNAVAILABLE',
+  });
+}
+
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
   // Support both Authorization header and query string token (for media streaming)
@@ -5565,6 +5642,10 @@ function authenticateToken(req, res, next) {
     // Validate session if session tracking is enabled
     const validation = validateSession(token);
     if (!validation.valid) {
+      // The check could not be made (CORTEX-SEC-002): deny, but say "try
+      // again" rather than "signed out", so a passing database fault doesn't
+      // sign everyone out.
+      if (validation.unavailable) return sessionCheckUnavailable(res);
       return res.status(401).json({ error: validation.reason });
     }
     // A login ended for reuse, whose sessions predate per-login tracking.
@@ -5590,18 +5671,21 @@ function authenticateToken(req, res, next) {
       }
     }
 
+    // A token for an account that no longer exists admits nothing (batch 2:
+    // the socket handshake let `null` through, and this path did too).
+    const account = db.findUserById(decoded.userId);
+    if (!account) {
+      return res.status(401).json({ error: 'Account not found', code: 'SESSION_REVOKED' });
+    }
+
     // A remote person's standing is borrowed, and withdrawing it takes effect
     // on their next request rather than whenever their token happens to expire
     // (S-1, v2.105.2). One local read, and only for cross-port rows.
-    const withdrawn = crossPortStandingWithdrawn(db.findUserById(decoded.userId));
+    const withdrawn = crossPortStandingWithdrawn(account);
     if (withdrawn) {
       console.warn(`[cross-port] refusing ${decoded.userId}: ${withdrawn}`);
-      try {
-        if (db.revokeAllUserSessions) db.revokeAllUserSessions(decoded.userId);
-        disconnectUser(decoded.userId, 'Home server no longer authorises this session');
-      } catch (err) {
-        console.error('[cross-port] could not tear down sessions:', err.message);
-      }
+      revokeCrossPortLogins(decoded.userId);
+      disconnectUser(decoded.userId, 'Home server no longer authorises this session');
       return res.status(401).json({
         error: 'Your home server no longer authorises this session. Please sign in again.',
         code: 'SESSION_REVOKED',
@@ -5893,35 +5977,45 @@ app.post('/api/auth/logout', authenticateToken, (req, res) => {
     console.error(`Failed to clean push subscriptions for ${req.user.handle}:`, err.message);
   }
 
-  // Revoke the current session
-  if (req.token) {
-    const revoked = revokeSessionByToken(req.token);
-    if (revoked) {
-      // This device's realtime feed goes with the session (v2.105.2).
-      disconnectUser(req.user.userId, 'Signed out');
-      console.log(`📱 Session revoked for: ${req.user.handle}`);
-    } else {
-      console.log(`📱 Session revocation skipped for: ${req.user.handle} (no session found or tracking disabled)`);
-    }
-  } else {
-    console.log(`📱 Logout without token for: ${req.user.handle}`);
+  // Logging out ends this login: its access session, and its refresh family
+  // (v2.75.0: "log out" has to mean the session is gone, not paused), in one
+  // transaction (CORTEX-SEC-003). Either write failing used to be logged and
+  // answered with success, so a device could be told it was signed out while
+  // its refresh token, or its access token, still worked. Now a failure
+  // changes nothing and answers 503 LOGOUT_INCOMPLETE; the client clears its
+  // own credentials either way and tells the person the server didn't confirm.
+  const familyId = currentFamilyId(req);
+  if (!db.revokeLogin) {
+    // Only the explicitly insecure JSON storage lacks it (see the boot checks):
+    // nothing can be revoked there, and the answer says so.
+    return res.json({ success: true, revoked: false });
+  }
+  try {
+    db.revokeLogin({
+      userId: req.user.userId,
+      tokenHash: SESSION_TRACKING_ENABLED && req.token ? hashToken(req.token) : null,
+      familyId,
+      reason: 'logout',
+    });
+  } catch (err) {
+    console.error('[Auth] Logout could not revoke the login:', err.message);
+    return res.status(503).json({
+      error: 'Signing out on the server did not finish. Please try again.',
+      code: 'LOGOUT_INCOMPLETE',
+    });
   }
 
-  // Logging out must end the refresh family too (v2.75.0). Revoking only the
-  // access token would leave a months-long refresh token alive in storage —
-  // "log out" has to mean the session is gone, not paused.
-  const familyId = currentFamilyId(req);
-  if (familyId && db.revokeRefreshFamily) {
-    try {
-      db.revokeRefreshFamily(familyId, 'logout');
-    } catch (err) {
-      console.error('[Auth] Refresh family revocation on logout failed:', err.message);
-    }
-  }
+  // This device's realtime feed goes with the session (v2.105.2), and only
+  // this device's (CORTEX-SEC-005): closing every socket on the account made
+  // the person's other devices drop and reconnect.
+  disconnectLogin(req.user.userId, { token: req.token, familyId }, 'Signed out');
+  console.log(`📱 Signed out: ${req.user.handle}`);
 
   // Log logout
   if (db.logActivity) db.logActivity(req.user.userId, 'logout', 'user', req.user.userId, getRequestMeta(req));
-  res.json({ success: true });
+  // `revoked`: what this login had that can be revoked was. `sessionTracking`
+  // false means the access token itself can't be (an explicit setting).
+  res.json({ success: true, revoked: true, sessionTracking: SESSION_TRACKING_ENABLED });
 });
 
 // ============ Step-up re-authentication (v2.75.0) ============
@@ -6041,6 +6135,44 @@ function crossPortStandingWithdrawn(user) {
   if (!node) return `${user.home_node} is no longer a peer`;
   if (node.status !== 'active') return `${user.home_node} is ${node.status}`;
   return null;
+}
+
+/**
+ * End every login of a cross-port person whose home node no longer vouches
+ * for them: their access sessions and refresh tokens (CORTEX-SEC-004). Used by
+ * the REST check, the socket handshake, the socket sweep and the admin routes
+ * that suspend or remove a node. Only explicit withdrawal reaches here; an
+ * unreachable home node is handled by verifyCrossPortStanding's offline grace.
+ * Callers close the sockets. A failure is logged, not thrown: the refusal does
+ * not depend on it, because standing is read from the node row on every
+ * request and every handshake.
+ */
+function revokeCrossPortLogins(userId) {
+  try {
+    if (db.revokeAllUserSessions) db.revokeAllUserSessions(userId);
+    if (db.revokeAllRefreshTokensForUser) db.revokeAllRefreshTokensForUser(userId, 'cross-port-withdrawn');
+    return true;
+  } catch (err) {
+    console.error('[cross-port] could not revoke sessions:', err.message);
+    return false;
+  }
+}
+
+/** The same, for everyone whose home is `nodeName`; returns how many. */
+function endCrossPortLoginsForNode(nodeName) {
+  if (!nodeName || !db.getCrossPortUserIdsByHomeNode) return 0;
+  let ids = [];
+  try {
+    ids = db.getCrossPortUserIdsByHomeNode(nodeName);
+  } catch (err) {
+    console.error('[cross-port] could not list a node\'s people:', err.message);
+    return 0;
+  }
+  for (const id of ids) {
+    revokeCrossPortLogins(id);
+    disconnectUser(id, 'Home server no longer authorises this session');
+  }
+  return ids.length;
 }
 
 async function verifyCrossPortStanding(user) {
@@ -6531,7 +6663,17 @@ app.post('/api/auth/sessions/:id/revoke', authenticateToken, requireStepUp, (req
       return res.status(400).json({ error: 'Use logout to revoke current session' });
     }
 
-    const revoked = db.revokeSession(sessionId);
+    // The device's whole login goes, not just this access session: its
+    // refresh token used to keep working, and its next refresh signed it back
+    // in (batch 2). Never the caller's own login, which an older session of
+    // this device would share.
+    const ownFamily = currentFamilyId(req);
+    const familyId = session.familyId && session.familyId !== ownFamily ? session.familyId : null;
+    const { session: revoked } = db.revokeLoginBySession
+      ? db.revokeLoginBySession(req.user.userId, sessionId, { familyId })
+      : { session: db.revokeSession(sessionId) };
+    // Its socket closes now, not at the next sweep.
+    disconnectRevokedSessions(req.user.userId);
     if (revoked) {
       console.log(`📱 Session ${sessionId} revoked by user: ${req.user.handle}`);
       if (db.logActivity) db.logActivity(req.user.userId, 'session_revoked', 'session', sessionId, getRequestMeta(req));
@@ -6555,7 +6697,11 @@ app.post('/api/auth/sessions/revoke-all', authenticateToken, requireStepUp, (req
     const currentSession = db.getSessionByTokenHash(currentTokenHash);
     const currentSessionId = currentSession?.id || null;
 
-    const revoked = db.revokeAllUserSessions(req.user.userId, currentSessionId);
+    // Their refresh tokens too, in the same transaction (batch 2): revoking
+    // only access sessions let each device refresh straight back in.
+    const revoked = db.revokeOtherLogins
+      ? db.revokeOtherLogins(req.user.userId, { exceptSessionId: currentSessionId, exceptFamilyId: currentFamilyId(req) }).sessions
+      : db.revokeAllUserSessions(req.user.userId, currentSessionId);
     // "Sign out my other devices" has to reach those devices' sockets, which is
     // the whole point of asking (v2.105.2) — and only theirs.
     disconnectRevokedSessions(req.user.userId);
@@ -19965,9 +20111,18 @@ app.put('/api/admin/federation/nodes/:id', authenticateToken, (req, res) => {
     updates.status = req.body.status;
   }
 
+  const before = db.getFederationNode(nodeId);
   const node = db.updateFederationNode(nodeId, updates);
   if (!node) {
     return res.status(404).json({ error: 'Federation node not found' });
+  }
+
+  // Suspending or blocking a node is deliberate and takes effect at once
+  // (CORTEX-SEC-004): its people's logins end and their sockets close now,
+  // not at their next request or the next sweep.
+  if (before?.status === 'active' && node.status !== 'active') {
+    const ended = endCrossPortLoginsForNode(node.nodeName || before.nodeName);
+    if (ended) console.log(`[cross-port] ${ended} account(s) signed out: their home node is now ${node.status}`);
   }
 
   // Refresh decoy targets on status change (v2.28.0)
@@ -19982,11 +20137,16 @@ app.delete('/api/admin/federation/nodes/:id', authenticateToken, (req, res) => {
   if (!requireRole(user, ROLES.ADMIN, res)) return;
 
   const nodeId = sanitizeInput(req.params.id);
+  const before = db.getFederationNode(nodeId);
   const deleted = db.deleteFederationNode(nodeId);
 
   if (!deleted) {
     return res.status(404).json({ error: 'Federation node not found' });
   }
+
+  // Unpairing ends its people's logins at once (CORTEX-SEC-004).
+  const ended = endCrossPortLoginsForNode(before?.nodeName);
+  if (ended) console.log(`[cross-port] ${ended} account(s) signed out: their home node was removed`);
 
   res.json({ success: true });
 });
@@ -32104,6 +32264,15 @@ wss.on('connection', (ws, req) => {
           // revocation; it just takes the slow door.
           const validation = validateSession(message.token);
           const deadLogin = decoded.fam && deadRefreshFamilies.has(decoded.fam);
+          if (validation.unavailable) {
+            // Not checked is not admitted (CORTEX-SEC-002). 1013: try again
+            // later; the client reconnects on its own.
+            ws.send(JSON.stringify({
+              type: 'auth_error', error: 'Session could not be checked', code: 'SESSION_CHECK_UNAVAILABLE',
+            }));
+            ws.close(1013, 'Session check unavailable');
+            return;
+          }
           if (!validation.valid || deadLogin) {
             ws.send(JSON.stringify({
               type: 'auth_error', error: validation.reason || 'Session ended', code: 'SESSION_REVOKED',
@@ -32113,8 +32282,14 @@ wss.on('connection', (ws, req) => {
           }
           settleHandshake(decoded);
 
-          userId = decoded.userId;
-          const user = db.findUserById(userId);
+          const user = db.findUserById(decoded.userId);
+          // An account that no longer exists is refused (batch 2; `user &&`
+          // below used to let it through).
+          if (!user) {
+            ws.send(JSON.stringify({ type: 'auth_error', error: 'Account not found', code: 'SESSION_REVOKED' }));
+            ws.close(1008, 'Account not found');
+            return;
+          }
 
           // Check account moderation status (v2.37.0)
           if (user && (user.accountStatus === 'disabled' || user.accountStatus === 'banned')) {
@@ -32123,6 +32298,23 @@ wss.on('connection', (ws, req) => {
             ws.close(1008, `Account ${user.accountStatus}`);
             return;
           }
+
+          // CORTEX-SEC-004: the same standing question authenticateToken asks,
+          // before the socket is registered. Only the sweep asked it, a minute
+          // later, and the sweep closed without revoking, so the client's
+          // reconnect three seconds later was admitted again, every minute.
+          const withdrawn = crossPortStandingWithdrawn(user);
+          if (withdrawn) {
+            console.warn(`[cross-port] refusing socket for ${decoded.userId}: ${withdrawn}`);
+            revokeCrossPortLogins(decoded.userId);
+            ws.send(JSON.stringify({
+              type: 'auth_error', error: 'Home server no longer authorises this session', code: 'SESSION_REVOKED',
+            }));
+            ws.close(1008, 'Home server no longer authorises this session');
+            return;
+          }
+
+          userId = decoded.userId;
 
           ws.userId = userId;
           ws.userName = user?.displayName || 'Unknown';
@@ -32432,6 +32624,32 @@ function disconnectFamily(userId, familyId, reason = 'Session ended') {
   return closed;
 }
 
+/**
+ * Close the sockets of one login at sign-out (CORTEX-SEC-005): those opened
+ * with this access token, or with any token of its refresh family. Other
+ * devices' sockets are left alone, whatever state their sessions are in (the
+ * sweep deals with those).
+ */
+function disconnectLogin(userId, { token = null, familyId = null } = {}, reason = 'Signed out') {
+  const sockets = clients.get(userId);
+  if (!sockets || !sockets.size) return 0;
+  let closed = 0;
+  for (const ws of [...sockets]) {
+    if (!ws.authToken) continue;
+    const ours = (token && ws.authToken === token)
+      || (familyId && jwt.decode(ws.authToken)?.fam === familyId);
+    if (!ours) continue;
+    try {
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'auth_error', error: reason, code: 'SESSION_REVOKED' }));
+      }
+      ws.close(1008, reason);
+      closed++;
+    } catch { /* already gone */ }
+  }
+  return closed;
+}
+
 function disconnectRevokedSessions(userId, reason = 'Signed out on another device') {
   const sockets = clients.get(userId);
   if (!sockets || !sockets.size) return 0;
@@ -32475,7 +32693,12 @@ const socketRevalidateInterval = setInterval(() => {
       reason = `Account ${user.accountStatus}`;
     } else {
       reason = crossPortStandingWithdrawn(user);
-      if (reason) reason = 'Home server no longer authorises this session';
+      if (reason) {
+        reason = 'Home server no longer authorises this session';
+        // Close AND revoke (CORTEX-SEC-004, A-03): closing alone let the
+        // client's reconnect, three seconds later, back in.
+        revokeCrossPortLogins(userId);
+      }
     }
 
     // Per socket, because two devices are two sessions and only one of them
@@ -33476,7 +33699,7 @@ server.listen(PORT, BIND_HOST, () => {
 ║  📦 Archives: Personal wave archiving                      ║
 ╠════════════════════════════════════════════════════════════╣
 ║  PORT=${PORT} | JWT=${JWT_SECRET === 'cortex-default-secret-CHANGE-ME' ? '⚠️ DEFAULT' : '✅ Custom'} | CORS=${ALLOWED_ORIGINS ? '✅' : '⚠️ All'}
-║  FEDERATION=${process.env.FEDERATION_ENABLED === 'true' ? '✅' : '❌'} | SESSIONS=${SESSION_TRACKING_ENABLED ? '✅' : '❌'}
+║  FEDERATION=${process.env.FEDERATION_ENABLED === 'true' ? '✅' : '❌'} | SESSIONS=${SESSION_TRACKING_ENABLED ? '✅' : '❌'} | STORAGE=${INSECURE_JSON_STORAGE ? '⚠️ JSON (insecure)' : 'SQLite'}
 ║  Server: http://localhost:${PORT}
 ╚════════════════════════════════════════════════════════════╝
 `);

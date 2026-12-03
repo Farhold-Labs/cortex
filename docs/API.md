@@ -72,7 +72,14 @@ Authorization: Bearer <your-jwt-token>
 - **Expiration:** Configurable per login — `24h`, `7d` (default), `30d`, or session-only (client uses `24h` TTL, stores token in `sessionStorage` only)
 - **Silent renewal:** `POST /api/auth/renew` — no password required; used automatically by the client when a session is approaching expiry and the user is active
 - **Grace-period re-auth:** `POST /api/auth/reauth` — accepts expired tokens within a 1-hour window; requires password; used for the re-auth overlay instead of a full logout
-- **Logout:** `POST /api/auth/logout` — revokes the session server-side and updates user status to offline
+- **Logout:** `POST /api/auth/logout` — revokes this login server-side (its access session, the other access sessions of its refresh family, and the family's refresh tokens, in one transaction), closes this login's sockets only, and updates user status to offline.
+  - `200 { success: true, revoked: true, sessionTracking }`: revoked. `sessionTracking: false` means the server is configured not to track access tokens, so the access token itself stays valid until it expires.
+  - `200 { success: true, revoked: false }`: only on the explicitly insecure JSON storage; nothing was revoked.
+  - `503 { code: "LOGOUT_INCOMPLETE" }`: revocation failed and nothing changed; retry with the same token.
+  - A token that was already revoked gets `401`: the session had already ended.
+  - The web client clears its own credentials whatever the answer, and tells the person when the server did not confirm (since batch 2 of the 2026-12-02 audit).
+- **Session check unavailable:** any authenticated request, and the WebSocket `auth` handshake, answer `503 { code: "SESSION_CHECK_UNAVAILABLE" }` (socket: `auth_error` with that code, close `1013`) when the session store can't be read. The request is refused, not admitted; retry later. It is not a sign-out.
+- **Sign out other devices:** `POST /api/auth/sessions/revoke-all` and `POST /api/auth/sessions/:id/revoke` (both need step-up) also revoke those devices' refresh tokens, so they cannot refresh back in, and close their sockets.
 
 ### Example Authentication Flow
 
@@ -3668,7 +3675,9 @@ WebSocket connections are rate-limited per IP:
 | `JWT_EXPIRES_IN` | `7d` | JWT token expiration |
 | `ALLOWED_ORIGINS` | `null` | CORS whitelist (comma-separated) |
 | `SEED_DEMO_DATA` | `false` | Seed demo accounts on startup |
-| `USE_SQLITE` | `false` | Use SQLite database instead of JSON files |
+| `USE_SQLITE` | *(required: `true`)* | SQLite storage. Without it the server refuses to start (batch 2) |
+| `ALLOW_INSECURE_JSON_STORAGE` | `false` | Allows the legacy JSON storage, only together with `SESSION_TRACKING_ENABLED=false`. No revocation, no ban check at sign-in; local experiments only |
+| `SESSION_TRACKING_ENABLED` | `true` | Track and revoke access sessions. With it on, a missing or unreadable session table stops the server from starting |
 | `GIPHY_API_KEY` | `null` | GIPHY API key for GIF search |
 | `VAPID_PUBLIC_KEY` | `null` | VAPID public key for push notifications |
 | `VAPID_PRIVATE_KEY` | `null` | VAPID private key for push notifications |

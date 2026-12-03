@@ -10737,6 +10737,12 @@ export class DatabaseSQLite {
     return this.rowToFederationNode(row);
   }
 
+  /** Local rows of the people whose home is `nodeName` (CORTEX-SEC-004). */
+  getCrossPortUserIdsByHomeNode(nodeName) {
+    return this.db.prepare('SELECT id FROM users WHERE is_cross_port = 1 AND home_node = ?')
+      .all(nodeName).map(r => r.id);
+  }
+
   getFederationNodeByName(nodeName) {
     const row = this.db.prepare('SELECT * FROM federation_nodes WHERE node_name = ?').get(nodeName);
     if (!row) return null;
@@ -12339,7 +12345,8 @@ export class DatabaseSQLite {
       lastActive: row.last_active,
       expiresAt: row.expires_at,
       revoked: row.revoked === 1,
-      revokedAt: row.revoked_at
+      revokedAt: row.revoked_at,
+      familyId: row.family_id || null
     }));
   }
 
@@ -12393,6 +12400,49 @@ export class DatabaseSQLite {
       `).run(now, userId);
       return result.changes;
     }
+  }
+
+  /**
+   * End one login at sign-out, all or nothing (CORTEX-SEC-003): the access
+   * session presented, the other access sessions of its refresh family, and
+   * the family's refresh tokens, in one transaction. A failure in any part
+   * rolls back every part, so a retry finds the login whole and finishes it;
+   * the route then answers 503 instead of a success it couldn't deliver.
+   * Already-revoked rows count as revoked (sign-out is idempotent).
+   * `tokenHash` is null when access sessions aren't tracked; `familyId` is
+   * null for legacy and "this session only" tokens.
+   */
+  revokeLogin({ userId, tokenHash = null, familyId = null, reason = 'logout' }) {
+    return this.db.transaction(() => ({
+      session: tokenHash ? this.revokeSessionByTokenHash(tokenHash) : false,
+      familySessions: familyId ? this.revokeFamilySessions(userId, familyId) : 0,
+      refreshTokens: familyId ? this.revokeRefreshFamily(familyId, reason) : 0,
+    }))();
+  }
+
+  /**
+   * "Sign out my other devices": every access session but the current one,
+   * and every refresh token outside the current login, in one transaction.
+   * Revoking only access sessions left the other devices' refresh tokens
+   * working, and their next refresh signed them straight back in (batch 2).
+   */
+  revokeOtherLogins(userId, { exceptSessionId = null, exceptFamilyId = null, reason = 'signed-out-elsewhere' } = {}) {
+    return this.db.transaction(() => ({
+      sessions: this.revokeAllUserSessions(userId, exceptSessionId),
+      refreshTokens: this.revokeAllRefreshTokensForUser(userId, reason, exceptFamilyId),
+    }))();
+  }
+
+  /**
+   * Sign one other device out: its access session and, when that device's
+   * login has a refresh family that isn't the caller's own, the whole family.
+   */
+  revokeLoginBySession(userId, sessionId, { familyId = null, reason = 'signed-out-elsewhere' } = {}) {
+    return this.db.transaction(() => ({
+      session: this.revokeSession(sessionId),
+      familySessions: familyId ? this.revokeFamilySessions(userId, familyId) : 0,
+      refreshTokens: familyId ? this.revokeRefreshFamily(familyId, reason) : 0,
+    }))();
   }
 
   // Cleanup expired and old revoked sessions
