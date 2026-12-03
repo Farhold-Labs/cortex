@@ -70,16 +70,23 @@ Authorization: Bearer <your-jwt-token>
 ### Token Lifecycle
 
 - **Expiration:** Configurable per login — `24h`, `7d` (default), `30d`, or session-only (client uses `24h` TTL, stores token in `sessionStorage` only)
-- **Silent renewal:** `POST /api/auth/renew` — no password required; used automatically by the client when a session is approaching expiry and the user is active
+- **Silent renewal:** `POST /api/auth/renew` — no password required; used automatically by the client when a session is approaching expiry and the user is active. Since batch 2B the session, account and standing are checked again at the moment of issue (after the home-node check for people from other servers), and the new token keeps its predecessor's lineage (`fam`), so signing out or revoking either one reaches both
 - **Grace-period re-auth:** `POST /api/auth/reauth` — accepts expired tokens within a 1-hour window; requires password; used for the re-auth overlay instead of a full logout
-- **Logout:** `POST /api/auth/logout` — revokes this login server-side (its access session, the other access sessions of its refresh family, and the family's refresh tokens, in one transaction), closes this login's sockets only, and updates user status to offline.
-  - `200 { success: true, revoked: true, sessionTracking }`: revoked. `sessionTracking: false` means the server is configured not to track access tokens, so the access token itself stays valid until it expires.
-  - `200 { success: true, revoked: false }`: only on the explicitly insecure JSON storage; nothing was revoked.
-  - `503 { code: "LOGOUT_INCOMPLETE" }`: revocation failed and nothing changed; retry with the same token.
-  - A token that was already revoked gets `401`: the session had already ended.
-  - The web client clears its own credentials whatever the answer, and tells the person when the server did not confirm (since batch 2 of the 2026-12-02 audit).
+- **Logout:** `POST /api/auth/logout` — revokes this login server-side (its access session, the other access sessions of its refresh family or renewal lineage, and the family's refresh tokens, in one transaction), closes this login's sockets only, and updates user status to offline. Every answer from the route carries `outcome` (batch 2B):
+  - `200 { success: true, revoked: true, outcome: "revoked", access: "revoked", refresh: "revoked" | "none", sessionTracking: true }`: revoked now.
+  - `200 { success: true, revoked: true, outcome: "already_revoked", sessionTracking: true }`: the token is genuine and unexpired, its session row is already revoked, and nothing in its family or lineage is still live. A revoked token with no lineage (a legacy or "this session only" token never renewed) can't be checked for successors and gets the ordinary `401`.
+  - `200 { success: false, revoked: false, outcome: "unsupported", access: "not-revocable", refresh, sessionTracking: false }`: session tracking is off (development and test only): the refresh family was revoked, the access token stays valid until it expires. Until batch 2B this case answered `revoked: true`.
+  - `200 { success: false, revoked: false, outcome: "unsupported", sessionTracking: false }`: the legacy JSON storage (development and test only); nothing was revoked.
+  - `503 { code: "LOGOUT_INCOMPLETE", revoked: false, outcome: "failed" }`: revocation failed and nothing changed; retry with the same token.
+  - Errors before the route (`401`, `403`, `503 SESSION_CHECK_UNAVAILABLE`) carry no `outcome` and confirm nothing.
+  - The web client clears its own credentials whatever the answer. It counts the sign-out as confirmed only for `revoked: true` with `outcome` `revoked` or `already_revoked`, and otherwise tells the person the server did not confirm it (batch 2, tightened in batch 2B). It does not retry.
 - **Session check unavailable:** any authenticated request, and the WebSocket `auth` handshake, answer `503 { code: "SESSION_CHECK_UNAVAILABLE" }` (socket: `auth_error` with that code, close `1013`) when the session store can't be read. The request is refused, not admitted; retry later. It is not a sign-out.
 - **Sign out other devices:** `POST /api/auth/sessions/revoke-all` and `POST /api/auth/sessions/:id/revoke` (both need step-up) also revoke those devices' refresh tokens, so they cannot refresh back in, and close their sockets.
+- **Force logout (moderator and above):** `POST /api/admin/users/:id/force-logout` ends every login the person has (all access sessions and refresh tokens, in one transaction), then closes all their sockets and sets them offline (batch 2B; until then it only set presence). Only someone of lower rank can be forced out (`403` otherwise).
+  - `200 { success: true, revoked: true, outcome: "revoked", sessions, refreshTokens }`.
+  - `503 { success: false, revoked: false, code: "FORCE_LOGOUT_INCOMPLETE" }`: nothing changed; nothing was disconnected; retry.
+  - With session tracking off (development only): `200 { success: false, revoked: false, outcome: "unsupported" }`, refresh tokens revoked and sockets closed, access tokens valid until they expire.
+- **Federation node suspend, block, remove or restore (admin):** `PUT`/`DELETE /api/admin/federation/nodes/:id`. A change into or out of `active`, and a removal, end every login of the people whose home is that node in the same transaction (batch 2B). If that fails, nothing changed: `503 { code: "FEDERATION_UPDATE_INCOMPLETE" }`.
 
 ### Example Authentication Flow
 
@@ -308,15 +315,21 @@ Get current authenticated user's information.
 
 #### POST /api/auth/logout
 
-Log out the current user (updates status to offline, revokes session).
+Log out the current user (updates status to offline, revokes this login). The
+full answer contract is under *Token Lifecycle* above.
 
-**Authentication:** Required
+**Authentication:** Required (a revoked token whose whole login has ended is answered `already_revoked`)
 
 **Response (200 OK):**
 
 ```json
 {
-  "success": true
+  "success": true,
+  "revoked": true,
+  "outcome": "revoked",
+  "access": "revoked",
+  "refresh": "revoked",
+  "sessionTracking": true
 }
 ```
 
@@ -341,6 +354,15 @@ token is sent again. Once the new one is confirmed, presenting the old one is
 reuse: that login's refresh tokens, access sessions and sockets end with
 `401 SESSION_REVOKED`. Other logins (other devices) are not touched. A token
 from a login already ended gets `401 SESSION_REVOKED` and ends nothing further.
+
+Since batch 2B the decision is made again after the home-node check (for
+people from other servers), from the rows as they are, in the same transaction
+as the new tokens: a sign-out, revocation, ban or node suspension that completed
+meanwhile gets `401 SESSION_REVOKED` or `403 ACCOUNT_BANNED|ACCOUNT_DISABLED`,
+and nothing is issued. If the new access session can't be written the answer is
+`503 SESSION_UNAVAILABLE`, nothing is written, and the presented token is not
+spent, so a retry works (until batch 2B it answered success with an access
+token that did not work).
 
 | Secret | Regenerate | The old one stops working when |
 |---|---|---|
@@ -496,6 +518,8 @@ Silently renew a session token without requiring a password. Used for auto-renew
 
 **Error Responses:**
 - `401 TOKEN_EXPIRED` — Token is already expired; use `/api/auth/reauth` instead
+- `401 SESSION_REVOKED` / `403 ACCOUNT_BANNED|ACCOUNT_DISABLED` — the session was revoked, or the account moderated or its home server withdrawn, before the new token could be issued (checked again at issue, batch 2B)
+- `503 SESSION_UNAVAILABLE` — the new session could not be written; nothing was issued; retry
 
 ---
 
@@ -3675,9 +3699,10 @@ WebSocket connections are rate-limited per IP:
 | `JWT_EXPIRES_IN` | `7d` | JWT token expiration |
 | `ALLOWED_ORIGINS` | `null` | CORS whitelist (comma-separated) |
 | `SEED_DEMO_DATA` | `false` | Seed demo accounts on startup |
-| `USE_SQLITE` | *(required: `true`)* | SQLite storage. Without it the server refuses to start (batch 2) |
-| `ALLOW_INSECURE_JSON_STORAGE` | `false` | Allows the legacy JSON storage, only together with `SESSION_TRACKING_ENABLED=false`. No revocation, no ban check at sign-in; local experiments only |
-| `SESSION_TRACKING_ENABLED` | `true` | Track and revoke access sessions. With it on, a missing or unreadable session table stops the server from starting |
+| `NODE_ENV` | *(unset = production rules)* | Only `development` or `test` permits the two weaker modes below; anything else, or nothing, is treated as production (batch 2B) |
+| `USE_SQLITE` | *(required: `true`)* | SQLite storage. Without it, or with any value but `true`/`false`, the server refuses to start (batch 2, 2B) |
+| `ALLOW_INSECURE_JSON_STORAGE` | `false` | Development and test only: allows the legacy JSON storage, only together with `SESSION_TRACKING_ENABLED=false`. No revocation, no ban check at sign-in. Refused in production |
+| `SESSION_TRACKING_ENABLED` | `true` | Track and revoke access sessions; mandatory in production (`false` is refused unless `NODE_ENV` is `development` or `test`). With it on, a missing or unreadable session table stops the server from starting. Check a deployment with `node tools/check-session-config.mjs` |
 | `GIPHY_API_KEY` | `null` | GIPHY API key for GIF search |
 | `VAPID_PUBLIC_KEY` | `null` | VAPID public key for push notifications |
 | `VAPID_PRIVATE_KEY` | `null` | VAPID private key for push notifications |

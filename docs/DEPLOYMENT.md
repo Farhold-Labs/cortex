@@ -443,6 +443,52 @@ Verify the server starts without errors. Look for:
 🔒 Privacy: wave participation encryption enabled
 🔒 Privacy: push subscription encryption enabled
 🔒 Privacy: crew membership encryption enabled
+🔒 Session storage: SQLite, session tracking on, session table readable; production (NODE_ENV is not development or test) rules
+```
+
+### Storage and session requirements (batch 2B)
+
+Production requires SQLite storage (`USE_SQLITE=true`) and session tracking
+(`SESSION_TRACKING_ENABLED` unset or `true`). The legacy JSON storage and
+`SESSION_TRACKING_ENABLED=false` are refused unless `NODE_ENV` is exactly
+`development` or `test`; any other value, or none, gets the production rules.
+A setting with any value other than `true` or `false` is refused rather than
+guessed at. A server that fails these rules exits at start with a `FATAL:`
+line naming the setting; under PM2 that shows as a restart loop, and fixing
+`server/.env` and restarting is the recovery.
+
+The server reads its settings from the environment PM2 gives it and then from
+`server/.env` (dotenv never overrides a variable the process already has). So
+a variable set by `ecosystem.config.cjs`, a systemd unit or a shell profile
+wins over `.env`.
+
+**Preflight, before restarting onto a release that contains batch 2B.** As the
+user that runs Cortex, from the application directory:
+
+```bash
+# 1. The rule the server applies, to the values it would see (.env plus this
+#    shell's environment). Prints the result and the names of failing
+#    settings, never a value. Exit 0 = PASS.
+node tools/check-session-config.mjs /opt/cortex/app/server
+
+# 2. Whether the process manager sets any of the variables itself (prints a
+#    count only). If this is not 0, open the file and check those lines by eye:
+#    they override .env, and step 1 does not see them.
+f=/opt/cortex/app/ecosystem.config.cjs
+if [ -f "$f" ]; then grep -c -E 'USE_SQLITE|SESSION_TRACKING_ENABLED|ALLOW_INSECURE_JSON_STORAGE|NODE_ENV' "$f"; else echo "no ecosystem file"; fi
+```
+
+Neither command prints secrets or other configuration. Do not paste
+`pm2 env`, `printenv` or the `.env` file anywhere to answer this question:
+those print every key.
+
+Step 1 does not open the database. After the restart, the server itself
+confirms the rest: it refuses to start if the session table is missing or
+unreadable, and otherwise logs the `🔒 Session storage:` line above. Check for
+it with:
+
+```bash
+pm2 logs cortex-api --lines 200 --nostream | grep -F 'Session storage:'
 ```
 
 ---
@@ -724,6 +770,10 @@ cd /opt/cortex/app
 tools/backup-release-db.sh <version>
 
 git pull origin master
+
+# Storage and session settings still meet the production rules (prints no
+# values; see "Storage and session requirements" above).
+node tools/check-session-config.mjs server
 
 # Rebuild client (atomic: a failed build leaves the old dist in place)
 cd client && npm run build

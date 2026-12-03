@@ -67,9 +67,10 @@ const STRIP = {
   }`, 'createSession'),
   'SEC-002 boot check': (s) => swap(s, 'if (USE_SQLITE && SESSION_TRACKING_ENABLED) {\n  let sessionTable = false;',
     'if (false) {\n  let sessionTable = false;', 'boot check'),
-  'SEC-007 JSON refusals': (s) => swap(swap(s,
-    'if (!USE_SQLITE && !ALLOW_INSECURE_JSON_STORAGE) {', 'if (false) {', 'JSON refusal'),
-    'if (!USE_SQLITE && SESSION_TRACKING_ENABLED) {', 'if (false) {', 'JSON tracking refusal'),
+  // Batch 2B moved the Batch 2 refusals into lib/storage-policy.js; stripping
+  // the one call removes them all, which is the baseline (no refusal).
+  'SEC-007 JSON refusals': (s) => swap(s,
+    'if (!STORAGE_POLICY.ok) refuseToStart(STORAGE_POLICY.refusals);', '', 'policy refusal'),
   'SEC-004 handshake standing': (s) => swap(s,
     "          const withdrawn = crossPortStandingWithdrawn(user);\n          if (withdrawn) {\n            console.warn(`[cross-port] refusing socket",
     "          const withdrawn = null;\n          if (withdrawn) {\n            console.warn(`[cross-port] refusing socket", 'handshake'),
@@ -79,13 +80,16 @@ const STRIP = {
   'SEC-004 sweep revokes': (s) => swap(s,
     "        // client's reconnect, three seconds later, back in.\n        revokeCrossPortLogins(userId);\n",
     "        // client's reconnect, three seconds later, back in.\n", 'sweep'),
+  // Batch 2B: the revocation half is in database-sqlite.js (DB_STRIP below).
   'SEC-004 admin teardown': (s) => swap(swap(s,
-    "  if (before?.status === 'active' && node.status !== 'active') {", '  if (false) {', 'PUT teardown'),
-    '  const ended = endCrossPortLoginsForNode(before?.nodeName);', '  const ended = 0;', 'DELETE teardown'),
+    "    const ended = disconnectCrossPortPeople(people);\n    if (ended) console.log(`[cross-port] ${ended} account(s) signed out: their home node is now",
+    "    const ended = 0;\n    if (ended) console.log(`[cross-port] ${ended} account(s) signed out: their home node is now", 'PUT teardown'),
+    "  const ended = disconnectCrossPortPeople(people);\n  if (ended) console.log(`[cross-port] ${ended} account(s) signed out: their home node was removed`);",
+    "  const ended = 0;\n  if (ended) console.log(`[cross-port] ${ended} account(s) signed out: their home node was removed`);", 'DELETE teardown'),
   'SEC-003 logout': (s) => {
     const start = s.indexOf('  // Logging out ends this login: its access session, and its refresh family');
-    const endText = '  res.json({ success: true, revoked: true, sessionTracking: SESSION_TRACKING_ENABLED });\n});';
-    const end = s.indexOf(endText);
+    const endText = "    refresh: familyId && !familyId.startsWith('lin-') ? 'revoked' : 'none',\n    sessionTracking: true,\n  });\n});";
+    const end = s.indexOf(endText, start);
     assert.ok(start > 0 && end > start, 'counterfactual "logout" no longer matches the source; update it');
     // The logout route body at 6ebf8f8, verbatim from "Revoke the current
     // session" to the end of the route.
@@ -135,11 +139,93 @@ const STRIP = {
     '    const revoked = db.revokeSession(sessionId);', 'single revoke'),
 };
 
+// Batch 2B. `fixed` is the current text; `original` the Batch 2 text it
+// replaced (0287437), quoted.
+
+Object.assign(STRIP, {
+  // Batch 2 had no production rule: these two refusals were all there was,
+  // so production honoured the development-only opt-ins (Codex, Batch 2
+  // verification: NODE_ENV=production with the JSON flags started).
+  'SEC-007B production rules': (s) => swap(s,
+    'if (!STORAGE_POLICY.ok) refuseToStart(STORAGE_POLICY.refusals);',
+    `const ALLOW_INSECURE_JSON_STORAGE = process.env.ALLOW_INSECURE_JSON_STORAGE === 'true';
+if (!USE_SQLITE && !ALLOW_INSECURE_JSON_STORAGE) {
+  refuseToStart([
+    'FATAL: USE_SQLITE is not "true", so this server would use the legacy JSON storage.',
+  ]);
+}
+if (!USE_SQLITE && SESSION_TRACKING_ENABLED) {
+  refuseToStart([
+    'FATAL: ALLOW_INSECURE_JSON_STORAGE=true, but SESSION_TRACKING_ENABLED is not "false".',
+  ]);
+}`, 'production rules'),
+  // Batch 2's last line of the logout route, whatever tracking was.
+  'SEC-003B tracking-off answer': (s) => {
+    const start = s.indexOf('  if (!SESSION_TRACKING_ENABLED) {\n    // Batch 2B: this used to answer `revoked: true`');
+    const endText = "    sessionTracking: true,\n  });\n});";
+    const end = s.indexOf(endText, start);
+    assert.ok(start > 0 && end > start, 'counterfactual "tracking-off answer" no longer matches the source; update it');
+    return s.slice(0, start) + '  res.json({ success: true, revoked: true, sessionTracking: SESSION_TRACKING_ENABLED });\n});' + s.slice(end + endText.length);
+  },
+  // The re-check after the await, removed from each issuing path.
+  'renew issuance recheck': (s) => swap(s,
+    '        const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: currentFamilyId(req) });',
+    '        const refusal = null;', 'renew recheck'),
+  'refresh issuance recheck': (s) => swap(s,
+    '      const refusal = authorisationAtIssuance({ userId: current.userId, familyId: current.familyId });',
+    '      const refusal = null;', 'refresh recheck'),
+  // Batch 2's renewal dropped the lineage: no `fam`, no family on either row.
+  'renew lineage': (s) => swap(swap(s,
+    '        if (SESSION_TRACKING_ENABLED && db.setSessionFamily) db.setSessionFamily(hashToken(req.token), lineage);\n', '', 'renew lineage row'),
+    'jti: crypto.randomUUID(), fam: lineage, rep: hashToken(req.token) },',
+    'jti: crypto.randomUUID(), rep: hashToken(req.token) },', 'renew lineage claim'),
+  // Batch 2's createSession: a failed insert was logged and returned null.
+  'createSession swallows': (s) => swap(swap(s,
+    '  return db.createSession({\n    userId,\n    tokenHash,',
+    '  try { return db.createSession({\n    userId,\n    tokenHash,', 'createSession try'),
+    '    familyId,\n  });\n}\n\n/**\n * Run credential issuance',
+    "    familyId,\n  }); } catch (err) { console.error('[Session] Failed to create session:', err.message); return null; }\n}\n\n/**\n * Run credential issuance", 'createSession catch'),
+  // The route as it was through Batch 2: presence only.
+  'force logout': (s) => {
+    const route = s.indexOf("app.post('/api/admin/users/:id/force-logout'");
+    const from = s.indexOf('    // Cannot moderate users of equal or higher role', route);
+    const to = s.indexOf('    // Log the action', route);
+    const resFrom = s.indexOf('    if (!SESSION_TRACKING_ENABLED) {\n      // Development only: refresh tokens and sockets are gone', route);
+    const resTo = s.indexOf('  } catch (err) {', resFrom);
+    assert.ok(route > 0 && from > route && to > from && resFrom > to && resTo > resFrom,
+      'counterfactual "force logout" no longer matches the source; update it');
+    return s.slice(0, from)
+      + "    // Update user status to offline\n    db.updateUserStatus(targetUserId, 'offline');\n\n"
+      + s.slice(to, resFrom)
+      + "    res.json({\n      success: true,\n      message: 'User status set to offline. Note: Existing tokens remain valid until expiry.'\n    });\n"
+      + s.slice(resTo);
+  },
+});
+
+// The same, for database-sqlite.js.
+const DB_STRIP = {
+  'SEC-004 admin teardown': (s) => swap(swap(s,
+    "        this.revokeCrossPortLoginsForNode(before.nodeName,\n          after.status === 'active' ? 'cross-port-node-restored' : 'cross-port-withdrawn');",
+    '', 'node update teardown'),
+    "      if (node) this.revokeCrossPortLoginsForNode(node.nodeName, 'cross-port-withdrawn');", '', 'node delete teardown'),
+  // Batch 2: a teardown failure was logged and the change went ahead.
+  'node teardown swallowed': (s) => swap(s,
+    "        this.revokeCrossPortLoginsForNode(before.nodeName,\n          after.status === 'active' ? 'cross-port-node-restored' : 'cross-port-withdrawn');",
+    "        try { this.revokeCrossPortLoginsForNode(before.nodeName,\n          after.status === 'active' ? 'cross-port-node-restored' : 'cross-port-withdrawn'); } catch (err) { console.error('swallowed:', err.message); }",
+    'node teardown swallowed'),
+  // Batch 2: restoring a node ended nothing.
+  'restoration teardown': (s) => swap(s,
+    "          && (before.status === 'active' || after.status === 'active')) {",
+    "          && before.status === 'active') {", 'restoration'),
+};
+
 // ---------------------------------------------------------------------------
 // The harness.
 
 const FAULTABLE = ['getSessionByTokenHash', 'revokeSessionByTokenHash', 'revokeRefreshFamily',
-  'revokeFamilySessions', 'revokeAllRefreshTokensForUser'];
+  'revokeFamilySessions', 'revokeAllRefreshTokensForUser',
+  // batch 2B
+  'createSession', 'revokeAllUserSessions', 'revokeCrossPortLoginsForNode'];
 
 const APPENDED = `
 ;(() => {
@@ -163,7 +249,7 @@ server.on('listening', () => console.log('INTEGRITY_PORT=' + server.address().po
  * Resolves to a handle once listening, or to { exited, code, output } if the
  * process ends first (expectExit).
  */
-async function startServer(t, { strip = [], env = {}, sqlite = true, patchDb = null, expectExit = false } = {}) {
+async function startServer(t, { strip = [], env = {}, sqlite = true, patchDb = null, expectExit = false, homeUrl = 'http://127.0.0.1:9', nodeEnv = 'test' } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-integrity-'));
   const children = [];
   t.after(() => {
@@ -185,27 +271,32 @@ async function startServer(t, { strip = [], env = {}, sqlite = true, patchDb = n
   fs.mkdirSync(faultDir);
 
   let source = fs.readFileSync(path.join(serverDir, 'server.js'), 'utf8');
-  for (const name of strip) source = STRIP[name](source);
-  fs.writeFileSync(path.join(serverDir, 'server.js'), source + APPENDED);
-  if (patchDb) {
-    const dbFile = path.join(serverDir, 'database-sqlite.js');
-    fs.writeFileSync(dbFile, patchDb(fs.readFileSync(dbFile, 'utf8')));
+  const dbFile = path.join(serverDir, 'database-sqlite.js');
+  let dbSource = fs.readFileSync(dbFile, 'utf8');
+  for (const name of strip) {
+    assert.ok(STRIP[name] || DB_STRIP[name], `unknown counterfactual "${name}"`);
+    if (STRIP[name]) source = STRIP[name](source);
+    if (DB_STRIP[name]) dbSource = DB_STRIP[name](dbSource);
   }
+  fs.writeFileSync(path.join(serverDir, 'server.js'), source + APPENDED);
+  if (patchDb) dbSource = patchDb(dbSource);
+  fs.writeFileSync(dbFile, dbSource);
 
   const dbPath = path.join(serverDir, 'data/farhold.db');
   if (sqlite) {
     const { DatabaseSQLite } = await import('../server/database-sqlite.js');
     const seed = new DatabaseSQLite({ dbPath });
     const hash = serverRequire('bcryptjs').hashSync(PASSWORD, 4);
-    for (const id of ['admin', 'local', 'multi', 'guest', 'ghost']) {
+    for (const id of ['admin', 'local', 'multi', 'guest', 'ghost', 'mod']) {
       seed.createUser({ id, handle: id, email: `${id}@example.test`, passwordHash: hash, displayName: id });
     }
     seed.db.prepare("UPDATE users SET role = 'admin', is_admin = 1 WHERE id = 'admin'").run();
+    seed.db.prepare("UPDATE users SET role = 'moderator' WHERE id = 'mod'").run();
     // A person whose standing is borrowed from a paired node. Its address
     // refuses connections at once, so asking it is a quick, certain failure.
     seed.db.prepare(`INSERT INTO federation_nodes (id, node_name, base_url, public_key, status, created_at)
-                     VALUES ('fed-1', 'their.node', 'http://127.0.0.1:9', 'key', 'active', ?)`)
-      .run(new Date().toISOString());
+                     VALUES ('fed-1', 'their.node', ?, 'key', 'active', ?)`)
+      .run(homeUrl, new Date().toISOString());
     seed.db.prepare("UPDATE users SET is_cross_port = 1, home_node = 'their.node', home_user_id = 'remote-1' WHERE id = 'guest'").run();
     // This server's federation identity, so asking the home node gets as far
     // as the network (without one, the standing check stops before asking).
@@ -220,7 +311,7 @@ async function startServer(t, { strip = [], env = {}, sqlite = true, patchDb = n
   const child = spawn(process.execPath, ['server.js'], {
     cwd: serverDir,
     env: {
-      PATH: process.env.PATH, HOME: temp, NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0',
+      PATH: process.env.PATH, HOME: temp, ...(nodeEnv === null ? {} : { NODE_ENV: nodeEnv }), HOST: '127.0.0.1', PORT: '0',
       ...(sqlite ? { USE_SQLITE: 'true' } : {}),
       JWT_SECRET: 'test-secret-for-integrity-000000000000', SEED_DEMO_DATA: 'false',
       FEDERATION_ENABLED: 'true', FEDERATION_NODE_NAME: 'us.example',
@@ -438,10 +529,14 @@ test('SEC-007: even with the refusal bypassed, JSON storage with tracking on now
   const reg = await s.api('POST', '/api/auth/register', {
     body: { handle: 'synthjson', email: 'synthjson@example.test', password: PASSWORD, displayName: 'S' },
   });
-  assert.equal(reg.status, 201, JSON.stringify(reg.body));
-  const res = await s.api('GET', '/api/auth/sessions', { token: reg.body.token });
-  assert.equal(res.status, 503);
-  assert.equal(res.body.code, 'SESSION_CHECK_UNAVAILABLE');
+  // Batch 2B: issuing now requires the session row to be written, which this
+  // storage can't do, so no token is handed out at all (Batch 2 handed one
+  // out and refused it on use). Either way nothing is admitted.
+  assert.ok(reg.status >= 500, `registration must not succeed: ${reg.status} ${JSON.stringify(reg.body)}`);
+  assert.equal(reg.body?.token, undefined);
+  const signIn = await s.api('POST', '/api/auth/login', { body: { handle: 'synthjson', password: PASSWORD } });
+  assert.notEqual(signIn.status, 200);
+  assert.equal(signIn.body?.token, undefined);
 });
 
 test('SEC-007 counterfactual: as at the baseline, JSON storage starts, claims sessions, and logout revokes nothing', T, async (t) => {
@@ -629,6 +724,8 @@ for (const failing of ['revokeRefreshFamily', 'revokeSessionByTokenHash']) {
     const res = await s.api('POST', '/api/auth/logout', { token });
     assert.equal(res.status, 503);
     assert.equal(res.body.code, 'LOGOUT_INCOMPLETE');
+    assert.equal(res.body.outcome, 'failed');
+    assert.equal(res.body.revoked, false);
     // All or nothing: the access session and the refresh family are both intact.
     assert.equal((await s.api('GET', '/api/waves', { token })).status, 200);
     assert.ok(familyState(s, refreshToken).every(r => r.revoked_at === null), 'the family was not half-revoked');
@@ -636,6 +733,7 @@ for (const failing of ['revokeRefreshFamily', 'revokeSessionByTokenHash']) {
     const again = await s.api('POST', '/api/auth/logout', { token });
     assert.equal(again.status, 200);
     assert.equal(again.body.revoked, true);
+    assert.equal(again.body.outcome, 'revoked');
     assert.equal((await s.api('GET', '/api/waves', { token })).status, 401);
     assert.equal((await s.refresh(refreshToken)).status, 401);
   });
@@ -667,11 +765,19 @@ test('SEC-003: a normal logout ends the login; a repeat is told the session is a
   const res = await s.api('POST', '/api/auth/logout', { token });
   assert.equal(res.status, 200);
   assert.equal(res.body.revoked, true);
+  assert.equal(res.body.outcome, 'revoked', 'batch 2B: confirmation is stated');
+  assert.equal(res.body.access, 'revoked');
+  assert.equal(res.body.refresh, 'revoked');
   assert.ok(await s.waitFor(() => sock.state.closed, 3000));
   assert.equal((await s.refresh(refreshToken)).status, 401);
   assert.equal((await s.connect(token)).admitted, false);
+  // Batch 2B: the repeat is answered with what the server established (the
+  // login's session row is revoked and nothing in its family is live), not a
+  // bare 401 the client had to interpret.
   const repeat = await s.api('POST', '/api/auth/logout', { token });
-  assert.equal(repeat.status, 401, 'a revoked token cannot call logout; the client reads 401 as "already ended"');
+  assert.equal(repeat.status, 200);
+  assert.equal(repeat.body.revoked, true);
+  assert.equal(repeat.body.outcome, 'already_revoked');
 });
 
 test('SEC-003: logout while the session store is down is 503 (try again), and nothing is claimed', T, async (t) => {
@@ -780,4 +886,619 @@ test('counterfactual: originally a revoked session\'s device kept its socket and
   const { closed, bRefresh } = await revokeOneSession(t, ['single revoke refresh tokens']);
   assert.equal(closed, false);
   assert.equal(bRefresh.status, 200);
+});
+
+// ===========================================================================
+// Batch 2B — corrections after the independent verification of Batch 2
+//
+// Each section below starts from a counterexample in
+// docs/audits/codex/BATCH-02-INDEPENDENT-VERIFICATION.md, reproduces it on a
+// copy with the 2B fix stripped back to the Batch 2 text, and checks the fix.
+
+const http = require('node:http');
+
+/**
+ * A stand-in for a cross-port person's home node that holds each standing
+ * question until the test releases it, so a revocation can be made to land
+ * exactly while a renewal or refresh is waiting for the answer.
+ */
+async function homeGate(t) {
+  const held = [];
+  let arrivedCount = 0;
+  const waiters = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      held.push(res);
+      arrivedCount++;
+      for (const w of waiters.splice(0)) w();
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => { for (const r of held.splice(0)) { try { r.destroy(); } catch { /* gone */ } } server.close(); });
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    /** Resolves once `n` questions in all have arrived and are being held. */
+    arrived: (n = 1) => new Promise((resolve, reject) => {
+      const check = () => (arrivedCount >= n ? resolve() : waiters.push(check));
+      setTimeout(() => reject(new Error('the home node was never asked')), 15000);
+      check();
+    }),
+    release(status = 200, answer = { valid: true }) {
+      for (const res of held.splice(0)) {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(answer));
+      }
+    },
+  };
+}
+
+/** Make the guest's last confirmation two hours old, so the next renewal asks. */
+const staleGuest = (s) => s.side("UPDATE users SET cross_port_verified_at = ? WHERE id = 'guest'",
+  new Date(Date.now() - 2 * 3600e3).toISOString());
+
+/** A legacy sign-in (a client that does not rotate): one long-lived token. */
+async function legacyLogin(s, handle) {
+  const res = await s.api('POST', '/api/auth/login', { body: { handle, password: PASSWORD } });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.refreshToken ?? null, null, 'precondition: a legacy token has no refresh token');
+  return res.body.token;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Production storage and session configuration
+
+test('2B unit: the storage policy', async (t) => {
+  const { evaluateStoragePolicy: p, meetsProductionRequirements: prod } = await import('../server/lib/storage-policy.js');
+  const json = { USE_SQLITE: 'false', ALLOW_INSECURE_JSON_STORAGE: 'true', SESSION_TRACKING_ENABLED: 'false' };
+  await t.test('production rules unless NODE_ENV says development or test', () => {
+    for (const NODE_ENV of ['production', undefined, '', 'staging', 'Production', 'dev', 'TEST']) {
+      const r = p({ ...json, NODE_ENV });
+      assert.equal(r.ok, false, `JSON storage with NODE_ENV=${NODE_ENV}`);
+      assert.equal(r.development, false);
+      assert.equal(p({ USE_SQLITE: 'true', SESSION_TRACKING_ENABLED: 'false', NODE_ENV }).ok, false, `tracking off with NODE_ENV=${NODE_ENV}`);
+      assert.equal(p({ NODE_ENV }).ok, false, `USE_SQLITE missing with NODE_ENV=${NODE_ENV}`);
+      assert.ok(prod(p({ USE_SQLITE: 'true', NODE_ENV })), `SQLite with tracking on is fine with NODE_ENV=${NODE_ENV}`);
+      assert.ok(prod(p({ USE_SQLITE: 'true', SESSION_TRACKING_ENABLED: 'true', NODE_ENV })));
+    }
+  });
+  await t.test('development and test keep their explicit opt-ins', () => {
+    for (const NODE_ENV of ['development', 'test']) {
+      const r = p({ ...json, NODE_ENV });
+      assert.equal(r.ok, true);
+      assert.equal(r.storage, 'json');
+      assert.equal(prod(r), false, 'allowed, but not a production configuration');
+      assert.equal(p({ USE_SQLITE: 'true', SESSION_TRACKING_ENABLED: 'false', NODE_ENV }).ok, true);
+      assert.equal(p({ USE_SQLITE: 'false', NODE_ENV }).ok, false, 'the JSON opt-in is still required');
+      assert.equal(p({ USE_SQLITE: 'false', ALLOW_INSECURE_JSON_STORAGE: 'true', NODE_ENV }).ok, false, 'and tracking must be off');
+    }
+  });
+  await t.test('an invalid value is refused everywhere, and never echoed', () => {
+    for (const env of [{ USE_SQLITE: 'TRUE' }, { USE_SQLITE: '1' }, { USE_SQLITE: 'yes-SYNTHETIC-VALUE' },
+      { USE_SQLITE: 'true', SESSION_TRACKING_ENABLED: 'no-SYNTHETIC-VALUE' },
+      { USE_SQLITE: 'true', ALLOW_INSECURE_JSON_STORAGE: 'maybe-SYNTHETIC-VALUE' }]) {
+      for (const NODE_ENV of ['production', 'development']) {
+        const r = p({ ...env, NODE_ENV });
+        assert.equal(r.ok, false, JSON.stringify(env));
+        assert.ok(!r.refusals.join('\n').includes('SYNTHETIC'), 'messages name settings, never values');
+      }
+    }
+  });
+});
+
+async function bootProduction(t, env, opts = {}) {
+  return startServer(t, { nodeEnv: 'production', env, ...opts });
+}
+
+test('2B: production refuses the JSON opt-in (the Batch 2 counterexample), before creating any data', T, async (t) => {
+  const r = await bootProduction(t, { ALLOW_INSECURE_JSON_STORAGE: 'true', SESSION_TRACKING_ENABLED: 'false' }, { sqlite: false, expectExit: true });
+  assert.equal(r.code, 1);
+  assert.match(r.output, /FATAL: USE_SQLITE is not "true", and this is not a development or test server/);
+  assert.deepEqual(r.dataFiles, []);
+  // The same with USE_SQLITE=false spelled out, as in the verification.
+  const r2 = await bootProduction(t, { USE_SQLITE: 'false', ALLOW_INSECURE_JSON_STORAGE: 'true', SESSION_TRACKING_ENABLED: 'false' }, { sqlite: false, expectExit: true });
+  assert.equal(r2.code, 1);
+});
+
+test('2B counterfactual: with the Batch 2 refusals only, production starts on JSON storage', T, async (t) => {
+  const s = await bootProduction(t, { USE_SQLITE: 'false', ALLOW_INSECURE_JSON_STORAGE: 'true', SESSION_TRACKING_ENABLED: 'false' },
+    { sqlite: false, strip: ['SEC-007B production rules'] });
+  assert.match(s.output(), /INSECURE JSON STORAGE/);
+  assert.match(s.output(), /STORAGE=⚠️ JSON \(insecure\)/);
+});
+
+test('2B: production refuses SESSION_TRACKING_ENABLED=false on SQLite', T, async (t) => {
+  const r = await bootProduction(t, { SESSION_TRACKING_ENABLED: 'false' }, { expectExit: true });
+  assert.equal(r.code, 1);
+  assert.match(r.output, /FATAL: SESSION_TRACKING_ENABLED=false, and this is not a development or test server/);
+});
+
+test('2B counterfactual: with the Batch 2 refusals only, production starts without session tracking', T, async (t) => {
+  const s = await bootProduction(t, { SESSION_TRACKING_ENABLED: 'false' }, { strip: ['SEC-007B production rules'] });
+  assert.match(s.output(), /SESSIONS=❌/);
+});
+
+test('2B: production refuses missing or invalid storage settings, naming the setting', T, async (t) => {
+  const cases = [
+    [{}, { sqlite: false }, /USE_SQLITE is not "true", and this is not a development or test server/],
+    [{ USE_SQLITE: 'TRUE' }, { sqlite: false }, /USE_SQLITE is set, but not to "true" or "false"/],
+    [{ USE_SQLITE: 'yes' }, { sqlite: false }, /USE_SQLITE is set, but not to "true" or "false"/],
+    [{ SESSION_TRACKING_ENABLED: 'off' }, {}, /SESSION_TRACKING_ENABLED is set, but not to "true" or "false"/],
+  ];
+  for (const [env, opts, message] of cases) {
+    const r = await bootProduction(t, env, { ...opts, expectExit: true });
+    assert.equal(r.code, 1, JSON.stringify(env));
+    assert.match(r.output, message);
+  }
+});
+
+test('2B: with no NODE_ENV at all, the development opt-ins are refused (production rules)', T, async (t) => {
+  const r = await startServer(t, { nodeEnv: null, sqlite: false, expectExit: true,
+    env: { ALLOW_INSECURE_JSON_STORAGE: 'true', SESSION_TRACKING_ENABLED: 'false' } });
+  assert.equal(r.code, 1);
+  assert.match(r.output, /not a development or test server/);
+});
+
+test('2B: production refuses to start when the session table is unusable', T, async (t) => {
+  const r = await bootProduction(t, {}, { patchDb: NO_SESSION_TABLE, expectExit: true });
+  assert.equal(r.code, 1);
+  assert.match(r.output, /FATAL: session tracking is enabled, but the user_sessions table is missing or could not be read/);
+});
+
+test('2B: a valid production configuration starts, says so in one line, and signs in and out', T, async (t) => {
+  const s = await bootProduction(t, {});
+  assert.match(s.output(), /🔒 Session storage: SQLite, session tracking on, session table readable; production \(NODE_ENV is not development or test\) rules/);
+  assert.match(s.output(), /SESSIONS=✅/);
+  const { token, refreshToken } = await s.login('local');
+  assert.equal((await s.api('GET', '/api/waves', { token })).status, 200);
+  const out = await s.api('POST', '/api/auth/logout', { token });
+  assert.equal(out.body.outcome, 'revoked');
+  assert.equal((await s.api('GET', '/api/waves', { token })).status, 401);
+  assert.equal((await s.refresh(refreshToken)).status, 401);
+});
+
+test('2B: development keeps its explicit opt-ins (JSON storage; tracking off on SQLite)', T, async (t) => {
+  const json = await startServer(t, { nodeEnv: 'development', sqlite: false,
+    env: { ALLOW_INSECURE_JSON_STORAGE: 'true', SESSION_TRACKING_ENABLED: 'false' } });
+  assert.match(json.output(), /Session storage: legacy JSON, session tracking OFF; development\/test/);
+  const off = await startServer(t, { nodeEnv: 'development', env: { SESSION_TRACKING_ENABLED: 'false' } });
+  assert.match(off.output(), /Session storage: SQLite, session tracking OFF; development\/test/);
+});
+
+test('2B: the owner\'s preflight reports the effective result and never prints a value', T, async (t) => {
+  const { spawnSync } = require('node:child_process');
+  const tool = path.join(root, 'tools/check-session-config.mjs');
+  const run = (dotenv, inherited = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-preflight-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, '.env'), dotenv);
+    const r = spawnSync(process.execPath, [tool, dir], {
+      env: { PATH: process.env.PATH, ...inherited }, encoding: 'utf8', timeout: 20000,
+    });
+    return { code: r.status, out: r.stdout + r.stderr };
+  };
+  const decoy = 'JWT_SECRET=SYNTHETIC-DECOY-SECRET-0000\nEMAIL_ENCRYPTION_KEY=SYNTHETIC-DECOY-KEY-1111\n';
+  const good = run(`${decoy}NODE_ENV=production\nUSE_SQLITE=true\n`);
+  assert.equal(good.code, 0, good.out);
+  assert.match(good.out, /PASS/);
+  for (const bad of [
+    `${decoy}NODE_ENV=production\nUSE_SQLITE=true\nSESSION_TRACKING_ENABLED=false\n`,
+    `${decoy}NODE_ENV=production\nUSE_SQLITE=false\nALLOW_INSECURE_JSON_STORAGE=true\nSESSION_TRACKING_ENABLED=false\n`,
+    `${decoy}USE_SQLITE=yes-SYNTHETIC-VALUE\n`,
+    `${decoy}NODE_ENV=development\nUSE_SQLITE=true\nSESSION_TRACKING_ENABLED=false\n`,
+  ]) {
+    const r = run(bad);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /FAIL/);
+    assert.ok(!/SYNTHETIC/.test(r.out), 'no configuration value is printed');
+  }
+  // A variable the process already has wins over .env, as it does for the
+  // server under dotenv: the check reads the same effective value.
+  const inherited = run(`${decoy}NODE_ENV=production\nUSE_SQLITE=true\n`, { SESSION_TRACKING_ENABLED: 'false' });
+  assert.equal(inherited.code, 1, inherited.out);
+  assert.ok(!/SYNTHETIC/.test(inherited.out));
+});
+
+// ---------------------------------------------------------------------------
+// 2. Logout confirmation
+
+test('2B: with tracking off, logout no longer claims a revocation it could not make', T, async (t) => {
+  const s = await startServer(t, { env: { SESSION_TRACKING_ENABLED: 'false' } });
+  const { token, refreshToken } = await s.login('local');
+  const out = await s.api('POST', '/api/auth/logout', { token });
+  assert.equal(out.status, 200);
+  assert.equal(out.body.revoked, false);
+  assert.equal(out.body.outcome, 'unsupported');
+  assert.equal(out.body.access, 'not-revocable');
+  assert.equal(out.body.refresh, 'revoked');
+  // What the answer says is what is true:
+  assert.equal((await s.api('GET', '/api/waves', { token })).status, 200, 'the access token still works');
+  assert.equal((await s.refresh(refreshToken)).status, 401, 'the refresh family is revoked');
+  // A family-less token (a "this session only" sign-in) has nothing revocable at all.
+  const once = await s.api('POST', '/api/auth/login', { body: { handle: 'local', password: PASSWORD, supportsRefresh: true, sessionOnly: true } });
+  const out2 = await s.api('POST', '/api/auth/logout', { token: once.body.token });
+  assert.equal(out2.body.revoked, false);
+  assert.equal(out2.body.refresh, 'none');
+});
+
+test('2B counterfactual: Batch 2 answered revoked: true with tracking off while the access token kept working', T, async (t) => {
+  const s = await startServer(t, { env: { SESSION_TRACKING_ENABLED: 'false' }, strip: ['SEC-003B tracking-off answer'] });
+  const once = await s.api('POST', '/api/auth/login', { body: { handle: 'local', password: PASSWORD, supportsRefresh: true, sessionOnly: true } });
+  const out = await s.api('POST', '/api/auth/logout', { token: once.body.token });
+  assert.equal(out.body.revoked, true);
+  assert.equal(out.body.sessionTracking, false);
+  assert.equal((await s.api('GET', '/api/waves', { token: once.body.token })).status, 200, 'yet the token still works');
+});
+
+test('2B: "already revoked" is said only when the whole login is gone', T, async (t) => {
+  const s = await startServer(t, { env: { SOCKET_REVALIDATE_MS: '600000' } });
+  // A login with a live family: revoke one of its own older session rows (as
+  // the person might from the session list) while its newer token lives.
+  const a = await s.login('multi');
+  const rotated = await s.refresh(a.refreshToken);
+  assert.equal(rotated.status, 200);
+  const list = await s.api('GET', '/api/auth/sessions', { token: rotated.body.token });
+  const older = list.body.sessions.find(x => !x.isCurrent);
+  assert.ok(older, 'precondition: the first access session is listed');
+  const step = await s.stepUp(rotated.body.token);
+  assert.equal((await s.api('POST', `/api/auth/sessions/${older.id}/revoke`, { token: rotated.body.token, stepUp: step })).status, 200);
+  const stale = await s.api('POST', '/api/auth/logout', { token: a.token });
+  assert.equal(stale.status, 401, 'the row is revoked, but its family is live: not "already revoked"');
+  assert.notEqual(stale.body?.outcome, 'already_revoked');
+  // A legacy token has no lineage to check: a plain 401, which the client reads as unconfirmed.
+  const legacy = await legacyLogin(s, 'local');
+  assert.equal((await s.api('POST', '/api/auth/logout', { token: legacy })).body.outcome, 'revoked');
+  const again = await s.api('POST', '/api/auth/logout', { token: legacy });
+  assert.equal(again.status, 401);
+  // A forged or expired token never gets the verdict.
+  assert.equal((await s.api('POST', '/api/auth/logout', { token: 'not.a.token' })).status, 401);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Renewal and refresh against a revocation that lands during the await
+
+const REVOCATIONS = {
+  'sign-out': async (s, ctx) => {
+    const r = await s.api('POST', '/api/auth/logout', { token: ctx.token });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.revoked, true);
+  },
+  'admin force logout': async (s) => {
+    const admin = await s.login('admin');
+    const r = await s.api('POST', '/api/admin/users/guest/force-logout', { token: admin.token });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+  },
+  'ban': async (s) => {
+    const admin = await s.login('admin');
+    const r = await s.api('POST', '/api/admin/users/guest/ban', { token: admin.token, body: { reason: 'synthetic test' } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+  },
+};
+
+/** Renew a legacy guest token while its home node is asked; revoke meanwhile. */
+async function renewDuringRevocation(t, revoke, strip = []) {
+  const gate = await homeGate(t);
+  const s = await startServer(t, { strip, homeUrl: gate.url });
+  const token = await legacyLogin(s, 'guest');
+  staleGuest(s);
+  const pending = s.api('POST', '/api/auth/renew', { token });
+  await gate.arrived();
+  await REVOCATIONS[revoke](s, { token });   // completed before the answer comes back
+  gate.release(200, { valid: true });
+  const renewed = await pending;
+  return { s, token, renewed };
+}
+
+for (const revoke of Object.keys(REVOCATIONS)) {
+  test(`2B: a legacy renewal waiting on the home node issues nothing after a ${revoke}`, T, async (t) => {
+    const { s, renewed } = await renewDuringRevocation(t, revoke);
+    assert.ok(renewed.status === 401 || renewed.status === 403, `refused: ${renewed.status} ${JSON.stringify(renewed.body)}`);
+    assert.equal(renewed.body.token, undefined, 'no replacement credential');
+    const live = s.sideAll("SELECT COUNT(*) AS n FROM user_sessions WHERE user_id = 'guest' AND revoked = 0")[0].n;
+    assert.equal(live, 0, 'and no live session row for it');
+  });
+}
+
+test('2B counterfactual: without the re-check, a renewal waiting on the home node outlives the sign-out', T, async (t) => {
+  const { s, renewed } = await renewDuringRevocation(t, 'sign-out', ['renew issuance recheck']);
+  assert.equal(renewed.status, 200, 'Batch 2 issued a replacement after the sign-out had completed');
+  assert.equal((await s.api('GET', '/api/waves', { token: renewed.body.token })).status, 200, 'and it works');
+});
+
+/** Refresh a rotating guest login while its home node is asked; revoke meanwhile. */
+async function refreshDuringRevocation(t, revoke, strip = []) {
+  const gate = await homeGate(t);
+  const s = await startServer(t, { strip, homeUrl: gate.url });
+  const login = await s.login('guest');
+  staleGuest(s);
+  const pending = s.refresh(login.refreshToken);
+  await gate.arrived();
+  await REVOCATIONS[revoke](s, login);
+  gate.release(200, { valid: true });
+  return { s, login, refreshed: await pending };
+}
+
+for (const revoke of Object.keys(REVOCATIONS)) {
+  test(`2B: a refresh waiting on the home node issues nothing after a ${revoke}`, T, async (t) => {
+    const { s, refreshed } = await refreshDuringRevocation(t, revoke);
+    assert.ok(refreshed.status === 401 || refreshed.status === 403, `refused: ${refreshed.status} ${JSON.stringify(refreshed.body)}`);
+    assert.equal(refreshed.body.refreshToken, undefined);
+    const live = s.sideAll("SELECT COUNT(*) AS n FROM refresh_tokens WHERE user_id = 'guest' AND revoked_at IS NULL")[0].n;
+    assert.equal(live, 0, 'no live refresh token remains');
+  });
+}
+
+test('2B counterfactual: without the re-check, a refresh waiting on the home node mints tokens for a banned account', T, async (t) => {
+  // (Sign-out and force logout were already caught by Batch 2's re-read of the
+  // token row; a ban, which leaves refresh rows alone, was not.)
+  const { s, refreshed } = await refreshDuringRevocation(t, 'ban', ['refresh issuance recheck']);
+  assert.equal(refreshed.status, 200);
+  const live = s.sideAll("SELECT COUNT(*) AS n FROM refresh_tokens WHERE user_id = 'guest' AND revoked_at IS NULL")[0].n;
+  assert.ok(live > 0, 'a new refresh token was issued to the banned account and is waiting for its unban');
+});
+
+test('2B: normal renewal and refresh still work, including within the offline grace', T, async (t) => {
+  const gate = await homeGate(t);
+  const s = await startServer(t, { homeUrl: gate.url });
+  // A local person: no await at all.
+  const legacy = await legacyLogin(s, 'local');
+  const renewed = await s.api('POST', '/api/auth/renew', { token: legacy });
+  assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
+  assert.equal((await s.api('GET', '/api/waves', { token: renewed.body.token })).status, 200);
+  const login = await s.login('local');
+  const r = await s.refresh(login.refreshToken);
+  assert.equal(r.status, 200);
+  assert.equal((await s.api('GET', '/api/waves', { token: r.body.token })).status, 200);
+  // A cross-port person whose home answers yes.
+  const g = await legacyLogin(s, 'guest');
+  staleGuest(s);
+  const pending = s.api('POST', '/api/auth/renew', { token: g });
+  await gate.arrived(1);
+  gate.release(200, { valid: true });
+  const ok = await pending;
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal((await s.api('GET', '/api/waves', { token: ok.body.token })).status, 200);
+  // And whose home can't answer (503), two hours after the last yes: the grace holds.
+  const gl = await s.login('guest');
+  staleGuest(s);
+  const pendingRefresh = s.refresh(gl.refreshToken);
+  await gate.arrived(2);
+  gate.release(503, { error: 'down' });
+  const graced = await pendingRefresh;
+  assert.equal(graced.status, 200, JSON.stringify(graced.body));
+  assert.equal((await s.api('GET', '/api/waves', { token: graced.body.token })).status, 200);
+});
+
+async function renewThenSignOut(t, strip, { rotating }) {
+  const s = await startServer(t, { strip, env: { SOCKET_REVALIDATE_MS: '600000' } });
+  const first = rotating ? await s.login('local') : { token: await legacyLogin(s, 'local'), refreshToken: null };
+  const renewed = await s.api('POST', '/api/auth/renew', { token: first.token });
+  assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
+  return { s, first, renewedToken: renewed.body.token };
+}
+
+test('2B: a renewed token keeps its lineage, so signing out with it ends the refresh family', T, async (t) => {
+  const { s, first, renewedToken } = await renewThenSignOut(t, [], { rotating: true });
+  const out = await s.api('POST', '/api/auth/logout', { token: renewedToken });
+  assert.equal(out.status, 200);
+  assert.equal((await s.refresh(first.refreshToken)).status, 401);
+  assert.equal((await s.api('GET', '/api/waves', { token: first.token })).status, 401);
+  assert.equal(out.body.outcome, 'revoked');
+  assert.equal(out.body.refresh, 'revoked');
+});
+
+test('2B counterfactual: Batch 2\'s renewal dropped the family, and the refresh token outlived the sign-out', T, async (t) => {
+  const { s, first, renewedToken } = await renewThenSignOut(t, ['renew lineage'], { rotating: true });
+  assert.equal((await s.api('POST', '/api/auth/logout', { token: renewedToken })).body.revoked, true);
+  assert.equal((await s.refresh(first.refreshToken)).status, 200, 'the "signed out" login refreshed back in');
+});
+
+test('2B: signing out with a legacy token also ends the renewal it was replaced by', T, async (t) => {
+  // The renewal's answer and the sign-out crossed: the client signed out with
+  // the token it still held. Both carry one lineage now.
+  const { s, first, renewedToken } = await renewThenSignOut(t, [], { rotating: false });
+  const out = await s.api('POST', '/api/auth/logout', { token: first.token });
+  assert.equal(out.status, 200);
+  assert.equal((await s.api('GET', '/api/waves', { token: renewedToken })).status, 401);
+  assert.equal(out.body.outcome, 'revoked');
+});
+
+test('2B counterfactual: Batch 2 left the renewed legacy token working after the sign-out', T, async (t) => {
+  const { s, first, renewedToken } = await renewThenSignOut(t, ['renew lineage'], { rotating: false });
+  assert.equal((await s.api('POST', '/api/auth/logout', { token: first.token })).status, 200);
+  assert.equal((await s.api('GET', '/api/waves', { token: renewedToken })).status, 200);
+});
+
+async function refreshWhileSessionWriteFails(t, strip) {
+  const s = await startServer(t, { strip });
+  const login = await s.login('local');
+  s.fault('createSession');
+  const failed = await s.refresh(login.refreshToken);
+  return { s, login, failed };
+}
+
+test('2B: when the access session cannot be written, refresh says so, changes nothing, and a retry works', T, async (t) => {
+  const { s, login, failed } = await refreshWhileSessionWriteFails(t, []);
+  assert.equal(failed.status, 503, JSON.stringify(failed.body));
+  assert.equal(failed.body.code, 'SESSION_UNAVAILABLE');
+  assert.equal(failed.body.token, undefined);
+  const rows = s.sideAll("SELECT COUNT(*) AS n FROM refresh_tokens WHERE user_id = 'local'")[0].n;
+  assert.equal(rows, 1, 'no new refresh token was left behind');
+  // Sign-in and renewal fail the same way rather than handing out a dead token.
+  const signIn = await s.api('POST', '/api/auth/login', { body: { handle: 'local', password: PASSWORD, supportsRefresh: true } });
+  assert.notEqual(signIn.status, 200);
+  assert.equal(signIn.body?.token, undefined);
+  assert.equal(s.sideAll("SELECT COUNT(*) AS n FROM refresh_tokens WHERE user_id = 'local'")[0].n, 1, 'nor by the failed sign-in');
+  assert.equal((await s.api('POST', '/api/auth/renew', { token: login.token })).status, 503);
+  s.fault('createSession', false);
+  const retry = await s.refresh(login.refreshToken);
+  assert.equal(retry.status, 200, 'the presented token was not spent: no reuse alarm');
+  assert.equal((await s.api('GET', '/api/waves', { token: retry.body.token })).status, 200);
+});
+
+test('2B counterfactual: Batch 2 answered the refresh with success and a token that does not work', T, async (t) => {
+  const { s, failed } = await refreshWhileSessionWriteFails(t, ['createSession swallows']);
+  assert.equal(failed.status, 200);
+  s.fault('createSession', false);
+  assert.equal((await s.api('GET', '/api/waves', { token: failed.body.token })).status, 401);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Administrative Force Logout
+
+async function forceLogout(t, strip = []) {
+  const s = await startServer(t, { strip, env: { SOCKET_REVALIDATE_MS: '600000' } });
+  const admin = await s.login('admin');
+  const a = await s.login('multi');
+  const b = await s.login('multi');
+  const other = await s.login('local');
+  const sockA = await s.connect(a.token);
+  const sockB = await s.connect(b.token);
+  const sockOther = await s.connect(other.token);
+  assert.equal(sockA.admitted && sockB.admitted && sockOther.admitted, true);
+  const res = await s.api('POST', '/api/admin/users/multi/force-logout', { token: admin.token });
+  const closed = await s.waitFor(() => sockA.state.closed && sockB.state.closed, 2500);
+  return { s, admin, a, b, other, sockOther, res, closed };
+}
+
+test('2B: Force Logout ends every login the person has, closes their sockets, and no one else\'s', T, async (t) => {
+  const { s, a, b, other, sockOther, res, closed } = await forceLogout(t);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(closed, true, 'both devices\' sockets close at once');
+  for (const d of [a, b]) {
+    assert.equal((await s.api('GET', '/api/waves', { token: d.token })).status, 401);
+    assert.equal((await s.refresh(d.refreshToken)).status, 401);
+    assert.equal((await s.connect(d.token)).admitted, false, 'and cannot reconnect');
+  }
+  assert.equal(res.body.revoked, true);
+  assert.equal(res.body.outcome, 'revoked');
+  assert.equal(sockOther.state.closed, false);
+  assert.equal((await s.api('GET', '/api/waves', { token: other.token })).status, 200);
+  assert.equal((await s.refresh(other.refreshToken)).status, 200);
+  assert.equal((await s.connect((await s.login('multi')).token)).admitted, true, 'signing in again works');
+});
+
+test('2B counterfactual: Batch 2\'s Force Logout changed presence and nothing else', T, async (t) => {
+  const { s, a, res, closed } = await forceLogout(t, ['force logout']);
+  assert.equal(res.status, 200);
+  assert.equal(closed, false);
+  assert.equal((await s.api('GET', '/api/waves', { token: a.token })).status, 200);
+  assert.equal((await s.refresh(a.refreshToken)).status, 200);
+});
+
+test('2B: a Force Logout whose revocation fails is reported as failed, and changes nothing', T, async (t) => {
+  const s = await startServer(t, { env: { SOCKET_REVALIDATE_MS: '600000' } });
+  const admin = await s.login('admin');
+  const a = await s.login('multi');
+  const sock = await s.connect(a.token);
+  s.fault('revokeAllRefreshTokensForUser');
+  const res = await s.api('POST', '/api/admin/users/multi/force-logout', { token: admin.token });
+  assert.equal(res.status, 503);
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.code, 'FORCE_LOGOUT_INCOMPLETE');
+  assert.equal((await s.api('GET', '/api/waves', { token: a.token })).status, 200, 'the access sessions were rolled back with it');
+  assert.equal(sock.state.closed, false, 'nothing was disconnected on a failure');
+  s.fault('revokeAllRefreshTokensForUser', false);
+  assert.equal((await s.api('POST', '/api/admin/users/multi/force-logout', { token: admin.token })).status, 200);
+  assert.equal((await s.refresh(a.refreshToken)).status, 401);
+});
+
+test('2B: Force Logout follows the moderation hierarchy', T, async (t) => {
+  const s = await startServer(t);
+  const mod = await s.login('mod');
+  const local = await s.login('local');
+  const admin = await s.login('admin');
+  assert.equal((await s.api('POST', '/api/admin/users/admin/force-logout', { token: mod.token })).status, 403, 'not upward');
+  assert.equal((await s.api('POST', '/api/admin/users/multi/force-logout', { token: local.token })).status, 403, 'not by an ordinary user');
+  assert.equal((await s.api('GET', '/api/waves', { token: admin.token })).status, 200);
+  const ok = await s.api('POST', '/api/admin/users/multi/force-logout', { token: mod.token });
+  assert.equal(ok.status, 200, 'a moderator may force out an ordinary user');
+});
+
+// ---------------------------------------------------------------------------
+// 5. Durable peer invalidation
+
+async function suspendWithFault(t, strip, how = 'suspend') {
+  const s = await startServer(t, { strip, env: { SOCKET_REVALIDATE_MS: '600000' } });
+  const admin = await s.login('admin');
+  const guest = await s.login('guest');
+  const sock = await s.connect(guest.token);
+  s.fault('revokeCrossPortLoginsForNode');
+  const res = how === 'delete'
+    ? await s.api('DELETE', '/api/admin/federation/nodes/fed-1', { token: admin.token })
+    : await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'suspended' } });
+  return { s, admin, guest, sock, res };
+}
+
+for (const how of ['suspend', 'delete']) {
+  test(`2B: a node ${how} whose teardown fails is refused whole, and a retry completes it`, T, async (t) => {
+    const { s, admin, guest, sock, res } = await suspendWithFault(t, [], how);
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'FEDERATION_UPDATE_INCOMPLETE');
+    const node = await s.api('GET', '/api/admin/federation/nodes/fed-1', { token: admin.token });
+    assert.equal(node.status, 200, 'the node is still there');
+    assert.equal(node.body.node.status, 'active', 'and still active: nothing was half-done');
+    assert.equal(sock.state.closed, false);
+    s.fault('revokeCrossPortLoginsForNode', false);
+    const again = how === 'delete'
+      ? await s.api('DELETE', '/api/admin/federation/nodes/fed-1', { token: admin.token })
+      : await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'suspended' } });
+    assert.equal(again.status, 200);
+    assert.ok(await s.waitFor(() => sock.state.closed, 2500));
+    assert.equal((await s.api('GET', '/api/waves', { token: guest.token })).status, 401);
+    assert.equal((await s.refresh(guest.refreshToken)).status, 401);
+    const cached = s.sideAll("SELECT cross_port_verified_at AS v FROM users WHERE id = 'guest'")[0].v;
+    assert.equal(cached, null, 'the cached confirmation from their home is cleared');
+  });
+}
+
+test('2B counterfactual: Batch 2 reported a suspension as done while its people\'s logins survived', T, async (t) => {
+  const { s, guest, res } = await suspendWithFault(t, ['node teardown swallowed']);
+  assert.equal(res.status, 200, 'reported as done');
+  const live = s.sideAll("SELECT COUNT(*) AS n FROM refresh_tokens WHERE user_id = 'guest' AND revoked_at IS NULL")[0].n;
+  assert.ok(live > 0, 'yet the refresh token was never revoked');
+  assert.ok(guest.refreshToken);
+});
+
+async function failedWithdrawalThenRestore(t, strip) {
+  const s = await startServer(t, { strip, env: { SOCKET_REVALIDATE_MS: '600000' } });
+  const admin = await s.login('admin');
+  const guest = await s.login('guest');
+  // Standing withdrawn outside the admin route, and the per-request teardown fails.
+  s.side("UPDATE federation_nodes SET status = 'suspended' WHERE node_name = 'their.node'");
+  s.fault('revokeAllUserSessions');
+  assert.equal((await s.api('GET', '/api/waves', { token: guest.token })).status, 401, 'denied while withdrawn, whatever the teardown did');
+  assert.equal((await s.connect(guest.token)).admitted, false, 'and a reconnect is refused');
+  s.fault('revokeAllUserSessions', false);
+  const restore = await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'active' } });
+  assert.equal(restore.status, 200, JSON.stringify(restore.body));
+  return { s, guest };
+}
+
+test('2B: restoring a node never brings back a login whose teardown had failed', T, async (t) => {
+  const { s, guest } = await failedWithdrawalThenRestore(t, []);
+  assert.equal((await s.api('GET', '/api/waves', { token: guest.token })).status, 401);
+  assert.equal((await s.refresh(guest.refreshToken)).status, 401);
+  assert.equal((await s.connect(guest.token)).admitted, false);
+  const again = await s.login('guest');
+  assert.equal((await s.api('GET', '/api/waves', { token: again.token })).status, 200, 'a fresh sign-in is fine');
+});
+
+test('2B counterfactual: in Batch 2, restoring the node revived that login', T, async (t) => {
+  const { s, guest } = await failedWithdrawalThenRestore(t, ['restoration teardown']);
+  assert.equal((await s.api('GET', '/api/waves', { token: guest.token })).status, 200);
+});
+
+test('2B: a restoration whose teardown fails leaves the node withdrawn', T, async (t) => {
+  const s = await startServer(t);
+  const admin = await s.login('admin');
+  const guest = await s.login('guest');
+  s.side("UPDATE federation_nodes SET status = 'suspended' WHERE node_name = 'their.node'");
+  s.fault('revokeCrossPortLoginsForNode');
+  const res = await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'active' } });
+  assert.equal(res.status, 503);
+  const node = await s.api('GET', '/api/admin/federation/nodes/fed-1', { token: admin.token });
+  assert.equal(node.body.node.status, 'suspended');
+  assert.equal((await s.api('GET', '/api/waves', { token: guest.token })).status, 401);
 });
