@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **DOMPurify 3.4.18 → 3.5.0 (GHSA-hrxw-jjj6-2g2j, high, published 2026-12-03).** A crafted message could rebuild a template expression after sanitizing, in apps that use DOMPurify's `SAFE_FOR_TEMPLATES` option. Cortex doesn't use that option, so its messages were not exposed. The dependency gate fails on the advisory, and no exemption is made.
+
+  Verified: 20 formatting and attack inputs, raw and through the app's renderer, give byte-identical output under both versions; the advisory's own proof works on 3.4.18 and not on 3.5.0; the full suite, the build and both audits pass.
+
 ## [2.179.1] - unreleased (audit remediation, batch 1)
 
 The first corrections from the independent audit of 2026-12-02 (`docs/audits/`). Finding IDs are the audit's. No migration, no change to what users see except a swipe that settles again.
