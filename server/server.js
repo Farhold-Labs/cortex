@@ -7876,14 +7876,18 @@ app.post('/api/e2ee/keys/register', authenticateToken, (req, res) => {
       return res.status(400).json({ error: 'Invalid key format (must be Base64)' });
     }
 
-    // v2.150.0: keys signed by an identity are replaced only with a new
-    // statement (POST /api/e2ee/keys/replace); unsigned keys over them would
-    // be refused by every device.
-    if (db.hasUserEncryptionKeys(req.user.userId) && db.getIdentity(req.user.userId)) {
-      return res.status(409).json({ error: 'Replace your keys from Settings → Security instead.', code: 'USE_REPLACE_KEYS' });
+    // Registering is for an account without keys, and never replaces any
+    // (CORTEX-SEC-012). It used to overwrite them unless an identity had signed
+    // them (v2.150.0), and clients up to v2.179.1 could call it for existing
+    // people. This protects them whatever client they run. Replacing keys is
+    // /keys/replace or /keys/rotate; starting over is /keys/reset first.
+    const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);
+    if (!result) {
+      return res.status(409).json({
+        error: 'This account already has encryption keys, and they were not changed. Reload the app, then unlock with your password or recovery key.',
+        code: 'KEYS_EXIST',
+      });
     }
-
-    const result = db.createUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);
     announceKeyChange(req.user.userId); // v2.152.0
 
     // Log E2EE setup activity
