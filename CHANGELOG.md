@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **DOMPurify 3.4.18 → 3.5.0 (GHSA-hrxw-jjj6-2g2j, high, published 2026-12-03).** A crafted message could rebuild a template expression after sanitizing, in apps that use DOMPurify's `SAFE_FOR_TEMPLATES` option. Cortex doesn't use that option, so its messages were not exposed. The dependency gate fails on the advisory, and no exemption is made.
 
   Verified: 20 formatting and attack inputs, raw and through the app's renderer, give byte-identical output under both versions; the advisory's own proof works on 3.4.18 and not on 3.5.0; the full suite, the build and both audits pass.
+- **Staff actions on accounts follow rank everywhere (CORTEX-SEC-013).** Two staff actions did not compare the ranks of the two people, as the others do. They now work only on someone of lower rank, and for a password reset the rank is judged again when it is written. An unknown role is refused.
+- **A staff password reset ends the person's logins.** The new password and the end of every login, unfinished sign-ins and reset links included, are one transaction. If it can't be completed nothing changes, and staff are told. Before, whoever was signed in stayed signed in.
+- **A sign-in that was checking an old password while it changed gets nothing.**
+
+  Verified: `tests/staff-authorization.test.cjs` tries every rank against every rank, proves refused actions change nothing, and injects failures and races. Counterfactuals show the old behaviour with each fix removed.
 
 ## [2.179.1] - unreleased (audit remediation, batch 1)
 

@@ -298,6 +298,10 @@ function issueRefreshToken(userId, req, { familyId = null, parentId = null, abso
 // token as the whole session — handing one of those clients a 60-minute token
 // would log it out hourly. Those callers keep the old long-lived JWT until
 // their bundle updates; only clients that say they can rotate get the short one.
+function passwordStillCurrent(userId, provenHash) {
+  return db.findUserById(userId)?.passwordHash === provenHash;
+}
+
 function issueAuthCredentials(user, req, options) {
   // One transaction (batch 2B): the refresh token and the access session are
   // written together or not at all, so a failed session write can't leave a
@@ -305,7 +309,7 @@ function issueAuthCredentials(user, req, options) {
   return atomically(() => issueAuthCredentialsNow(user, req, options));
 }
 
-function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, sessionOnly = false, replaces = null }) {
+function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, sessionOnly = false, replaces = null, provenHash = null }) {
   // The account must still be allowed to sign in now, inside this transaction
   // (batch 2C, CORTEX-SEC-010): callers read it before their password or MFA
   // await, and a ban or disable landing in that wait must not be outlived by a
@@ -314,6 +318,12 @@ function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, 
   const standing = db.getUserAccountStatus ? db.getUserAccountStatus(user.id) : null;
   if (standing && (standing.accountStatus === 'disabled' || standing.accountStatus === 'banned')) {
     throw Object.assign(new Error('account moderated at issuance'), { accountModerated: standing });
+  }
+  // The password this sign-in proved must still be the account's (SEC-013): a
+  // change that lands while it was being compared ends every login, and this
+  // one must not be issued after that on the old password.
+  if (provenHash !== null && !passwordStillCurrent(user.id, provenHash)) {
+    throw Object.assign(new Error('password changed at issuance'), { passwordChanged: true });
   }
   const policy = getSecurityPolicy();
   // `rep`: the session this one replaces, retired only once this one is used (v2.146.1).
@@ -654,6 +664,16 @@ function hasRole(user, requiredRole) {
   const userRole = getUserRole(user);
   if (!userRole) return false;
   return ROLE_HIERARCHY[userRole] >= ROLE_HIERARCHY[requiredRole];
+}
+
+/**
+ * Whether staff may act on this account: only on someone of lower rank. An
+ * unknown role on either side is a no, so a bad value can't open the way.
+ */
+function outranks(actor, target) {
+  const a = ROLE_HIERARCHY[getUserRole(actor)];
+  const t = ROLE_HIERARCHY[getUserRole(target)];
+  return Number.isInteger(a) && Number.isInteger(t) && a > t;
 }
 
 /**
@@ -1110,6 +1130,10 @@ function atomically(fn) {
  * false, and the caller handles the error as before.
  */
 function answerModeratedAtIssuance(err, res) {
+  if (err?.passwordChanged) {
+    res.status(401).json({ error: 'Invalid credentials' });
+    return true;
+  }
   const standing = err?.accountModerated;
   if (!standing) return false;
   res.status(403).json({
@@ -5963,6 +5987,8 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
     // Check if MFA is enabled
     const hasMfa = db.hasMfaEnabled && db.hasMfaEnabled(user.id);
     if (hasMfa) {
+      // As at issuance (SEC-013): no challenge on a password changed meanwhile.
+      if (!passwordStillCurrent(user.id, user.passwordHash)) return res.status(401).json({ error: 'Invalid credentials' });
       // Create MFA challenge (5 minute expiry) and store session duration for post-MFA token
       const mfaMethods = db.getEnabledMfaMethods(user.id);
       const challenge = db.createMfaChallenge(user.id, 'login', null, 5, sessionDuration);
@@ -5986,6 +6012,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       sessionDuration,
       supportsRefresh: req.body.supportsRefresh === true,
       sessionOnly: req.body.sessionOnly === true,
+      provenHash: user.passwordHash,
     });
     const token = creds.token;
     console.log(`✅ User logged in: ${handle}${creds.refreshToken ? ' (rotating session)' : ` with ${sessionDuration} session`}`);
@@ -6671,9 +6698,11 @@ app.post('/api/auth/refresh', loginLimiter, authenticateToken, async (req, res) 
           supportsRefresh: req.body.supportsRefresh === true,
           sessionOnly: req.body.sessionOnly === true,
           replaces: req.token || null,
+          provenHash: user.passwordHash,
         });
       });
     } catch (err) {
+      if (answerModeratedAtIssuance(err, res)) return;
       console.error('[Auth] Session refresh could not be issued:', err.message);
       return credentialsUnavailable(res, 'Refreshing your session');
     }
@@ -6851,6 +6880,7 @@ app.post('/api/auth/reauth', loginLimiter, async (req, res) => {
       sessionDuration: getSessionDuration(requestedDuration),
       supportsRefresh: req.body.supportsRefresh === true,
       sessionOnly: req.body.sessionOnly === true,
+      provenHash: user.passwordHash,
     });
     const newToken = creds.token;
     const sessionDuration = getSessionDuration(requestedDuration);
@@ -18295,8 +18325,17 @@ app.get('/api/admin/users/search', authenticateToken, (req, res) => {
   res.json({ users });
 });
 
-// Admin password reset (moderator+)
-// Allows moderators/admins to reset a user's password and optionally send them a temporary password
+// Staff password reset (moderator+), for someone of LOWER rank only (SEC-013).
+//
+// The same rule as disable, ban, Force Logout and reset-encryption. This route
+// and disable-mfa asked only for the moderator role, which is no check at all
+// on whose account it is. An administrator who can't sign in uses the emailed
+// reset; another administrator can change their role first, which is a
+// deliberate act that asks for the password again and is logged.
+//
+// The new password and the end of every login are one transaction: whoever was
+// signed in with the old password is signed out, and a reset that can't do
+// that changes nothing and says so.
 app.post('/api/admin/users/:id/reset-password', authenticateToken, async (req, res) => {
   try {
     const admin = db.findUserById(req.user.userId);
@@ -18315,19 +18354,47 @@ app.post('/api/admin/users/:id/reset-password', authenticateToken, async (req, r
       return res.status(400).json({ error: 'Cannot reset your own password via admin panel' });
     }
 
+    if (!outranks(admin, targetUser)) {
+      return res.status(403).json({ error: 'Cannot moderate users of equal or higher role' });
+    }
+
+    if (!db.staffResetPassword) {
+      return res.status(501).json({ error: 'This storage cannot reset passwords.' });
+    }
+
     // Generate temporary password if not provided
     const tempPassword = temporaryPassword || crypto.randomBytes(12).toString('base64').slice(0, 16);
 
     // Validate temporary password
-    if (tempPassword.length < 8) {
+    if (typeof tempPassword !== 'string' || tempPassword.length < 8) {
       return res.status(400).json({ error: 'Temporary password must be at least 8 characters' });
     }
 
-    // Set new password with requireChange flag
-    const result = await db.setPassword(targetUserId, tempPassword, true);
-    if (!result.success) {
-      return res.status(500).json({ error: result.error || 'Failed to reset password' });
+    const passwordHash = await bcrypt.hash(tempPassword, 12);
+
+    // Hashing takes a while, and ranks and accounts can change meanwhile, so
+    // both people are read again inside the transaction that writes.
+    let ended;
+    try {
+      ended = atomically(() => {
+        const actorNow = db.findUserById(admin.id);
+        const targetNow = db.findUserById(targetUserId);
+        const standing = db.getUserAccountStatus?.(admin.id);
+        if (!targetNow || !hasRole(actorNow, ROLES.MODERATOR) || !outranks(actorNow, targetNow)
+          || (standing && standing.accountStatus !== 'active')) return null;
+        return db.staffResetPassword(targetUserId, passwordHash);
+      });
+    } catch (err) {
+      console.error('[Admin] Password reset could not be recorded with its revocation:', err.message);
+      return res.status(503).json({
+        success: false, revoked: false, code: 'PASSWORD_RESET_INCOMPLETE',
+        error: 'The password could not be reset. Nothing was changed; please try again.',
+      });
     }
+    if (!ended) return res.status(403).json({ error: 'Cannot moderate users of equal or higher role' });
+
+    // Only once that is durable: their sockets.
+    disconnectUser(targetUserId, 'Password reset');
 
     // Clear account lockouts
     db.clearFailedLogins(targetUser.handle);
@@ -18365,6 +18432,7 @@ app.post('/api/admin/users/:id/reset-password', authenticateToken, async (req, r
 
     res.json({
       success: true,
+      ...loginsEnded({ revoked: ended }),
       temporaryPassword: shouldSendEmail ? undefined : tempPassword, // Only return password if not emailed
       emailSent,
       message: emailSent
@@ -18475,12 +18543,19 @@ app.post('/api/admin/users/:id/disable-mfa', authenticateToken, (req, res) => {
       return res.status(400).json({ error: 'Cannot disable your own MFA via admin panel' });
     }
 
-    // Disable all MFA methods
-    if (db.disableTotp) db.disableTotp(targetUserId);
-    if (db.disableEmailMfa) db.disableEmailMfa(targetUserId);
+    // Lower rank only, as every other staff action on an account (SEC-013).
+    if (!outranks(admin, targetUser)) {
+      return res.status(403).json({ error: 'Cannot moderate users of equal or higher role' });
+    }
 
-    // Clear recovery codes
-    if (db.storeRecoveryCodes) db.storeRecoveryCodes(targetUserId, []);
+    // All methods and the recovery codes, or none of them. Sign-ins already
+    // made stay: they were made with the second factor. A password reset is
+    // what ends them.
+    atomically(() => {
+      if (db.disableTotp) db.disableTotp(targetUserId);
+      if (db.disableEmailMfa) db.disableEmailMfa(targetUserId);
+      if (db.storeRecoveryCodes) db.storeRecoveryCodes(targetUserId, []);
+    });
 
     // Log the action
     if (db.logModerationAction) {
