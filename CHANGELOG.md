@@ -78,6 +78,9 @@ New accounts are no longer asked for a recovery key they were never given. No mi
 Urgent security corrections on top of 2.179.1, which was never released by itself. No migration.
 
 ### Security
+- **Emailed MFA codes come from a secure random generator (CORTEX-SEC-014).** They are still six digits, with the same lifetime and the same limit on attempts.
+
+  Verified: `tests/mfa-emailed-codes.test.cjs` makes the old generator predictable in a throwaway server and sees that the codes for turning email MFA on, turning it off and signing in don't follow it. With the old line back, they do.
 - **DOMPurify 3.4.18 → 3.5.0 (GHSA-hrxw-jjj6-2g2j, high, published 2026-12-03).** A crafted message could rebuild a template expression after sanitizing, in apps that use DOMPurify's `SAFE_FOR_TEMPLATES` option. Cortex doesn't use that option, so its messages were not exposed. The dependency gate fails on the advisory, and no exemption is made.
 
   Verified: 20 formatting and attack inputs, raw and through the app's renderer, give byte-identical output under both versions; the advisory's own proof works on 3.4.18 and not on 3.5.0; the full suite, the build and both audits pass.
