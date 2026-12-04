@@ -5239,6 +5239,22 @@ export class DatabaseSQLite {
   }
 
   /**
+   * A password set by staff (SEC-013). One transaction: the new password, the
+   * end of every login made with the old one, and of every half-finished
+   * sign-in and reset link that could still use it. All or nothing.
+   * @returns {{ sessions: number, refreshTokens: number }} what was ended
+   */
+  staffResetPassword(userId, passwordHash) {
+    return this.db.transaction(() => {
+      const done = this.db.prepare('UPDATE users SET password_hash = ?, require_password_change = 1 WHERE id = ?').run(passwordHash, userId);
+      if (done.changes !== 1) throw new Error('no such account');
+      this.db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM mfa_challenges WHERE user_id = ?').run(userId);
+      return this.revokeAllLogins(userId, 'staff-password-reset');
+    })();
+  }
+
+  /**
    * Check if user needs to change password
    * @param {string} userId - User ID
    * @returns {boolean}

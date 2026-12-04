@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Keys that couldn't be fetched aren't a wrong password,** and no longer lead to the offer to reset them.
 
   Verified: `tests/e2ee-key-safety.test.cjs` runs the real app gate with real encryption against a server giving eleven kinds of bad answer, with and without the password at hand. It covers an older app against the corrected server, new accounts, and the real server's routes. With the old behaviour put back, the keys are lost.
+- **Staff actions on accounts follow rank everywhere (CORTEX-SEC-013).** Two staff actions did not compare the ranks of the two people, as the others do. They now work only on someone of lower rank, and for a password reset the rank is judged again when it is written. An unknown role is refused.
+- **A staff password reset ends the person's logins.** The new password and the end of every login, unfinished sign-ins and reset links included, are one transaction. If it can't be completed nothing changes, and staff are told. Before, whoever was signed in stayed signed in.
+- **A sign-in that was checking an old password while it changed gets nothing.**
+
+  Verified: `tests/staff-authorization.test.cjs` tries every rank against every rank, proves refused actions change nothing, and injects failures and races. Counterfactuals show the old behaviour with each fix removed.
 
 ## [2.179.1] - unreleased (audit remediation, batch 1)
 

@@ -86,6 +86,11 @@ Authorization: Bearer <your-jwt-token>
   - `200 { success: true, revoked: true, outcome: "revoked", sessions, refreshTokens }`.
   - `503 { success: false, revoked: false, code: "FORCE_LOGOUT_INCOMPLETE" }`: nothing changed; nothing was disconnected; retry.
   - With session tracking off (development only): `200 { success: false, revoked: false, outcome: "unsupported" }`, refresh tokens revoked and sockets closed, access tokens valid until they expire.
+- **Staff password reset and MFA removal (moderator and above):** `POST /api/admin/users/:id/reset-password` and `POST /api/admin/users/:id/disable-mfa` work only on someone of lower rank (`403` otherwise), as the actions above and below do. An administrator who can't sign in uses the emailed reset, or another administrator lowers their role first.
+  - A password reset ends every login the person has, unfinished sign-ins and reset links included, in one transaction with the new password, then closes their sockets. `200 { success: true, revoked, sessions, refreshTokens, temporaryPassword?, emailSent, message }`.
+  - `503 { success: false, revoked: false, code: "PASSWORD_RESET_INCOMPLETE" }`: nothing was changed; retry.
+  - Removing MFA does not end logins: they were made with the second factor.
+- **A password changed during a sign-in:** a sign-in that was still checking the old password answers `401` and issues nothing.
 - **Ban, disable and reinstate:** `POST /api/admin/users/:id/ban` (admin), `/disable` (moderator and above), `/reinstate` (admin), and approving an appeal (`POST /api/admin/moderation-appeals/:id/resolve` with `status: "approved"`). A ban or disable ends every login the account has (all access sessions and refresh tokens) in the same transaction as the status change, then closes its sockets. Reinstating makes the person eligible to sign in again and ends any login left from before, so nothing issued before it is usable after it: they sign in again (batch 2C, CORTEX-SEC-010).
   - `200 { success: true, revoked, sessions, refreshTokens, message }`. `revoked` is `false` only with session tracking off (development only).
   - `503 { success: false, revoked: false, code: "MODERATION_INCOMPLETE" }`: the logins could not be ended, so the status was not changed (and an appeal was not resolved); nothing was disconnected; retry.
