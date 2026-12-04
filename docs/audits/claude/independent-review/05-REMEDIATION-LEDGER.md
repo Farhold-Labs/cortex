@@ -137,3 +137,11 @@ Integration does not authorise deployment or release. Promotion to `qa` and `mas
 | 5 | SEC-008, QUAL-001 | No |
 | 6 | ARCH-001, ARCH-002 investigation, remaining negative tests | No |
 | 7 | AI-001 and shared governance: owner directives available to both agents | No |
+
+## Dependency corrections after Batch 2
+
+| Item | Advisory | Change | Verified | Owner |
+|---|---|---|---|---|
+| DOMPurify 3.5.0 | GHSA-hrxw-jjj6-2g2j (CVE-2026-144292), high, published 2026-12-03 | 3.4.18 → 3.5.0 in the client, commit `d50dac84d8ddb37ba9d29937f60620ce7a6583cb`. No exemption; the audit gate is unchanged. Handoff: `21-DOMPURIFY-3.5.0-HANDOFF.md` | Codex, at `5e717495dd04e969c04e3384db8cafec229dd3d2`: **acceptable for integration** (`docs/audits/codex/DOMPURIFY-3.5.0-INDEPENDENT-VERIFICATION.md`) | **Accepted 2026-12-04**, integration into `develop` authorised |
+
+**Qualifications:** browser and native runs and the full suite were outside Codex's focused run (the full suite is in the handoff). The gate does not judge development dependencies. Acceptance does not authorise promotion, deployment or release.
