@@ -86,7 +86,7 @@ Authorization: Bearer <your-jwt-token>
   - `200 { success: true, revoked: true, outcome: "revoked", sessions, refreshTokens }`.
   - `503 { success: false, revoked: false, code: "FORCE_LOGOUT_INCOMPLETE" }`: nothing changed; nothing was disconnected; retry.
   - With session tracking off (development only): `200 { success: false, revoked: false, outcome: "unsupported" }`, refresh tokens revoked and sockets closed, access tokens valid until they expire.
-- **Staff password reset and MFA removal (moderator and above):** `POST /api/admin/users/:id/reset-password` and `POST /api/admin/users/:id/disable-mfa` work only on someone of lower rank (`403` otherwise), as the actions above and below do. An administrator who can't sign in uses the emailed reset, or another administrator lowers their role first.
+- **Staff password reset and MFA removal (moderator and above):** `POST /api/admin/users/:id/reset-password` and `POST /api/admin/users/:id/disable-mfa` work only on someone of lower rank (`403` otherwise), as the actions above and below do. Both need step-up (`X-Step-Up-Token`; `401 STEP_UP_REQUIRED` without it), as a role change does. An administrator who can't sign in uses the emailed reset, or another administrator lowers their role first.
   - A password reset ends every login the person has, unfinished sign-ins and reset links included, in one transaction with the new password, then closes their sockets. `200 { success: true, revoked, sessions, refreshTokens, temporaryPassword?, emailSent, message }`.
   - `503 { success: false, revoked: false, code: "PASSWORD_RESET_INCOMPLETE" }`: nothing was changed; retry.
   - Removing MFA does not end logins: they were made with the second factor.

@@ -2,6 +2,8 @@
 
 // CORTEX-SEC-013: staff actions on someone's account, and who may take them.
 //
+// 0. Presence: resetting a password and removing MFA ask staff for their own
+//    password again, with the mechanism role changes use.
 // 1. The rule: staff act only on people of lower rank. Every staff route that
 //    changes an account, its credentials or its role is tried by every rank on
 //    every rank, on a disposable server.
@@ -51,6 +53,10 @@ const STRIP = {
   'password at issuance': (s) => swap(s, '  if (provenHash !== null && !passwordStillCurrent(user.id, provenHash)) {', '  if (false) {', 'issuance'),
   'password at challenge': (s) => swap(s, "      if (!passwordStillCurrent(user.id, user.passwordHash)) return res.status(401).json({ error: 'Invalid credentials' });\n", '', 'challenge'),
 };
+Object.assign(STRIP, {
+  'step-up': (s) => swap(swap(s, "reset-password', authenticateToken, requireStepUp, async", "reset-password', authenticateToken, async", 'step-up reset'),
+    "disable-mfa', authenticateToken, requireStepUp, (", "disable-mfa', authenticateToken, (", 'step-up mfa'),
+});
 const DB_STRIP = {
   'reset ends logins': (s) => swap(s, "      return this.revokeAllLogins(userId, 'staff-password-reset');", '      return { sessions: 0, refreshTokens: 0 };', 'reset revocation'),
   'reset ends challenges': (s) => swap(s, "      this.db.prepare('DELETE FROM mfa_challenges WHERE user_id = ?').run(userId);\n      return this.revokeAllLogins", '      return this.revokeAllLogins', 'reset challenges'),
@@ -135,7 +141,9 @@ async function startServer(t, strip = []) {
     return { status: res.status, body: await res.json().catch(() => null) };
   };
   const signIn = (handle, password = PASSWORD) => api('POST', '/api/auth/login', { body: { handle, password, supportsRefresh: true } });
-  const login = async (handle) => { const r = await signIn(handle); assert.equal(r.status, 200, JSON.stringify(r.body)); return r.body; };
+  // A signed-in person, with the proof of presence staff actions ask for.
+  const prove = async (token) => { const r = await api('POST', '/api/auth/step-up', { token, body: { password: PASSWORD } }); assert.equal(r.status, 200, JSON.stringify(r.body)); return r.body.stepUpToken; };
+  const login = async (handle) => { const r = await signIn(handle); assert.equal(r.status, 200, JSON.stringify(r.body)); return { ...r.body, stepUp: await prove(r.body.token) }; };
   const sql = (q, ...a) => { const c = new Sqlite(dbPath); try { const s = c.prepare(q); return s.reader ? s.all(...a) : s.run(...a); } finally { c.close(); } };
   const fault = (n, on = true) => { const f = path.join(faults, n); if (on) fs.writeFileSync(f, ''); else fs.rmSync(f, { force: true }); };
   const reached = async (n) => { const until2 = Date.now() + 15000; while (!fs.existsSync(path.join(faults, n + '-waiting'))) { assert.ok(Date.now() < until2, `never reached ${n}`); await new Promise(r => setTimeout(r, 10)); } };
@@ -166,8 +174,8 @@ async function startServer(t, strip = []) {
   return { api, signIn, login, sql, fault, reached, connect, snapshot, withMfa };
 }
 
-const reset = (s, by, id, body = { temporaryPassword: TEMP }) => s.api('POST', `/api/admin/users/${id}/reset-password`, { token: by.token, body });
-const noMfa = (s, by, id) => s.api('POST', `/api/admin/users/${id}/disable-mfa`, { token: by.token });
+const reset = (s, by, id, body = { temporaryPassword: TEMP }) => s.api('POST', `/api/admin/users/${id}/reset-password`, { token: by.token, stepUp: by.stepUp, body });
+const noMfa = (s, by, id) => s.api('POST', `/api/admin/users/${id}/disable-mfa`, { token: by.token, stepUp: by.stepUp });
 
 test('every staff action on an account is refused upward and sideways, and changes nothing', T, async (t) => {
   const s = await startServer(t);
@@ -186,7 +194,7 @@ test('every staff action on an account is refused upward and sideways, and chang
         // compare ranks the older way and are not changed here.
         if (target === 'odd' && !['reset-password', 'disable-mfa'].includes(action)) continue;
         const before = s.snapshot(target);
-        const r = await s.api('POST', `/api/admin/users/${target}/${action}`, { token: who[actor].token, body });
+        const r = await s.api('POST', `/api/admin/users/${target}/${action}`, { token: who[actor].token, stepUp: who[actor].stepUp, body });
         assert.equal(r.status, 403, `${actor} -> ${target} ${action}: ${JSON.stringify(r.body)}`);
         assert.equal(r.body.temporaryPassword, undefined);
         assert.equal(s.snapshot(target), before, `${actor} -> ${target} ${action} changed something`);
@@ -195,7 +203,7 @@ test('every staff action on an account is refused upward and sideways, and chang
   }
   // Role changes: administrators only, and never without proving presence.
   const role = { body: { role: 'admin' } };
-  const proof = (await s.api('POST', '/api/auth/step-up', { token: who.mod.token, body: { password: PASSWORD } })).body.stepUpToken;
+  const proof = who.mod.stepUp;
   assert.equal((await s.api('PUT', '/api/admin/users/mod/role', { token: who.mod.token, stepUp: proof, ...role })).status, 403);
   assert.equal((await s.api('PUT', '/api/admin/users/user2/role', { token: who.mod.token, stepUp: proof, ...role })).status, 403);
   assert.equal((await s.api('PUT', '/api/admin/users/user2/role', { token: who.admin.token, ...role })).status, 401);
@@ -224,7 +232,7 @@ test('staff still can do their work on people below them', T, async (t) => {
   // An administrator who must help another one lowers their role first: a
   // separate act, with the password, and logged.
   assert.equal((await reset(s, admin, 'admin2')).status, 403);
-  const stepUp = (await s.api('POST', '/api/auth/step-up', { token: admin.token, body: { password: PASSWORD } })).body.stepUpToken;
+  const { stepUp } = admin;
   assert.equal((await s.api('PUT', '/api/admin/users/admin2/role', { token: admin.token, stepUp, body: { role: 'user' } })).status, 200);
   assert.equal((await reset(s, admin, 'admin2')).status, 200);
 });
@@ -368,4 +376,59 @@ test('the rank is judged again when the reset is written', T, async (t) => {
 test('counterfactual: judged once, it resets someone who has since been promoted', T, async (t) => {
   const { r } = await promotedDuringReset(t, ['rank re-check']);
   assert.equal(r.status, 200);
+});
+
+// ---------------------------------------------------------------------------
+// Proof of presence
+
+const jwt = serverRequire('jsonwebtoken');
+const SECRET = 'test-secret-for-staff-00000000000000000';
+
+test('a staff session alone can\'t reset a password or remove MFA: the password is asked again', T, async (t) => {
+  const s = await startServer(t);
+  const admin = await s.login('admin');
+  const mod = await s.login('mod');
+  s.withMfa('user');
+  const before = s.snapshot('user');
+  const bad = {
+    'no proof': undefined,
+    'another staff member\'s proof': mod.stepUp,
+    'the access token as proof': admin.token,
+    'an expired proof': jwt.sign({ userId: 'admin', purpose: 'step-up' }, SECRET, { expiresIn: -10 }),
+    'a proof for something else': jwt.sign({ userId: 'admin', purpose: 'attachment' }, SECRET),
+    'a proof signed by someone else': jwt.sign({ userId: 'admin', purpose: 'step-up' }, 'not-the-secret'),
+  };
+  for (const [label, stepUp] of Object.entries(bad)) {
+    for (const action of ['reset-password', 'disable-mfa']) {
+      const r = await s.api('POST', `/api/admin/users/user/${action}`, { token: admin.token, stepUp, body: {} });
+      assert.equal(r.status, 401, `${label}: ${action}`);
+      assert.equal(r.body.code, 'STEP_UP_REQUIRED', 'the code the app answers by asking for the password');
+      assert.equal(r.body.temporaryPassword, undefined);
+    }
+  }
+  assert.equal(s.snapshot('user'), before);
+  // A proof doesn't stand in for a session, or for rank.
+  assert.equal((await s.api('POST', '/api/admin/users/user/reset-password', { stepUp: admin.stepUp, body: {} })).status, 401);
+  assert.equal((await reset(s, mod, 'admin2')).status, 403);
+  assert.equal((await reset(s, mod, 'user')).status, 200);
+});
+
+test('staff who use MFA themselves can do it: signed in with their code, then their password', T, async (t) => {
+  const s = await startServer(t);
+  const secret = s.withMfa('admin');
+  const first = await s.signIn('admin');
+  assert.equal(first.body.mfaRequired, true);
+  const me = (await s.api('POST', '/api/auth/mfa/verify', { body: { challengeId: first.body.mfaChallenge, method: 'totp', code: authenticator.generate(secret), supportsRefresh: true } })).body;
+  assert.equal((await reset(s, me, 'user')).status, 401);
+  const proof = (await s.api('POST', '/api/auth/step-up', { token: me.token, body: { password: PASSWORD } })).body.stepUpToken;
+  assert.equal((await reset(s, { token: me.token, stepUp: proof }, 'user')).status, 200);
+  // Proved once, it holds for the instance's step-up time, as for role changes.
+  assert.equal((await noMfa(s, { token: me.token, stepUp: proof }, 'user2')).status, 200);
+});
+
+test('counterfactual: without step-up an open staff session was enough', T, async (t) => {
+  const s = await startServer(t, ['step-up']);
+  const admin = await s.login('admin');
+  assert.equal((await reset(s, { token: admin.token }, 'user')).status, 200);
+  assert.equal((await noMfa(s, { token: admin.token }, 'user2')).status, 200);
 });
