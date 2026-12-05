@@ -271,14 +271,19 @@ Reported: in Chrome on a Mac, text in every theme is almost too dim to read, eve
 
 ---
 
-### "Log out other devices": the other screens are slow to notice (found 2026-12-05)
+### Ended sessions: the screen is slow to notice (found 2026-12-05)
 **Complexity:** Low to Medium. Not a security gap: access ends at once.
 
-Found in the 2.179.2 QA checks. After "log out all other devices", the other browser's requests are refused within about 3 seconds. Its screen, though, still looks signed in for 15 to 20 seconds, and once for more than 20, before it shows the sign-in page. Someone checking that a lost device is out could think it failed.
+Found in the 2.179.2 QA checks.
+- **"Log out all other devices":** the other browser's requests are refused within about 3 seconds. Its screen, though, still looks signed in for 15 to 20 seconds, and once for more than 20, before it shows the sign-in page.
+- **A staff password reset:** the person's requests are refused within 2 seconds. Their open screen didn't show the sign-in page within 25 seconds, and the "Encryption Locked" screen didn't within 52.
+- **A ban** signs the screen out within 2 seconds, so the gap is in the other paths.
+
+Someone checking that a lost device is out could think it failed.
 
 - **Server side is prompt:** the server ends the sessions and closes those devices' sockets straight away (`disconnectRevokedSessions()`), with `auth_error` / `SESSION_REVOKED`.
 - **Likely cause:** the app doesn't sign out on that socket message or the close. It notices only on a later request or reconnect.
-- **Wanted:** on `SESSION_REVOKED` (socket message, close 1008 with that reason, or any API 401 saying so), clear the session and show the sign-in page at once. Ban and staff resets already do it within 2 seconds; this path should too.
+- **Wanted:** on `SESSION_REVOKED` (socket message, close 1008 with that reason, or any API 401 saying so), clear the session and show the sign-in page at once, on every screen, including "Encryption Locked". Find what a ban does that these paths don't.
 - **Check:** two browsers, timing from the confirm to the sign-in page; and that a dropped connection alone signs no one out.
 
 ---
