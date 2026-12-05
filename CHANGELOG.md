@@ -7,10 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.179.2] - unreleased
+
+Urgent security corrections on top of 2.179.1, which was never released by itself. No migration.
+
 ### Security
 - **DOMPurify 3.4.18 → 3.5.0 (GHSA-hrxw-jjj6-2g2j, high, published 2026-12-03).** A crafted message could rebuild a template expression after sanitizing, in apps that use DOMPurify's `SAFE_FOR_TEMPLATES` option. Cortex doesn't use that option, so its messages were not exposed. The dependency gate fails on the advisory, and no exemption is made.
 
   Verified: 20 formatting and attack inputs, raw and through the app's renderer, give byte-identical output under both versions; the advisory's own proof works on 3.4.18 and not on 3.5.0; the full suite, the build and both audits pass.
+- **Encryption keys can't be replaced by accident (CORTEX-SEC-012).** When the app couldn't find out whether someone has encryption keys, it treated them as new and could make new ones over the old. People could lose their encrypted history.
+  - **Server:** registering keys never replaces existing ones, whichever app version asks. A reset, a confirmed rotation and replacing keys in Settings work as before.
+  - **App:** only a clear "no keys" from the server opens first-time setup. On anything else it says it couldn't check, changes nothing and keeps trying. It can also be opened with encryption locked.
+  - **An expired sign-in is refreshed before asking.** People back after more than an hour see the unlock screen, not the new-user one. Unlocking no longer fails with "Token expired".
+  - **Keys that couldn't be fetched aren't a wrong password,** and no longer lead to the offer to reset them.
+
+  Verified: `tests/e2ee-key-safety.test.cjs` runs the real app gate with real encryption against a server giving eleven kinds of bad answer, with and without the password at hand. It covers an older app against the corrected server, new accounts, and the real server's routes. With the old behaviour put back, the keys are lost.
+- **Staff actions on accounts follow rank everywhere (CORTEX-SEC-013).** Two staff actions did not compare the ranks of the two people, as the others do. They now work only on someone of lower rank, and for a password reset the rank is judged again when it is written. An unknown role is refused.
+- **A staff password reset ends the person's logins.** The new password and the end of every login, unfinished sign-ins and reset links included, are one transaction. If it can't be completed nothing changes, and staff are told. Before, whoever was signed in stayed signed in.
+- **A sign-in that was checking an old password while it changed gets nothing.**
+
+  Verified: `tests/staff-authorization.test.cjs` tries every rank against every rank, proves refused actions change nothing, and injects failures and races. Counterfactuals show the old behaviour with each fix removed.
 
 ## [2.179.1] - unreleased (audit remediation, batch 1)
 

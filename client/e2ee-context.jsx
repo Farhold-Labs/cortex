@@ -14,6 +14,8 @@ import { createContext, useContext, useState, useCallback, useRef, useEffect } f
 import * as crypto from './crypto.js';
 import { emptyKeyRecords, noteKey, acknowledgeKeyChange as ackKeyChange, unacknowledgedChanges, mergeKeyRecords,
   markVerified, unmarkVerified, keyStanding, noteIdentity, markUnsigned } from './src/utils/keyRecords.js';
+import { askE2EEStatus, statesNoKeys } from './src/utils/e2eeStatus.js';
+import { refreshingFetch } from './src/utils/refreshingFetch.js';
 
 // ============ Constants ============
 const WAVE_KEY_CACHE_MAX = 100;  // Max cached wave keys
@@ -106,6 +108,12 @@ export function E2EEProvider({ children, token, API_URL }) {
   // invalidation), so work that was already in flight can't write a key back
   // into a cache that has just been cleared.
   const keyGenerationRef = useRef(0);
+  // The last status check that could not be answered: { reason }, a new object
+  // each time, or null (CORTEX-SEC-012). It never changes what is known.
+  const [statusProblem, setStatusProblem] = useState(null);
+  // Only the newest check may say anything: an older answer may be for a token,
+  // or a person, that is no longer the one signed in.
+  const statusRunRef = useRef(0);
   const sessionRestoreAttempted = useRef(false);
   const restorePromiseRef = useRef(null);
   // The unlocked key, readable from checkE2EEStatus without re-creating it.
@@ -283,22 +291,16 @@ export function E2EEProvider({ children, token, API_URL }) {
     }
   }, [token]);
 
-  // Fetch helper
-  const fetchAPI = useCallback(async (path, options = {}) => {
-    const res = await fetch(`${API_URL}${path}`, {
-      ...options,
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`,
-        ...options.headers
-      }
-    });
-    return res;
-  }, [API_URL, token]);
+  // Fetch helper. Refreshes an expired access token and asks again.
+  const fetchAPI = useCallback((path, options = {}) => refreshingFetch(`${API_URL}${path}`, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...options.headers }
+  }, token), [API_URL, token]);
 
   // ============ E2EE Status Check ============
   const checkE2EEStatus = useCallback(async () => {
     if (!token) return;
+    const run = ++statusRunRef.current;
 
     try {
       // First, try to restore from session cache (for page refreshes).
@@ -320,8 +322,11 @@ export function E2EEProvider({ children, token, API_URL }) {
           if (cached) {
             try {
               const mine = await fetchAPI('/e2ee/keys/me');
-              const current = mine.ok ? (await mine.json()).publicKey : null;
-              if (mine.status === 404 || (current && current !== cached.publicKeyBase64)) {
+              const body = await mine.json();
+              const current = mine.ok ? body.publicKey : null;
+              // Only a server that says so has no keys for this person: any
+              // other 404 must not make this device forget a working one.
+              if (statesNoKeys(mine.status, body) || (current && current !== cached.publicKeyBase64)) {
                 console.warn('E2EE: the key remembered here is out of date; asking for the password');
                 clearSessionCache();
                 cached = null;
@@ -342,6 +347,7 @@ export function E2EEProvider({ children, token, API_URL }) {
           setPublicKey(cached.publicKey);
           setPublicKeyBase64(cached.publicKeyBase64);
           setE2eeStatus({ enabled: true });
+          setStatusProblem(null);
           setNeedsPassphrase(false);
           setNeedsSetup(false);
           console.log('E2EE: Restored from session cache - no passphrase needed');
@@ -357,25 +363,25 @@ export function E2EEProvider({ children, token, API_URL }) {
         return;
       }
 
-      const res = await fetchAPI('/e2ee/status');
-      if (res.ok) {
-        const data = await res.json();
-        setE2eeStatus({ enabled: data.e2eeEnabled, keyVersion: data.keyVersion });
+      const answer = await askE2EEStatus(() => fetchAPI('/e2ee/status', { cache: 'no-store' }));
+      // Superseded by a newer check, or signed out; or unlocked meanwhile.
+      if (run !== statusRunRef.current || privateKeyRef.current) return;
 
-        if (data.e2eeEnabled) {
-          setNeedsPassphrase(true);
-          setNeedsSetup(false);
-        } else {
-          setNeedsPassphrase(false);
-          setNeedsSetup(true);
-        }
-      } else {
-        setE2eeStatus({ enabled: false });
-        setNeedsSetup(true);
+      if (answer.state === 'unknown') {
+        // Nothing is concluded (CORTEX-SEC-012): whatever was known stands,
+        // and the gate offers to ask again.
+        console.warn(`E2EE: the encryption check got no answer (${answer.reason})`);
+        setStatusProblem({ reason: answer.reason });
+        return;
       }
+      const hasKeys = answer.state === 'keys';
+      setStatusProblem(null);
+      setE2eeStatus({ enabled: hasKeys, keyVersion: hasKeys ? answer.keyVersion : null });
+      setNeedsPassphrase(hasKeys);
+      setNeedsSetup(!hasKeys);
     } catch (err) {
       console.error('E2EE status check failed:', err);
-      setE2eeStatus({ enabled: false, error: err.message });
+      if (run === statusRunRef.current) setStatusProblem({ reason: 'error' });
     }
   }, [token, fetchAPI, restoreFromSessionCache, clearSessionCache]);
 
@@ -402,7 +408,14 @@ export function E2EEProvider({ children, token, API_URL }) {
 
       if (!res.ok) {
         const err = await res.json();
-        throw new Error(err.error || 'Failed to register keys');
+        if (err.code === 'KEYS_EXIST') {
+          // The account has keys after all, and still has them: they are to be
+          // unlocked, not made (CORTEX-SEC-012).
+          setE2eeStatus({ enabled: true });
+          setNeedsSetup(false);
+          setNeedsPassphrase(true);
+        }
+        throw Object.assign(new Error(err.error || 'Failed to register keys'), { code: err.code });
       }
 
       // Generate and store recovery key if requested
@@ -438,6 +451,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       }
 
       // Store keys in memory
+      statusRunRef.current++; // a check still out asked before there were keys
       setPrivateKey(keyPair.privateKey);
       setPublicKey(keyPair.publicKey);
       setPublicKeyBase64(pubKeyBase64);
@@ -463,20 +477,29 @@ export function E2EEProvider({ children, token, API_URL }) {
     setUnlockError(null);
 
     try {
-      // Fetch encrypted keys from server
-      const res = await fetchAPI('/e2ee/keys/me');
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Failed to fetch keys');
+      // Fetch encrypted keys from server. Not getting them says nothing about
+      // the password, and must not be reported as a wrong one (CORTEX-SEC-012).
+      let keys = null;
+      try {
+        const res = await fetchAPI('/e2ee/keys/me');
+        if (res.ok) keys = await res.json();
+      } catch { /* no answer, or not JSON */ }
+      if (!keys?.encryptedPrivateKey || !keys.keyDerivationSalt || !keys.publicKey) {
+        throw Object.assign(new Error("Your encryption keys couldn't be fetched just now. Nothing was changed. Please try again."), { code: 'KEYS_UNAVAILABLE' });
       }
-
-      const { encryptedPrivateKey, keyDerivationSalt, publicKey: pubKeyBase64 } = await res.json();
+      const { encryptedPrivateKey, keyDerivationSalt, publicKey: pubKeyBase64 } = keys;
 
       // Decrypt private key
-      const privKey = await crypto.unlockPrivateKey(passphrase, encryptedPrivateKey, keyDerivationSalt);
+      let privKey;
+      try {
+        privKey = await crypto.unlockPrivateKey(passphrase, encryptedPrivateKey, keyDerivationSalt);
+      } catch {
+        throw Object.assign(new Error('Incorrect password'), { code: 'WRONG_PASSWORD' });
+      }
       const pubKey = await crypto.importPublicKey(pubKeyBase64);
 
       // Store in memory
+      statusRunRef.current++;
       setPrivateKey(privKey);
       setPublicKey(pubKey);
       setPublicKeyBase64(pubKeyBase64);
@@ -527,6 +550,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       const pubKey = await crypto.importPublicKey(pubKeyBase64);
 
       // Store in memory
+      statusRunRef.current++;
       setPrivateKey(privKey);
       setPublicKey(pubKey);
       setPublicKeyBase64(pubKeyBase64);
@@ -2061,6 +2085,8 @@ export function E2EEProvider({ children, token, API_URL }) {
     setPublicKey(null);
     setPublicKeyBase64(null);
     setE2eeStatus(null);
+    statusRunRef.current++;
+    setStatusProblem(null);
     setNeedsPassphrase(false);
     setNeedsSetup(false);
     keyGenerationRef.current++;
@@ -2279,6 +2305,7 @@ export function E2EEProvider({ children, token, API_URL }) {
   const value = {
     // Status
     e2eeStatus,
+    statusProblem,
     isE2EEEnabled: e2eeStatus?.enabled || false,
     isUnlocked: !!privateKey,
     needsPassphrase,
