@@ -271,6 +271,30 @@ Reported: in Chrome on a Mac, text in every theme is almost too dim to read, eve
 
 ---
 
+### "Log out other devices": the other screens are slow to notice (found 2026-12-05)
+**Complexity:** Low to Medium. Not a security gap: access ends at once.
+
+Found in the 2.179.2 QA checks. After "log out all other devices", the other browser's requests are refused within about 3 seconds. Its screen, though, still looks signed in for 15 to 20 seconds, and once for more than 20, before it shows the sign-in page. Someone checking that a lost device is out could think it failed.
+
+- **Server side is prompt:** the server ends the sessions and closes those devices' sockets straight away (`disconnectRevokedSessions()`), with `auth_error` / `SESSION_REVOKED`.
+- **Likely cause:** the app doesn't sign out on that socket message or the close. It notices only on a later request or reconnect.
+- **Wanted:** on `SESSION_REVOKED` (socket message, close 1008 with that reason, or any API 401 saying so), clear the session and show the sign-in page at once. Ban and staff resets already do it within 2 seconds; this path should too.
+- **Check:** two browsers, timing from the confirm to the sign-in page; and that a dropped connection alone signs no one out.
+
+---
+
+### Federation: edits and deletes made on another server's copy stay there (found 2026-12-05)
+**Complexity:** Medium. A design gap, not a regression.
+
+Found in the 2.179.2 QA checks, and the same in 2.179.0. In a wave shared between servers, a ping edited or deleted on the wave's own server reaches every copy. One edited or deleted by its author on another server changes only that server's copy. The other servers keep the old text, or a ping the author deleted.
+
+- **Why:** edits and deletes are sent only from the wave's own server (`federationState === 'origin'` in the edit and delete routes). New pings from a copy already go to the origin, which relays them (`new_ping sent to origin`), but nothing does the same for edits or deletes.
+- **Wanted:** a copy sends its author's edit or delete to the wave's server, which checks the author's server and that the ping is theirs, applies it, and relays it to the other copies, as for new pings. Encrypted waves carry the sealed text as edits from the origin do.
+- **Care:** a server may only edit or delete pings by its own people. Versions must keep the latest edit winning everywhere. A delete must also delete the files it would remove at the origin.
+- **Meanwhile:** the app could say that editing or deleting here doesn't reach other servers yet.
+
+---
+
 ### Post-quantum cryptography and changeable algorithms (initiative, 2026-12-04)
 **Complexity:** High, in phases. Assessment only for now; each phase needs separate approval.
 
