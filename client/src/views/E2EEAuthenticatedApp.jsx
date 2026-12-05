@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { storage } from '../utils/storage.js';
 import { useAuth } from '../hooks/useAPI.js';
 import { useE2EE } from '../../e2ee-context.jsx';
@@ -72,11 +72,41 @@ function E2EEMismatchScreen({ onReset, onLogout }) {
   );
 }
 
+// The server couldn't be asked whether this person has encryption keys
+// (CORTEX-SEC-012). That is never taken as "no": it asks again by itself, and
+// nothing here can make, replace or remove a key.
+const RETRY_MS = [3000, 6000, 12000, 30000];
+
+function E2EEStatusProblem({ problem, onRetry, onOpenLocked, onLogout }) {
+  const tries = useRef(0);
+  useEffect(() => {
+    const timer = setTimeout(onRetry, RETRY_MS[Math.min(tries.current++, RETRY_MS.length - 1)]);
+    window.addEventListener('online', onRetry);
+    return () => { clearTimeout(timer); window.removeEventListener('online', onRetry); };
+  }, [problem, onRetry]);
+
+  const button = { width: '100%', padding: '12px', borderRadius: '4px', fontFamily: 'inherit', fontSize: '14px', cursor: 'pointer', marginBottom: '10px' };
+  const quiet = { ...button, background: 'transparent', border: '1px solid var(--border-secondary)', color: 'var(--text-secondary)' };
+  return (
+    <div style={{ position: 'fixed', inset: 0, backgroundColor: 'var(--bg-base)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px', zIndex: 10000 }}>
+      <div role="alert" style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--border-primary)', borderRadius: '8px', padding: '24px', maxWidth: '400px', width: '100%' }}>
+        <h2 style={{ color: 'var(--accent-amber)', marginBottom: '8px', fontSize: '20px' }}>Couldn't Check Your Encryption</h2>
+        <p style={{ color: 'var(--text-secondary)', marginBottom: '20px', fontSize: '14px' }}>
+          The server didn't give a clear answer. This is usually a passing connection problem. Your encryption keys have not been changed. Cortex will keep trying.
+        </p>
+        <button onClick={onRetry} style={{ ...button, background: 'var(--accent-green)', border: 'none', color: 'var(--bg-base)', fontWeight: 'bold' }}>Try Again</button>
+        <button onClick={onOpenLocked} style={quiet}>Open With Encryption Locked</button>
+        <button onClick={onLogout} style={quiet}>Log Out</button>
+      </div>
+    </div>
+  );
+}
+
 function E2EEAuthenticatedApp({ sharePingId, logout }) {
   const { getPendingPassword, clearPendingPassword, sessionExpiring, sessionExpired, reauth } = useAuth();
   const {
     e2eeStatus,
-    isUnlocked,
+    statusProblem,
     needsPassphrase,
     needsSetup,
     isUnlocking,
@@ -102,6 +132,10 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
   // until it finishes, because its last step (the recovery key) comes AFTER
   // setup succeeds, when needsSetup has already gone false.
   const [manualSetup, setManualSetup] = useState(false);
+  // True from the moment that dialog starts making keys, so that the account
+  // having keys then is its own doing and not a reason to close it.
+  const makingKeysRef = useRef(false);
+  const [openLocked, setOpenLocked] = useState(false);
 
   // Check E2EE status on mount
   useEffect(() => {
@@ -122,7 +156,10 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
         .catch((err) => {
           console.error('E2EE: Auto-unlock failed:', err);
           setAutoUnlockFailed(true);
-          setPasswordMismatch(true); // Login password didn't match E2EE passphrase
+          // Only when the keys were there and the password didn't open them.
+          // Keys that couldn't be fetched get the ordinary unlock screen, not
+          // the one that offers to reset them (CORTEX-SEC-012).
+          setPasswordMismatch(err.code === 'WRONG_PASSWORD');
           clearPendingPassword();
         });
     }
@@ -151,7 +188,8 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
         })
         .catch((err) => {
           console.error('E2EE: Auto-setup failed:', err);
-          clearPendingPassword();
+          // The account has keys already: keep the password, which unlocks them.
+          if (err.code !== 'KEYS_EXIST') clearPendingPassword();
         })
         .finally(() => {
           setIsSettingUp(false);
@@ -162,6 +200,22 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
   useEffect(() => {
     if (needsSetup && !isSettingUp && !getPendingPassword()) setManualSetup(true);
   }, [needsSetup, isSettingUp, getPendingPassword]);
+
+  // It turned out there are keys: this person has to unlock, not set up.
+  useEffect(() => {
+    if (manualSetup && needsPassphrase && !makingKeysRef.current) setManualSetup(false);
+  }, [manualSetup, needsPassphrase]);
+
+  const handleManualSetup = async (passphrase, createRecoveryKey, rememberDuration) => {
+    makingKeysRef.current = true;
+    try {
+      return await setupE2EE(passphrase, createRecoveryKey, rememberDuration, { identity: true });
+    } catch (err) {
+      makingKeysRef.current = false;
+      if (err.code === 'KEYS_EXIST') setManualSetup(false);
+      throw err;
+    }
+  };
 
   // Handle logout (also clears E2EE state)
   const handleLogout = () => {
@@ -198,7 +252,7 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
   if (manualSetup) {
     return (
       <E2EESetupModal
-        onSetup={(passphrase, createRecoveryKey, rememberDuration) => setupE2EE(passphrase, createRecoveryKey, rememberDuration, { identity: true })}
+        onSetup={handleManualSetup}
         onSkip={handleLogout}
         isLoading={false}
         mode={(() => { const u = storage.getUser(); return (u?.isCrossPort || u?.is_cross_port) ? 'new-passphrase' : 'login-password'; })()}
@@ -206,8 +260,21 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     );
   }
 
+  // Nothing is known yet, and the check got no answer. Once something is known,
+  // a later check that fails changes nothing on screen.
+  if (e2eeStatus === null && statusProblem && !openLocked) {
+    return (
+      <E2EEStatusProblem
+        problem={statusProblem}
+        onRetry={checkE2EEStatus}
+        onOpenLocked={() => setOpenLocked(true)}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
   // Show loading while checking E2EE status
-  if (e2eeStatus === null) {
+  if (e2eeStatus === null && !openLocked) {
     return <LoadingSpinner message="Checking encryption status..." />;
   }
 

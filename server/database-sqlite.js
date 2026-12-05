@@ -5239,6 +5239,22 @@ export class DatabaseSQLite {
   }
 
   /**
+   * A password set by staff (SEC-013). One transaction: the new password, the
+   * end of every login made with the old one, and of every half-finished
+   * sign-in and reset link that could still use it. All or nothing.
+   * @returns {{ sessions: number, refreshTokens: number }} what was ended
+   */
+  staffResetPassword(userId, passwordHash) {
+    return this.db.transaction(() => {
+      const done = this.db.prepare('UPDATE users SET password_hash = ?, require_password_change = 1 WHERE id = ?').run(passwordHash, userId);
+      if (done.changes !== 1) throw new Error('no such account');
+      this.db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM mfa_challenges WHERE user_id = ?').run(userId);
+      return this.revokeAllLogins(userId, 'staff-password-reset');
+    })();
+  }
+
+  /**
    * Check if user needs to change password
    * @param {string} userId - User ID
    * @returns {boolean}
@@ -13378,6 +13394,22 @@ export class DatabaseSQLite {
   // ============ E2EE Methods (v1.19.0) ============
 
   // Create or update user encryption keys
+  /**
+   * First-time registration only (CORTEX-SEC-012): an account that has keys
+   * keeps them, whoever asks. One statement, so two registrations can't both win.
+   * @returns {{ userId, keyVersion }|null} null when the account already has keys
+   */
+  registerUserEncryptionKeys(userId, publicKey, encryptedPrivateKey, salt) {
+    const done = this.db.prepare(`
+      INSERT INTO user_encryption_keys (user_id, public_key, encrypted_private_key, key_derivation_salt, key_version, created_at)
+      VALUES (?, ?, ?, ?, 1, ?)
+      ON CONFLICT(user_id) DO NOTHING
+    `).run(userId, publicKey, encryptedPrivateKey, salt, new Date().toISOString());
+    return done.changes === 1 ? { userId, keyVersion: 1 } : null;
+  }
+
+  // Replaces existing keys. Only for a replacement the person asked for and
+  // confirmed (/e2ee/keys/rotate/confirm); first-time registration is above.
   createUserEncryptionKeys(userId, publicKey, encryptedPrivateKey, salt) {
     const now = new Date().toISOString();
     const existing = this.db.prepare('SELECT user_id FROM user_encryption_keys WHERE user_id = ?').get(userId);

@@ -1,0 +1,529 @@
+'use strict';
+
+// CORTEX-SEC-012: existing encryption keys are never replaced by accident.
+//
+// "This account has no keys" opens first-time setup, which makes new ones. The
+// client used to read it into every answer but a 2xx, and the server used to
+// let the registration that followed overwrite the keys the account had.
+//
+// 1. Server: registering never replaces keys, whatever client asks. What people
+//    do on purpose (a new account, a reset, a confirmed rotation) still works.
+// 2. The rule that reads the answer, and the request that asks.
+// 3. The real provider and the real gate, bundled with esbuild and run under
+//    jsdom with real encryption against a fake server that misbehaves.
+// The counterfactuals put the old rule and the old server behaviour back, and
+// lose the keys. One of them is the mix that matters most while apps update:
+// the old client against the corrected server.
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { webcrypto } = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { createRequire } = require('node:module');
+
+const root = path.resolve(__dirname, '..');
+const clientRequire = createRequire(path.join(root, 'client/package.json'));
+const serverRequire = createRequire(path.join(root, 'server/package.json'));
+const esbuild = clientRequire('esbuild');
+const { JSDOM } = clientRequire('jsdom');
+const PASSWORD = 'Keysafety123!';
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+test.after(() => esbuild.stop());
+
+function swap(source, from, to, label) {
+  const at = source.indexOf(from);
+  assert.ok(at >= 0, `counterfactual "${label}" no longer matches the source; update it`);
+  assert.equal(source.indexOf(from, at + 1), -1, `counterfactual "${label}" matches more than once`);
+  return source.slice(0, at) + to + source.slice(at + from.length);
+}
+
+// ============ 1. Server ============
+
+// What registration did until v2.179.1.
+const oldRegister = (s) => swap(s, 'const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);',
+  `if (db.hasUserEncryptionKeys(req.user.userId) && db.getIdentity(req.user.userId)) return res.status(409).json({ code: 'USE_REPLACE_KEYS' });
+    const result = db.createUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);`, 'register');
+
+async function startServer(t, patch = null) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-keysafe-'));
+  let child = null;
+  t.after(() => { if (child && child.exitCode === null) child.kill('SIGKILL'); fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 }); });
+  const dir = path.join(temp, 'server');
+  fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+  for (const n of fs.readdirSync(path.join(root, 'server'))) if (/\.(js|sql)$/.test(n) || n === 'package.json') fs.copyFileSync(path.join(root, 'server', n), path.join(dir, n));
+  fs.cpSync(path.join(root, 'server/lib'), path.join(dir, 'lib'), { recursive: true });
+  fs.symlinkSync(path.join(root, 'server/node_modules'), path.join(dir, 'node_modules'), 'dir');
+  const file = path.join(dir, 'server.js');
+  const src = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, (patch ? patch(src) : src) + "\nserver.on('listening', () => console.log('KEYS_PORT=' + server.address().port));\n");
+  let output = '';
+  child = spawn(process.execPath, ['server.js'], {
+    cwd: dir,
+    env: { PATH: process.env.PATH, HOME: temp, NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', USE_SQLITE: 'true', SEED_DEMO_DATA: 'false', JWT_SECRET: 'test-secret-for-key-safety-00000000000',
+      RATE_LIMIT_API_MAX: '100000', RATE_LIMIT_LOGIN_MAX: '10000', RATE_LIMIT_REGISTER_MAX: '10000' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', b => { output += b; }); child.stderr.on('data', b => { output += b; });
+  const until = Date.now() + 25000;
+  while (!/KEYS_PORT=(\d+)/.test(output)) {
+    if (child.exitCode !== null || Date.now() > until) throw new Error('startup failed: ' + output.slice(-3000));
+    await sleep(50);
+  }
+  const port = output.match(/KEYS_PORT=(\d+)/)[1];
+  const api = async (method, p, token, body) => {
+    const res = await fetch(`http://127.0.0.1:${port}/api${p}`, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+  const rows = (q, ...a) => { const d = new (serverRequire('better-sqlite3'))(path.join(dir, 'data/farhold.db'), { readonly: true }); try { return d.prepare(q).all(...a); } finally { d.close(); } };
+  const person = async (handle) => {
+    const r = await api('POST', '/auth/register', null, { handle, email: `${handle}@example.test`, password: PASSWORD });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    return { id: r.body.user.id, token: r.body.token };
+  };
+  return { api, rows, person };
+}
+
+const wire = (k) => ({ publicKey: k.publicKey, encryptedPrivateKey: k.encryptedPrivateKey, salt: k.salt });
+const T = { timeout: 120000, skip: process.platform === 'win32' && 'needs a POSIX environment' };
+
+/** Someone with keys, no fingerprint, and an encrypted wave only they can open. */
+async function registeredTwice(t, patch) {
+  const c = await import('../client/crypto.js');
+  const s = await startServer(t, patch);
+  const p = await s.person('wash');
+  const first = await c.setupUserE2EE(PASSWORD);
+  assert.equal((await s.api('POST', '/e2ee/keys/register', p.token, wire(first))).status, 200);
+  const waveKey = await c.generateWaveKey();
+  const wrapped = await c.encryptWaveKey(waveKey, first.keyPair.publicKey, first.keyPair.privateKey);
+  const wave = await s.api('POST', '/waves', p.token, { title: 'Mine', privacy: 'private', participants: [], encrypted: true,
+    keyDistribution: [{ userId: null, encryptedWaveKey: `${wrapped.encryptedKey}:${wrapped.nonce}`, senderPublicKey: first.publicKey }] });
+  assert.ok(wave.status < 300, JSON.stringify(wave.body));
+  const second = await s.api('POST', '/e2ee/keys/register', p.token, wire(await c.setupUserE2EE('Another-password1')));
+  // Can the password still open the key that opens the wave?
+  const mine = (await s.api('GET', '/e2ee/keys/me', p.token)).body;
+  const held = (await s.api('GET', `/waves/${wave.body.id}/key`, p.token)).body;
+  const opens = await (async () => {
+    const priv = await c.unlockPrivateKey(PASSWORD, mine.encryptedPrivateKey, mine.keyDerivationSalt);
+    const [ek, nonce] = held.encryptedWaveKey.split(':');
+    await c.decryptWaveKey(ek, nonce, await c.importPublicKey(held.senderPublicKey), priv);
+    return true;
+  })().catch(() => false);
+  return { s, p, c, first, second, opens, mine };
+}
+
+test('server: registering over existing keys is refused, and they still open the history', T, async (t) => {
+  const { s, p, c, first, second, opens, mine } = await registeredTwice(t);
+  assert.equal(second.status, 409);
+  assert.equal(second.body.code, 'KEYS_EXIST');
+  assert.equal(mine.publicKey, first.publicKey);
+  assert.equal(mine.keyVersion, 1);
+  assert.equal(opens, true);
+  assert.equal(s.rows("SELECT COUNT(*) c FROM activity_log WHERE user_id = ? AND action_type = 'e2ee_setup'", p.id)[0].c, 1, 'a refusal is not logged as a setup');
+  // On purpose: a reset, then a first registration.
+  assert.equal((await s.api('POST', '/e2ee/keys/reset', p.token)).status, 200);
+  assert.equal((await s.api('GET', '/e2ee/status', p.token)).body.e2eeEnabled, false);
+  const fresh = await c.setupUserE2EE(PASSWORD);
+  assert.equal((await s.api('POST', '/e2ee/keys/register', p.token, wire(fresh))).status, 200);
+  // On purpose: a rotation, which waits for its confirmation.
+  const next = await c.setupUserE2EE(PASSWORD);
+  assert.equal((await s.api('POST', '/e2ee/keys/rotate', p.token, wire(next))).body.pendingConfirm, true);
+  assert.equal((await s.api('GET', '/e2ee/keys/me', p.token)).body.publicKey, fresh.publicKey);
+  assert.equal((await s.api('POST', '/e2ee/keys/rotate/confirm', p.token)).body.confirmed, true);
+  assert.equal((await s.api('GET', '/e2ee/keys/me', p.token)).body.publicKey, next.publicKey);
+  // A new password for the same keys, as a password change does.
+  const again = await c.reencryptPrivateKey(next.keyPair.privateKey, 'Changed-password1');
+  assert.equal((await s.api('POST', '/e2ee/keys/update', p.token, again)).status, 200);
+  assert.equal((await s.api('GET', '/e2ee/keys/me', p.token)).body.publicKey, next.publicKey);
+});
+
+test('server counterfactual: until v2.179.1 the second registration won, and the history was lost', T, async (t) => {
+  const { second, opens, mine } = await registeredTwice(t, oldRegister);
+  assert.equal(second.status, 200);
+  assert.equal(mine.keyVersion, 2);
+  assert.equal(opens, false);
+});
+
+test('server: of several first registrations at once, exactly one is kept', T, async (t) => {
+  const c = await import('../client/crypto.js');
+  const s = await startServer(t);
+  const p = await s.person('zoe');
+  const tries = await Promise.all(Array.from({ length: 5 }, () => c.setupUserE2EE(PASSWORD)));
+  const answers = await Promise.all(tries.map(k => s.api('POST', '/e2ee/keys/register', p.token, wire(k))));
+  assert.deepEqual(answers.map(a => a.status).sort(), [200, 409, 409, 409, 409]);
+  const won = tries[answers.findIndex(a => a.status === 200)];
+  assert.equal((await s.api('GET', '/e2ee/keys/me', p.token)).body.publicKey, won.publicKey);
+});
+
+// ============ 2. The rule, and the request ============
+
+test('only a 200 that states it means "no keys"', async () => {
+  const { readE2EEStatus: r, askE2EEStatus, statesNoKeys } = await import('../client/src/utils/e2eeStatus.js');
+  assert.deepEqual(r({ status: 200, body: { e2eeEnabled: false } }), { state: 'none' });
+  assert.deepEqual(r({ status: 200, body: { e2eeEnabled: true, keyVersion: 3 } }), { state: 'keys', keyVersion: 3 });
+  const unknown = [[401, {}], [403, { code: 'ACCOUNT_BANNED' }], [404, {}], [429, {}], [500, {}], [502, null], [503, { code: 'SESSION_CHECK_UNAVAILABLE' }],
+    [200, null], [200, {}], [200, []], [200, 'x'], [200, { e2eeEnabled: 'false' }], [200, { e2eeEnabled: 0 }], [200, { e2eeEnabled: null }],
+    [204, { e2eeEnabled: false }], [206, { e2eeEnabled: false }], [304, { e2eeEnabled: false }], [503, { e2eeEnabled: false }], [undefined, { e2eeEnabled: false }]];
+  for (const [status, body] of unknown) assert.equal(r({ status, body }).state, 'unknown', `${status} ${JSON.stringify(body)}`);
+  assert.equal(r().state, 'unknown');
+  assert.equal((await askE2EEStatus(async () => { throw new TypeError('network'); })).reason, 'network');
+  assert.equal((await askE2EEStatus(async () => ({ status: 200, json: async () => { throw new SyntaxError('html'); } }))).reason, 'malformed');
+  assert.equal(statesNoKeys(404, { needsSetup: true }), true);
+  for (const [s, b] of [[404, null], [404, {}], [404, { needsSetup: 'true' }], [200, { needsSetup: true }], [503, { needsSetup: true }]]) assert.equal(statesNoKeys(s, b), false);
+});
+
+// ============ 3. The real provider and gate ============
+
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+const tokenFor = (userId, n) => `${b64({ alg: 'HS256' })}.${b64({ userId, n, iat: 1, exp: 4102444800 })}.sig`;
+
+// The old reading: anything but a 2xx, or a 2xx that isn't true, is "no keys".
+const OLD_RULE = `  if (status >= 200 && status < 300 && body && body.e2eeEnabled) return { state: 'keys', keyVersion: body.keyVersion ?? null };
+  return { state: 'none' };
+}`;
+
+const bundles = new Map();
+function bundle({ oldRule = false } = {}) {
+  if (!bundles.has(oldRule)) bundles.set(oldRule, (async () => {
+    const entry = `
+      import React, { useContext, useEffect, useState, act } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { AuthContext } from './src/hooks/useAPI.js';
+      import { E2EEProvider, useE2EE } from './e2ee-context.jsx';
+      import E2EEAuthenticatedApp from './src/views/E2EEAuthenticatedApp.jsx';
+      let e2ee = null; let setTok = null; let root = null; let pending = window.__pending;
+      const Probe = () => { e2ee = useE2EE(); return null; };
+      const noop = () => {};
+      const auth = { getPendingPassword: () => pending, clearPendingPassword: () => { pending = null; }, sessionExpiring: false, sessionExpired: false, reauth: async () => {} };
+      function Shell() {
+        const [token, set] = useState(window.__token); setTok = set;
+        useEffect(() => { const on = (e) => set(e.detail.token); window.addEventListener('cortex:token-refreshed', on); return () => window.removeEventListener('cortex:token-refreshed', on); }, []);
+        return React.createElement(AuthContext.Provider, { value: auth },
+          React.createElement(E2EEProvider, { token, API_URL: 'https://cortex.test/api' }, React.createElement(Probe),
+            token ? React.createElement(E2EEAuthenticatedApp, { logout: () => set(null) }) : null));
+      }
+      window.__mount = () => act(async () => { root = createRoot(document.getElementById('root')); root.render(React.createElement(Shell)); });
+      window.__unmount = () => act(async () => root.unmount());
+      window.__e2ee = () => e2ee; window.__setToken = (t) => setTok(t); window.__setPending = (p) => { pending = p; }; window.__act = act;`;
+    const out = await esbuild.build({
+      stdin: { contents: entry, resolveDir: path.join(root, 'client'), loader: 'jsx' },
+      bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic', logLevel: 'silent',
+      define: { 'process.env.NODE_ENV': '"development"', 'import.meta.env': '{}' },
+      plugins: [{ name: 'test', setup(build) {
+        build.onLoad({ filter: /MainApp\.jsx$/ }, () => ({ contents: 'export default () => <div id="app">THE APP</div>;', loader: 'jsx' }));
+        if (oldRule) build.onLoad({ filter: /e2eeStatus\.js$/ }, (a) => {
+          const src = fs.readFileSync(a.path, 'utf8');
+          const head = 'export function readE2EEStatus({ status, body } = {}) {\n';
+          const start = src.indexOf(head); const end = src.indexOf('\n}\n', start);
+          assert.ok(start > 0 && end > start, 'counterfactual "old rule" no longer matches e2eeStatus.js; update it');
+          return { contents: src.slice(0, start) + head + OLD_RULE + src.slice(end + 2), loader: 'js' };
+        });
+      } }],
+    });
+    return out.outputFiles[0].text;
+  })());
+  return bundles.get(oldRule);
+}
+
+let account = null; // one real key pair, reused: PBKDF2 is slow on purpose
+async function existing() {
+  if (!account) {
+    const c = await import('../client/crypto.js');
+    const k = await c.setupUserE2EE(PASSWORD);
+    account = { publicKey: k.publicKey, encryptedPrivateKey: k.encryptedPrivateKey, keyDerivationSalt: k.salt, keyVersion: 1 };
+  }
+  return { ...account };
+}
+
+/**
+ * A browser with the real gate. `keys`: what the account has (null: none).
+ * `fault(path, n)` may answer instead of the server: a response spec, 'network',
+ * or undefined. `oldServer`: registration overwrites.
+ */
+async function open(t, { keys = null, pending = null, fault = () => undefined, oldServer = false, oldRule = false, user = {}, refresh = null, storage = {} } = {}) {
+  const code = await bundle({ oldRule });
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: 'https://cortex.test/', runScripts: 'outside-only', pretendToBeVisual: true });
+  const { window } = dom;
+  const server = { keys, calls: [], seen: {}, registers: 0, refreshes: 0, live: tokenFor('wash', 1), fault };
+  const json = (status, body, text) => ({ ok: status >= 200 && status < 300, status, headers: new window.Headers(), clone() { return this; }, json: async () => { if (text) throw new SyntaxError('not JSON'); return body; } });
+  window.fetch = async (url, opts = {}) => {
+    const p = String(url).replace('https://cortex.test/api', '').split('?')[0];
+    const bearer = opts.headers?.Authorization?.slice(7);
+    server.seen[p] = (server.seen[p] || 0) + 1;
+    server.calls.push(`${opts.method || 'GET'} ${p}`);
+    await sleep(1);
+    const f = server.fault(p, server.seen[p], opts.method || 'GET');
+    if (f === 'network') throw new window.TypeError('Failed to fetch');
+    if (f && f !== 'store-then-lose') return json(f.status, f.body, f.text);
+    if (p === '/auth/token/refresh') { server.refreshes++; if (!refresh) return json(401, { code: 'REFRESH_INVALID' }); server.live = refresh; return json(200, { token: refresh, refreshToken: 'r2' }); }
+    if (p === '/auth/token/confirm') return json(200, {});
+    if (bearer !== server.live) return json(401, { error: 'Token expired', code: 'TOKEN_EXPIRED' });
+    if (p === '/e2ee/status') return json(200, { e2eeEnabled: !!server.keys, keyVersion: server.keys?.keyVersion ?? null, userId: 'wash', nodeName: null });
+    if (p === '/e2ee/keys/me') return server.keys ? json(200, server.keys) : json(404, { error: 'No encryption keys found', needsSetup: true });
+    if (p === '/e2ee/keys/register') {
+      server.registers++;
+      if (server.keys && !oldServer) return json(409, { error: 'This account already has encryption keys, and they were not changed. Reload the app, then unlock.', code: 'KEYS_EXIST' });
+      const b = JSON.parse(opts.body);
+      server.keys = { publicKey: b.publicKey, encryptedPrivateKey: b.encryptedPrivateKey, keyDerivationSalt: b.salt, keyVersion: (server.keys?.keyVersion || 0) + 1 };
+      if (f === 'store-then-lose') throw new window.TypeError('Failed to fetch');
+      return json(200, { success: true, keyVersion: server.keys.keyVersion });
+    }
+    if (p === '/e2ee/keys/reset') { server.keys = null; return json(200, { success: true }); }
+    if (p === '/e2ee/recovery/setup') return json(200, { success: true });
+    return json(404, {});
+  };
+  Object.defineProperty(window, 'crypto', { value: webcrypto, configurable: true });
+  Object.assign(window, { TextEncoder, TextDecoder, IS_REACT_ACT_ENVIRONMENT: true, setImmediate, clearImmediate, AbortSignal,
+    MessageChannel: class { constructor() { const a = { onmessage: null, close() {} }, b = { onmessage: null, close() {} }; a.postMessage = d => setImmediate(() => b.onmessage?.({ data: d })); b.postMessage = d => setImmediate(() => a.onmessage?.({ data: d })); this.port1 = a; this.port2 = b; } } });
+  for (const m of ['error', 'warn', 'log']) window.console[m] = () => {};
+  window.__token = storage.token || server.live; window.__pending = pending;
+  window.localStorage.setItem('farhold_token', window.__token);
+  window.localStorage.setItem('farhold_user', JSON.stringify({ id: 'wash', ...user }));
+  if (refresh) window.localStorage.setItem('farhold_refresh', 'r1');
+  for (const [k, v] of Object.entries(storage.local || {})) window.localStorage.setItem(k, v);
+  window.eval(code);
+  await window.__mount();
+  const text = () => window.document.body.textContent;
+  const settle = async (ms = 60) => window.__act(async () => { await sleep(ms); });
+  const until = async (re, ms = 15000) => { const end = Date.now() + ms; while (!re.test(text())) { assert.ok(Date.now() < end, `waited for ${re}; screen: ${text().slice(0, 300)}; calls: ${server.calls.join(', ')}`); await settle(30); } };
+  const press = async (re) => { const b = [...window.document.querySelectorAll('button')].find(x => re.test(x.textContent)); assert.ok(b, `no button ${re}: ${text().slice(0, 200)}`); await window.__act(async () => { b.click(); }); };
+  const enter = async (value) => window.__act(async () => {
+    const e = window.document.querySelector('input[type=password]');
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(e, value);
+    e.dispatchEvent(new window.Event('input', { bubbles: true }));
+    await sleep(5);
+    e.form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  });
+  const close = async () => { try { await window.__unmount(); } catch { /* already */ } window.close(); };
+  t.after(close);
+  return { window, server, text, settle, until, press, enter, close, e2ee: () => window.__e2ee() };
+}
+
+const APP = /THE APP/, UNLOCK = /Unlock Encryption/, SETUP = /Enable End-to-End Encryption/, PROBLEM = /Couldn't Check Your Encryption/, RESET = /Reset Encryption Keys/;
+
+const BAD = {
+  '503 (session check unavailable)': { status: 503, body: { code: 'SESSION_CHECK_UNAVAILABLE' } },
+  '500': { status: 500, body: { error: 'x' } },
+  '502 page from a proxy': { status: 502, text: true },
+  '429': { status: 429, body: { error: 'Too many' } },
+  '404': { status: 404, body: {} },
+  '401, not recoverable': { status: 401, body: { error: 'Invalid token' } },
+  'no answer': 'network',
+  '200 that is not JSON': { status: 200, text: true },
+  '200 {}': { status: 200, body: {} },
+  '200 "false"': { status: 200, body: { e2eeEnabled: 'false' } },
+  '503 that says false': { status: 503, body: { e2eeEnabled: false } },
+};
+
+for (const [label, answer] of Object.entries(BAD)) {
+  test(`gate: existing person, the check answers ${label}: nothing is made, then they get in`, { timeout: 60000 }, async (t) => {
+    const keys = await existing();
+    for (const pending of [PASSWORD, null]) {
+      let broken = true;
+      const g = await open(t, { keys, pending, fault: (p) => (broken && p === '/e2ee/status' ? answer : undefined) });
+      await g.until(PROBLEM);
+      await g.settle(100);
+      assert.doesNotMatch(g.text(), SETUP); assert.doesNotMatch(g.text(), RESET); assert.doesNotMatch(g.text(), APP);
+      broken = false;
+      await g.press(/Try Again/);
+      if (pending) await g.until(APP);
+      else { await g.until(UNLOCK); await g.enter(PASSWORD); await g.until(APP); }
+      assert.equal(g.server.registers, 0);
+      assert.deepEqual(g.server.keys, keys);
+      await g.close();
+    }
+  });
+}
+
+test('gate counterfactual: the old rule with the old server replaces the keys, with no screen', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  const g = await open(t, { keys, pending: PASSWORD, oldRule: true, oldServer: true, fault: (p, n) => (p === '/e2ee/status' && n === 1 ? BAD['503 (session check unavailable)'] : undefined) });
+  await g.until(APP);
+  assert.equal(g.server.keys.keyVersion, 2);
+  assert.notEqual(g.server.keys.publicKey, keys.publicKey);
+});
+
+test('gate: an older client against the corrected server keeps the keys, and a reload unlocks', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  for (const pending of [PASSWORD, null]) {
+    const fault = (p, n) => (p === '/e2ee/status' && n === 1 ? BAD['503 (session check unavailable)'] : undefined);
+    const g = await open(t, { keys, pending, oldRule: true, fault });
+    if (!pending) { await g.until(SETUP); await g.enter(PASSWORD); }
+    const end = Date.now() + 15000;
+    while (!g.server.registers) { assert.ok(Date.now() < end, 'the old rule never tried to register'); await g.settle(30); }
+    await g.settle(200);
+    assert.deepEqual(g.server.keys, keys);
+    await g.close();
+    const again = await open(t, { keys: g.server.keys, oldRule: true });
+    await again.until(UNLOCK); await again.enter(PASSWORD); await again.until(APP);
+    await again.close();
+  }
+});
+
+test('gate: it keeps asking by itself, and never makes anything meanwhile', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  const g = await open(t, { keys, fault: (p, n) => (p === '/e2ee/status' && n <= 2 ? 'network' : undefined) });
+  await g.until(PROBLEM);
+  await g.until(UNLOCK, 15000);
+  assert.equal(g.server.registers, 0);
+});
+
+test('gate: opening with encryption locked opens the app and makes nothing', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  const g = await open(t, { keys, fault: (p) => (p === '/e2ee/status' ? 'network' : undefined) });
+  await g.until(PROBLEM); await g.press(/Open With Encryption Locked/); await g.until(APP);
+  assert.equal(g.e2ee().isUnlocked, false);
+  assert.equal(g.server.registers, 0);
+});
+
+test('gate: someone back after the access token expired is asked to unlock, after one refresh', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  const g = await open(t, { keys, refresh: tokenFor('wash', 2), storage: { token: tokenFor('wash', 0) } });
+  await g.until(UNLOCK);
+  await g.enter(PASSWORD); await g.until(APP);
+  assert.equal(g.server.refreshes, 1);
+  assert.equal(g.server.registers, 0);
+});
+
+test('gate: what is known stands when a later check fails', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  let broken = false;
+  const g = await open(t, { keys, fault: (p) => (broken && p === '/e2ee/status' ? 'network' : undefined) });
+  await g.until(UNLOCK);
+  broken = true;
+  await g.window.__act(async () => { await g.e2ee().checkE2EEStatus(); });
+  assert.match(g.text(), UNLOCK);
+  await g.enter(PASSWORD); await g.until(APP);
+  await g.window.__act(async () => { await g.e2ee().checkE2EEStatus(); });
+  assert.match(g.text(), APP);
+});
+
+test('gate: the setup screen closes when the account turns out to have keys', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  // Told "none" once, then the truth: by a later check, or by trying.
+  const none = { status: 200, body: { e2eeEnabled: false } };
+  const a = await open(t, { keys, fault: (p, n) => (p === '/e2ee/status' && n === 1 ? none : undefined) });
+  await a.until(SETUP);
+  await a.window.__act(async () => { await a.e2ee().checkE2EEStatus(); });
+  await a.until(UNLOCK);
+  await a.close();
+  const b = await open(t, { keys, fault: (p, n) => (p === '/e2ee/status' && n === 1 ? none : undefined) });
+  await b.until(SETUP); await b.enter(PASSWORD); await b.until(UNLOCK);
+  assert.deepEqual(b.server.keys, keys);
+  // With the password still there from signing in, it goes on to unlock.
+  const c = await open(t, { keys, pending: PASSWORD, fault: (p, n) => (p === '/e2ee/status' && n === 1 ? none : undefined) });
+  await c.until(APP);
+  assert.deepEqual(c.server.keys, keys);
+  assert.equal(c.e2ee().isUnlocked, true);
+});
+
+test('gate: an answer about the person before is not used for the person now', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  let release; const held = new Promise(r => { release = r; });
+  const g = await open(t, { keys });
+  await g.until(UNLOCK);
+  const real = g.window.fetch;
+  g.window.fetch = async (url, o) => {
+    if (String(url).endsWith('/e2ee/status') && o.headers.Authorization.includes(tokenFor('newcomer', 1))) { await held; return { ok: true, status: 200, clone() { return this; }, json: async () => ({ e2eeEnabled: false }) }; }
+    return real(url, o);
+  };
+  await g.window.__act(async () => { g.window.__setPending(PASSWORD); g.window.__setToken(tokenFor('newcomer', 1)); await sleep(20); });
+  await g.window.__act(async () => { g.window.__setToken(g.server.live); });
+  // The newer answer is in before the older one arrives.
+  while (g.server.seen['/e2ee/status'] < 2) await g.settle(20);
+  await g.settle(300);
+  release();
+  await g.settle(1500); // long enough to have made keys with the password at hand
+  assert.doesNotMatch(g.text(), SETUP);
+  assert.equal(g.server.registers, 0);
+  await g.enter(PASSWORD); await g.until(APP);
+  assert.deepEqual(g.server.keys, keys);
+});
+
+test('request: an expired request is not repeated as somebody else', { timeout: 60000 }, async (t) => {
+  const g = await open(t, { keys: await existing(), refresh: tokenFor('mal', 1), storage: { token: tokenFor('wash', 0) } });
+  await g.until(PROBLEM);
+  assert.equal(g.server.calls.filter(c => c === 'GET /e2ee/status').length >= 1, true);
+  assert.equal(g.server.registers, 0);
+});
+
+test('gate: a new account is set up, once, with and without the password at hand', { timeout: 60000 }, async (t) => {
+  const a = await open(t, { pending: PASSWORD });
+  await a.until(APP);
+  assert.equal(a.server.registers, 1);
+  assert.equal(a.e2ee().isUnlocked, true);
+  await a.close();
+  for (const user of [{}, { isCrossPort: true }]) {
+    const b = await open(t, { user });
+    await b.until(SETUP);
+    if (user.isCrossPort) {
+      await b.window.__act(async () => {
+        for (const e of b.window.document.querySelectorAll('input[type=password]')) { Object.getOwnPropertyDescriptor(b.window.HTMLInputElement.prototype, 'value').set.call(e, PASSWORD); e.dispatchEvent(new b.window.Event('input', { bubbles: true })); await sleep(5); }
+      });
+    }
+    await b.enter(PASSWORD);
+    // The account has keys from here on; the recovery key must stay on screen.
+    await b.until(/Save Your Recovery Key/);
+    await b.window.__act(async () => { await b.e2ee().checkE2EEStatus(); });
+    assert.match(b.text(), /Save Your Recovery Key/);
+    assert.equal(b.server.registers, 1);
+    await b.close();
+  }
+});
+
+test('gate: a check that lands while keys are being made does not take the recovery key off the screen', { timeout: 60000 }, async (t) => {
+  const g = await open(t, {});
+  await g.until(SETUP);
+  let release; const held = new Promise(r => { release = r; });
+  const real = g.window.fetch;
+  g.window.fetch = async (url, o) => { if (String(url).endsWith('/recovery/setup')) await held; return real(url, o); };
+  await g.enter(PASSWORD);
+  const end = Date.now() + 15000;
+  while (!g.server.keys) { assert.ok(Date.now() < end); await g.settle(30); }
+  await g.window.__act(async () => { await g.e2ee().checkE2EEStatus(); }); // "there are keys": the ones just made
+  release();
+  await g.until(/Save Your Recovery Key/);
+  assert.equal(g.server.registers, 1);
+});
+
+test('gate: a new account whose registration was kept but not answered is unlocked, not made again', { timeout: 60000 }, async (t) => {
+  const g = await open(t, { pending: PASSWORD, fault: (p, n) => (p === '/e2ee/keys/register' && n === 1 ? 'store-then-lose' : undefined) });
+  await g.until(SETUP);
+  const kept = { ...g.server.keys };
+  await g.enter(PASSWORD); await g.until(UNLOCK);
+  await g.enter(PASSWORD); await g.until(APP);
+  assert.deepEqual(g.server.keys, kept);
+});
+
+test('gate: keys that could not be fetched are not a wrong password', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  for (const answer of [{ status: 503, body: {} }, 'network', { status: 200, text: true }, { status: 200, body: {} }]) {
+    const g = await open(t, { keys, pending: PASSWORD, fault: (p, n) => (p === '/e2ee/keys/me' && n === 1 ? answer : undefined) });
+    await g.until(UNLOCK);
+    assert.doesNotMatch(g.text(), RESET);
+    assert.match(g.text(), /couldn't be fetched just now/);
+    await g.enter(PASSWORD); await g.until(APP);
+    await g.close();
+  }
+  const wrong = await open(t, { keys, pending: 'Not-the-password1' });
+  await wrong.until(RESET);
+  assert.deepEqual(wrong.server.keys, keys, 'and only offered');
+});
+
+test('gate: a remembered key survives a 404 that is not the server\'s, and not one that is', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  const first = await open(t, { keys });
+  await first.until(UNLOCK); await first.enter(PASSWORD); await first.until(APP); await first.settle(100);
+  const local = Object.fromEntries(Object.keys(first.window.localStorage).filter(k => k.startsWith('farhold_e2ee')).map(k => [k, first.window.localStorage.getItem(k)]));
+  assert.ok(Object.keys(local).length >= 4, 'precondition: remembered');
+  await first.close();
+  const kept = await open(t, { keys, storage: { local }, fault: (p, n) => (p === '/e2ee/keys/me' && n === 1 ? { status: 404, body: { error: 'nginx' } } : undefined) });
+  await kept.until(APP);
+  assert.ok(kept.window.localStorage.getItem('farhold_e2ee_persistent_key'));
+  await kept.close();
+  const gone = await open(t, { keys: null, storage: { local } });
+  await gone.until(SETUP);
+  assert.equal(gone.window.localStorage.getItem('farhold_e2ee_persistent_key'), null);
+});
