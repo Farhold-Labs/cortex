@@ -282,6 +282,8 @@ Found in the 2.179.2 QA checks.
 Someone checking that a lost device is out could think it failed.
 
 - **Server side is prompt:** the server ends the sessions and closes those devices' sockets straight away (`disconnectRevokedSessions()`), with `auth_error` / `SESSION_REVOKED`.
+- **Checked while the screen still looked signed in** (QA, 2026-12-05, both paths): at 0.5, 3, 8 and 15 seconds the revoked access token got 401 on the API, the refresh token got 401 `SESSION_REVOKED`, and a new socket with the token was refused (close 1008). The server closed the page's own socket at once, and nothing sent to the wave reached it afterwards. So the delay is only on screen.
+- **Accepted** with 2.179.2 QA (owner, 2026-12-05) as a known limitation.
 - **Likely cause:** the app doesn't sign out on that socket message or the close. It notices only on a later request or reconnect.
 - **Wanted:** on `SESSION_REVOKED` (socket message, close 1008 with that reason, or any API 401 saying so), clear the session and show the sign-in page at once, on every screen, including "Encryption Locked". Find what a ban does that these paths don't.
 - **Check:** two browsers, timing from the confirm to the sign-in page; and that a dropped connection alone signs no one out.
@@ -297,6 +299,8 @@ Found in the 2.179.2 QA checks, and the same in 2.179.0. In a wave shared betwee
 - **Wanted:** a copy sends its author's edit or delete to the wave's server, which checks the author's server and that the ping is theirs, applies it, and relays it to the other copies, as for new pings. Encrypted waves carry the sealed text as edits from the origin do.
 - **Care:** a server may only edit or delete pings by its own people. Versions must keep the latest edit winning everywhere. A delete must also delete the files it would remove at the origin.
 - **Meanwhile:** the app could say that editing or deleting here doesn't reach other servers yet.
+- **Belongs with** audit remediation Batch 3, federation delivery integrity (`docs/audits/claude/independent-review/02-REMEDIATION-PROPOSAL.md`; CORTEX-FED-001 and CORTEX-FED-002 in `05-REMEDIATION-LEDGER.md`, both open). Build it on that batch's queue, retry and deduplication rather than beside them.
+- **Accepted** with 2.179.2 QA (owner, 2026-12-05) as an existing limitation.
 
 ---
 
