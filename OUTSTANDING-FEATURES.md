@@ -1,13 +1,19 @@
 # Cortex - Outstanding Features & Future Roadmap
 
-**Last Updated:** October 2026
-**Current Version:** v2.155.0
+**Last Updated:** 4 December 2026
+**Current Version:** v2.179.0
 
 This document tracks planned but not-yet-implemented features. For completed features, see [CHANGELOG.md](CHANGELOG.md).
 
+> **Update, 4 December 2026: the pause is replaced by scoped development.** The audit carries on beside it, and each item still needs the owner's approval before it starts. Order: **(P0)** people getting in and back in, then release readiness; **(P1)** post-quantum cryptography and the remaining audit batches. The plan is `docs/audits/claude/independent-review/22-PRIORITY-DEVELOPMENT-PLAN.md`.
+>
+> *The earlier note, kept for the record:*
+>
+> **Coding is paused (2 December 2026)** until an independent audit has completed. Nothing below is in progress. This page records the roadmap as it stood when work stopped, so it can be picked up afterwards.
+
 ---
 
-## Completed Features (v1.5.0 - v2.156.0)
+## Completed Features (v1.5.0 - v2.179.0)
 
 | Feature | Version |
 |---------|---------|
@@ -185,6 +191,32 @@ This document tracks planned but not-yet-implemented features. For completed fea
 | Older Copies Get the History They Missed | v2.155.2 |
 | Watch Parties Work End to End (Start From a Jellyfin Card, Follow the Host, End) | v2.155.3 |
 | Plex Watch Parties (Direct Play and Transcoded HLS) | v2.156.0 |
+| Jellyfin and Plex Access Tokens Encrypted at Rest [SECURITY] | v2.156.1 |
+| Plex Sign-In Picks an Address Cortex Can Reach | v2.156.2 |
+| Two People Can Play the Same Plex Video at Once | v2.156.3 |
+| Watch Parties Shrink to a Corner Window; System Picture-in-Picture Frees the Screen | v2.157.0–v2.157.1 |
+| Tabletop Games, Phase 1: Tables and Dice the Server Rolls | v2.158.0 |
+| Tabletop Games, Phase 2: Character Sheets (encrypted in encrypted waves) | v2.159.0 |
+| Tabletop Games, Phase 3: The GM's Tools (encounters, initiative, stat blocks, notes); D&D 5e 2014 Rules | v2.160.0 |
+| Tabletop Games, Phase 6: The Rules Reference (SRD 5.1 and 5.2) | v2.161.0 |
+| GM-Only Documents Sealed to the GMs' Own Keys [SECURITY] | v2.162.0 |
+| Fill a Character Sheet From the SRD | v2.163.0 |
+| Ability Score Improvements, Feats and Multiclassing | v2.164.0 |
+| Armour Class From Equipment; Rolling Ability Scores | v2.165.0 |
+| Tabletop Games, Phase 5: Maps (tokens, fog drawn by the GM) | v2.166.0 |
+| Maps Follow the Encounter; Measuring Tool | v2.167.0 |
+| More Room for the Conversation on a Phone | v2.168.0–v2.168.1 |
+| The Table in One Panel; GMs Give Sheets to Players | v2.169.0 |
+| The Map and Your Sheet Together | v2.170.0 |
+| The Order of Attack on the Map | v2.171.0 |
+| Targeting in Encounters (hit or miss worked out on the GM's device) | v2.172.0 |
+| Initiative for a New Encounter, Targeting Any Token, Rewards and Loot | v2.173.0 |
+| The GM Brings Everyone to the Map | v2.174.0 |
+| Damage Straight to the Target | v2.175.0 |
+| SRD Monsters Into the GM's Library, Several at Once | v2.176.0 |
+| Saving Throws for Spells and Monsters' Effects | v2.177.0 |
+| Resistances, Vulnerabilities and Immunities | v2.178.0 |
+| Conditions From a Failed Save, Advantage on Saves, Casting at a Higher Slot | v2.179.0 |
 
 ---
 
@@ -195,6 +227,95 @@ This document tracks planned but not-yet-implemented features. For completed fea
 - **Broadcasts from OBS / RTMP** (LiveKit Ingress), for streaming from a camera rig rather than a phone.
 - **A persistent floating video player** that survives navigating away from a wave. Browser picture-in-picture dies when the embed unmounts.
 - **iOS app on the App Store.** Needs a Mac, Xcode and an Apple Developer account.
+- **iPhone ringing for direct calls** (`docs/direct-calls/`, phase 3). Phases 1 and 2 are built (v2.145.0, v2.146.0: ringing in the app and by push, and the Android lock-screen ring). The iPhone needs CallKit and VoIP push, so it waits for the iOS app.
+- **Google Play release (parked 2026-11-30).** Legal drafts (Terms, Privacy Policy, Child Safety Standards and a Play checklist) are in PR #1220, **not to be merged until an attorney has reviewed them** and the placeholders are filled. Decided: Farhold Labs LLC is the legal party, Pennsylvania law, 13 and over. No Play developer account yet. Code still to build: per-instance legal pages (`/terms`, `/privacy`, `/child-safety`), a signup clickwrap that records the version accepted, a public `/delete-account` page (Play requires it), and removing the Android media permissions the app doesn't use.
+
+### New user cleanup (asked 2026-12-03)
+**Complexity:** Medium. Waits for the end of the coding pause.
+
+What a new person meets between signing up and their first wave.
+
+- **Password requirements can't be read.** They are the placeholder of the first password field, where they are cut off, and they vanish on the first keystroke (`LoginScreen.jsx`). Show them as text under the field, ticked off as they are met, on phones too. Check the other places a password is chosen (reset, change).
+- **The fingerprint screen asks for a recovery key nobody was given.** Sign-up makes a recovery key and never shows it (the automatic setup in `E2EEAuthenticatedApp.jsx`). `IdentityPrompt` then asks for that key to make the fingerprint, so a new person is stuck unless they pick the option for not having one.
+  - **Wanted:** sign-up makes the recovery key **and** the fingerprint by itself, shows both once, with copy and download, and goes on when the person says they saved the key. No key is ever asked for at this point.
+  - **How:** the manual setup already makes both together (`setupE2EE(…, { identity: true })`) and shows the key. The automatic one should do the same.
+  - **Keep:** the recovery key stays on the device and is never sent to the server or kept in plain text; only the recovery key wraps the identity, never the password (`docs/federated-e2ee/02-identity-keys.md`). Closing the app before saving the key must not leave someone without one: offer a new key next time.
+  - **People already affected:** anyone who signed up this way and has no fingerprint should be offered a new recovery key first, with "I have my recovery key" as the second choice.
+- **To consider: somewhere to start.** A default Community or wave that every new person lands in, explaining what Cortex is and how to use it (waves, pings, threads, encryption and the recovery key, notifications, finding people).
+  - To decide: a Community or a single announcement wave; whether each server's admin chooses and edits it (likely, and using that server's own words for waves and pings); whether people can leave it; whether existing accounts get it. Being added without asking would be an exception to invitations (`addOrInviteToWave()`).
+
+---
+
+### Returning users: encryption and blank screens (reported 2026-12-04)
+**Complexity:** Low for the first part, Medium for the rest. The first part comes before anything else here.
+
+Reported: someone who joined long ago opens the app to a blank screen, reloads, is asked for their password, and is told it failed and to make new keys by hand. Later a wrong password is called wrong, and the right one works.
+
+- **CORTEX-SEC-012: existing encryption keys need better protection when the app can't tell whether someone has any.** It explains part of what was reported. Being corrected first, as batch A; details follow when the correction is in production.
+- **A failed automatic unlock offers to wipe the keys.** After signing in, any failure, a dropped connection included, is shown as a password mismatch whose main button is Reset Encryption Keys (`E2EEMismatchScreen`). It should tell a wrong password from a failed request, offer to try again, and offer the recovery key before a reset.
+- **The blank screen: cause not found yet.** A likely way to get one: nothing catches a fault in the app's outermost screens (`ChunkBoundary` handles only missing files and passes everything else on), so the page goes empty. The "still connecting" help can't appear by then, because it belongs to the loading screen.
+  - **Wanted:** a boundary around the whole app with RELOAD and RESET APP CACHE (which keeps the login), and a way to learn what the fault was.
+  - **Needed to find the cause:** which app and version, how long it had been closed, and whether the page was empty or showed the loading screen.
+
+---
+
+### Text too dim on a Mac (reported 2026-12-04)
+**Complexity:** Low to Medium. To look into.
+
+Reported: in Chrome on a Mac, text in every theme is almost too dim to read, even at full screen brightness. Still to compare on Linux.
+
+- **Likely cause, not yet confirmed on a Mac:** `client/index.html` sets `-webkit-font-smoothing: antialiased` on everything (since 2025-12). It works only on macOS, where it draws text thinner and so fainter. That would explain why every theme is affected, and only there. The thin default font, Courier New, makes it worse.
+- **Also true everywhere:** the dimmest text colour (`--text-muted`) is below the 4.5:1 contrast WCAG asks for in 12 of the 16 themes, and as low as 2.9:1. Secondary and dim text pass. This overlaps the accessibility item below.
+- **To try first:** remove the smoothing rule and compare on the same Mac. Then raise the dimmest colours theme by theme, and check the default font's weight.
+- **Needs:** a person with a Mac to compare before and after. Headless tests on Linux can't show it.
+
+---
+
+### Ended sessions: the screen is slow to notice (found 2026-12-05)
+**Complexity:** Low to Medium. Not a security gap: access ends at once.
+
+Found in the 2.179.2 QA checks.
+- **"Log out all other devices":** the other browser's requests are refused within about 3 seconds. Its screen, though, still looks signed in for 15 to 20 seconds, and once for more than 20, before it shows the sign-in page.
+- **A staff password reset:** the person's requests are refused within 2 seconds. Their open screen didn't show the sign-in page within 25 seconds, and the "Encryption Locked" screen didn't within 52.
+- **A ban** signs the screen out within 2 seconds, so the gap is in the other paths.
+
+Someone checking that a lost device is out could think it failed.
+
+- **Server side is prompt:** the server ends the sessions and closes those devices' sockets straight away (`disconnectRevokedSessions()`), with `auth_error` / `SESSION_REVOKED`.
+- **Checked while the screen still looked signed in** (QA, 2026-12-05, both paths): at 0.5, 3, 8 and 15 seconds the revoked access token got 401 on the API, the refresh token got 401 `SESSION_REVOKED`, and a new socket with the token was refused (close 1008). The server closed the page's own socket at once, and nothing sent to the wave reached it afterwards. So the delay is only on screen.
+- **Accepted** with 2.179.2 QA (owner, 2026-12-05) as a known limitation.
+- **Likely cause:** the app doesn't sign out on that socket message or the close. It notices only on a later request or reconnect.
+- **Wanted:** on `SESSION_REVOKED` (socket message, close 1008 with that reason, or any API 401 saying so), clear the session and show the sign-in page at once, on every screen, including "Encryption Locked". Find what a ban does that these paths don't.
+- **Check:** two browsers, timing from the confirm to the sign-in page; and that a dropped connection alone signs no one out.
+
+---
+
+### Federation: edits and deletes made on another server's copy stay there (found 2026-12-05)
+**Complexity:** Medium. A design gap, not a regression.
+
+Found in the 2.179.2 QA checks, and the same in 2.179.0. In a wave shared between servers, a ping edited or deleted on the wave's own server reaches every copy. One edited or deleted by its author on another server changes only that server's copy. The other servers keep the old text, or a ping the author deleted.
+
+- **Why:** edits and deletes are sent only from the wave's own server (`federationState === 'origin'` in the edit and delete routes). New pings from a copy already go to the origin, which relays them (`new_ping sent to origin`), but nothing does the same for edits or deletes.
+- **Wanted:** a copy sends its author's edit or delete to the wave's server, which checks the author's server and that the ping is theirs, applies it, and relays it to the other copies, as for new pings. Encrypted waves carry the sealed text as edits from the origin do.
+- **Care:** a server may only edit or delete pings by its own people. Versions must keep the latest edit winning everywhere. A delete must also delete the files it would remove at the origin.
+- **Meanwhile:** the app could say that editing or deleting here doesn't reach other servers yet.
+- **Belongs with** audit remediation Batch 3, federation delivery integrity (`docs/audits/claude/independent-review/02-REMEDIATION-PROPOSAL.md`; CORTEX-FED-001 and CORTEX-FED-002 in `05-REMEDIATION-LEDGER.md`, both open). Build it on that batch's queue, retry and deduplication rather than beside them.
+- **Accepted** with 2.179.2 QA (owner, 2026-12-05) as an existing limitation.
+
+---
+
+### Post-quantum cryptography and changeable algorithms (initiative, 2026-12-04)
+**Complexity:** High, in phases. Assessment only for now; each phase needs separate approval.
+
+Encrypted waves are safe against today's attackers. Someone who copies the data now could read it later if a large quantum computer is ever built, because each wave's key is handed out with ECDH P-384. The preliminary assessment is in `docs/audits/pqc/`: inventory, risks, readiness, phases and the decisions needed. It awaits independent review.
+
+- **Phase 1, changeable algorithms:** name them in every record, refuse unknown formats, raise size limits, let servers and devices say what they can do. No new cryptography.
+- **Phase 2:** hybrid key exchange in TLS at each server's proxy.
+- **Phase 3:** hybrid wrapping of wave keys, with old messages still readable.
+- **Phases 4 to 6:** signatures between servers, identities, and retiring the old ways.
+- **Waits for:** the returning-user and sign-up corrections, and audit batch 3 (federation reliability).
+
+---
 
 ### 1. Export Wave as PDF/HTML
 **Complexity:** Medium
@@ -238,9 +359,21 @@ Enhanced search with advanced filters and boolean operators.
 - Relay Servers: Message delivery through intermediaries
 
 ### TTRPG (Table Top Role Playing Games)
-Full-featured TTRPG support for running campaigns directly in Cortex.
+Full-featured TTRPG support for running campaigns directly in Cortex. An opt-in instance feature (**Tabletop games**), off until an admin turns it on.
 
-**Design: `docs/ttrpg/README.md` (decided 2026-11-25). Phase 1, tables and dice, built in v2.158.0; phase 2, character sheets, in v2.159.0; phase 3, the GM's tools, and the 2014 rules in v2.160.0; phase 6, the rules reference, in v2.161.0; phase 5, maps, in v2.166.0.** D&D 5e first, any system eventually. Dice, then sheets, then GM tools, then cross-server tables, then maps. The server rolls; rolls are visible to it even in encrypted campaigns, everything else stays encrypted. The list below is the original wish list; the design doc supersedes it.
+**Design: `docs/ttrpg/README.md` (decided 2026-11-25).** D&D 5e (2024 and 2014) first, any system eventually. The server rolls; rolls are visible to it even in encrypted campaigns, and everything else stays encrypted.
+
+**Built (v2.158.0–v2.179.0):** phase 1 tables and dice; phase 2 character sheets; phase 3 the GM's tools; phase 5 maps; phase 6 the rules reference; then fill from the SRD, feats and multiclassing, AC from equipment, one table panel, turn order and targeting on the map, rewards and loot, bringing everyone to the map, damage applied to the target, SRD monsters, saving throws, damage resistances, conditions from failed saves, advantage on saves and casting at higher slots.
+
+**Still to build, roughly in the order discussed:**
+- **Spell areas on the map:** place a sphere, cone, line or cube and target the tokens inside it.
+- **More of the rules for saves:** Legendary Resistance (today the GM just doesn't press Apply), saves repeated at the end of each turn, concentration checks, and conditions that last a set time.
+- **Phase 4: tables across servers.** A player on another server joins a table: the wave's own server rolls and signs the result, and copies accept only its rolls (the same pattern as keys for encrypted waves). Until then such tables are refused (`TTRPG_LOCAL_ONLY`).
+- **Walls and self-clearing fog (asked 2026-12-01, low priority):** the GM marks walls and doors, and fog clears from each token's line of sight and how far it can see. Real secrecy would mean the server sends players only what's revealed; today fog is drawn on players' devices.
+- **Live follow of the GM's view** (today the GM brings everyone once), loot on map tokens, a character builder and homebrew content.
+- **Other systems:** exploding dice (`1d6!`), Fate dice (`4dF`), and rules for other open games.
+
+The list below is the original wish list, kept for the record; the design doc supersedes it.
 
 **Dice Rolling:**
 - Inline dice notation (e.g., `/roll 2d20+5`, `/roll 4d6kh3`)
@@ -274,10 +407,30 @@ Full-featured TTRPG support for running campaigns directly in Cortex.
 
 | Feature | Priority | Complexity | User Impact |
 |---------|----------|------------|-------------|
+| Returning users: key safety (CORTEX-SEC-012) | **Highest, in progress** | Low | High |
+| Returning users: blank screen, unlock failures | High (after the audit) | Medium | High |
+| New user cleanup: password hints, recovery key and fingerprint at sign-up | High (after the audit) | Medium | High |
+| Text too dim on a Mac; dimmest colours below WCAG contrast | High | Low to Medium | High |
+| Post-quantum cryptography, phase 1 (changeable algorithms) | P1, after approval | Medium | Low now, high later |
+| Post-quantum cryptography, phases 2 to 6 | P1, after approval | High | Low now, high later |
+| New user cleanup: a starting Community or wave | To consider | Medium | High |
 | Export Wave | Low | Medium | Low |
 | Advanced Search | Low | Medium | Medium |
 | OAuth Provider | Low | Medium | Medium |
-| TTRPG System | Next | Very High | High |
+| TTRPG: spell areas, more save rules | Next (after the audit) | Medium | High |
+| TTRPG: tables across servers (phase 4) | Medium | High | Medium |
+| TTRPG: walls and self-clearing fog | Low | High | Medium |
+| Google Play release | Parked (attorney review) | Medium | High |
+| Accessibility follow-ups | Medium | Medium | High |
+
+---
+
+## Housekeeping and Operations
+
+- **Copy PMP's renewed TLS certificate to the standby before 2027-01-02** (`docs/HIGH-AVAILABILITY.md`). The standby is rebuilt and kept on every release with its apps stopped.
+- **Accessibility (WCAG 2.1 AA).** From the 2026-08-04 assessment, after the v2.62.0 first batch; recheck each before starting: labels on the remaining icon-only buttons, menu semantics and arrow keys for the custom dropdowns, contrast of the default theme, cues that aren't colour alone, keyboard focus for clickable non-buttons, real labels on placeholder-only inputs, then a full axe and screen-reader pass.
+- **Desktop auto-update (dormant):** before turning it on, give electron-builder an `artifactName` without spaces; GitHub renames `Cortex-Setup-X.exe` uploads and `latest.yml` would point at the wrong name.
+- **Dependency audit:** the gate's exception list is empty (since v2.179.0). tar's advisories are fixed only in tar 8, which the Capacitor CLI, node-gyp and electron-builder don't use yet; they're build tools in `devDependencies`, so the production audit doesn't see them. Revisit when they move to tar 8.
 
 ---
 
