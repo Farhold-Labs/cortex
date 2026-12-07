@@ -577,6 +577,17 @@ async function assertStoredIsShown(g, key) {
   assert.equal(g.server.identityWrites, 1, 'made once');
 }
 
+/** A failed save offers only TRY AGAIN, never a way into the app (no CONTINUE, no LATER: Codex review of e1639e3), and stays put. */
+async function assertStaysInSetup(g, key) {
+  const buttons = () => [...g.window.document.querySelectorAll('button')].map(b => b.textContent.trim());
+  for (let i = 0; i < 10; i++) await g.settle(100);
+  assert.deepEqual(buttons().filter(b => !/^(COPY|DOWNLOAD|I'VE SAVED IT|TRY AGAIN)$/.test(b)), [], 'no exit from a failed save');
+  assert.ok(buttons().includes('TRY AGAIN'));
+  assert.match(g.text(), SIGNUP); assert.doesNotMatch(g.text(), APP);
+  assert.doesNotMatch(g.text(), /YOUR FINGERPRINT|CONTINUE|LATER|…/);
+  assert.equal(shownKey(g.window), key, 'the same key stays on screen');
+}
+
 test('sign-up: a failed identity read before the tap keeps the key on screen and saves nothing (Codex blocker 1)', { timeout: 60000 }, async (t) => {
   const g = await open(t, { pending: PASSWORD, fault: (p, n, m) => (p === '/e2ee/identity' && m === 'GET' ? BAD['500'] : undefined) });
   await g.until(SIGNUP);
@@ -601,7 +612,7 @@ test('sign-up: saved, the answer lost, reads failing for a while: the stored fin
   await g.press(/^CONTINUE$/); await g.until(APP);
 });
 
-test('sign-up: saved but no read succeeds: says it couldn\'t confirm, offers no CONTINUE; trying again shows the stored fingerprint, made once', { timeout: 60000 }, async (t) => {
+test('sign-up: saved but no read succeeds: says it couldn\'t confirm, offers no way out; trying again shows the stored fingerprint, made once', { timeout: 60000 }, async (t) => {
   let reads = 'ok';
   const g = await open(t, { pending: PASSWORD, fault: (p, n, m) => {
     if (p === '/e2ee/identity' && m === 'POST' && !g?.server.identity) { reads = 'fail'; return 'store-then-lose'; }
@@ -611,22 +622,21 @@ test('sign-up: saved but no read succeeds: says it couldn\'t confirm, offers no 
   await g.press(/I'VE SAVED IT/);
   await g.until(UNCONFIRMED, 30000);
   assert.ok(g.server.identity, 'the server did commit');
-  assert.doesNotMatch(g.text(), /YOUR FINGERPRINT|CONTINUE|…/);
-  assert.equal(shownKey(g.window), key, 'the same key stays on screen');
+  await assertStaysInSetup(g, key);
   reads = 'ok';
   await g.press(/^TRY AGAIN$/);
   await g.until(/YOUR FINGERPRINT/, 30000);
   await assertStoredIsShown(g, key);
 });
 
-test('sign-up: a save that did not commit says so, and trying again saves it', { timeout: 60000 }, async (t) => {
+test('sign-up: a save that did not commit says so, offers no way out, and trying again saves it', { timeout: 60000 }, async (t) => {
   let posts = 0; // GETs and POSTs share the per-path count, so count the saves here
   const g = await open(t, { pending: PASSWORD, fault: (p, n, m) => (p === '/e2ee/identity' && m === 'POST' && ++posts === 1 ? BAD['500'] : undefined) });
   await g.until(SIGNUP); const key = shownKey(g.window);
   await g.press(/I'VE SAVED IT/);
   await g.until(NOT_SAVED, 30000);
   assert.ok(!g.server.identity && !g.server.recovery);
-  assert.doesNotMatch(g.text(), /YOUR FINGERPRINT|CONTINUE/);
+  await assertStaysInSetup(g, key);
   await g.press(/^TRY AGAIN$/);
   await g.until(/YOUR FINGERPRINT/, 30000);
   await assertStoredIsShown(g, key);

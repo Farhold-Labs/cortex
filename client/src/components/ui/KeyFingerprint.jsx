@@ -402,6 +402,10 @@ export function IdentityPrompt() {
  *     used, and the person is told so and shown the stored fingerprint.
  *   - no fingerprint: not saved; say so and offer to try again.
  *   - no clear answer: say so and offer to try again. Never "done".
+ * Neither failure offers a way out (no LATER): leaving there could mean an
+ * account with no recovery key saved, or one whose fingerprint was never
+ * shown (Codex review of e1639e3). Reloading is the only exit, and the next
+ * visit then asks again through IdentityPrompt.
  * Before the tap, the screen closes by itself only on a read that shows a
  * fingerprint exists; a failed read ('unknown') or anything else keeps the key
  * on screen (Codex review of b69adf0, blockers 1 and 2).
@@ -441,7 +445,6 @@ export function SignupRecoveryKey({ onDone, wait }) {
                 <div role="alert" style={warn('--accent-orange')}>{problem}</div>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                   <button type="button" style={buttonStyle('--accent-green', false)} onClick={saved}>{K.signupRetry}</button>
-                  <button type="button" style={buttonStyle('--border-primary', false)} onClick={onDone}>{K.later}</button>
                 </div>
               </>
             )}

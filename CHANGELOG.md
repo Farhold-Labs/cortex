@@ -23,6 +23,8 @@ New accounts are no longer asked for a recovery key they were never given. No mi
     - **none:** "It wasn't saved", with TRY AGAIN;
     - **no clear answer after four reads:** "Couldn't confirm", with TRY AGAIN. A retry never makes a second fingerprint; the server refuses one.
 
+    Neither failure offers a way into the app. The second version still offered LATER there, which opened the app with no recovery key saved, or without the fingerprint ever shown (Codex's second review). Only TRY AGAIN remains; a reload is the only way out, and the next visit asks again.
+
     Before the tap, the screen closes by itself only on a read showing a fingerprint already exists. A failed read keeps the key on screen. The first version closed on a failed read, letting someone into the app with neither, and could show "…" with CONTINUE after a save whose read failed.
 - **People who already have no fingerprint** (everyone who signed up since v2.150.0 and never set one up) are offered MAKE A RECOVERY KEY first. I HAVE MY RECOVERY KEY, the second choice, shows the key field. A new key replaces the old recovery key, which was never shown anyway, and the window says so.
 
@@ -42,7 +44,7 @@ New accounts are no longer asked for a recovery key they were never given. No mi
     - COPY and DOWNLOAD;
     - an existing account with a saved recovery key, through both choices: I HAVE MY RECOVERY KEY keeps the wrap, and MAKE A RECOVERY KEY replaces it.
 
-    With the first version's component put back, the three tests for Codex's findings fail.
+    With the first version's component put back, the three tests for Codex's findings fail. With the second version's put back, both failure tests fail on its LATER button: they assert that the only buttons are COPY, DOWNLOAD, I'VE SAVED IT and TRY AGAIN, and that the key screen stays.
 
 ## [2.179.2] - unreleased
 
