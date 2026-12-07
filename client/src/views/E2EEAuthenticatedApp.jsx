@@ -6,7 +6,7 @@ import { E2EESetupModal, PassphraseUnlockModal } from '../../e2ee-components.jsx
 import { LoadingSpinner } from '../components/ui/SimpleComponents.jsx';
 import SessionExpiryModal from '../components/session/SessionExpiryModal.jsx';
 import MainApp from './MainApp.jsx';
-import { IdentityPrompt } from '../components/ui/KeyFingerprint.jsx';
+import { IdentityPrompt, SignupRecoveryKey } from '../components/ui/KeyFingerprint.jsx';
 
 // Shown when auto-unlock fails because login password ≠ E2EE passphrase.
 // Gives the user a clear exit: reset their keys (wiped server-side, re-setup on
@@ -136,6 +136,10 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
   // having keys then is its own doing and not a reason to close it.
   const makingKeysRef = useRef(false);
   const [openLocked, setOpenLocked] = useState(false);
+  // Sign-up just made this person's keys: show their recovery key, then make
+  // the fingerprint with it (v2.179.3). Not kept across a reload on purpose:
+  // a key never shown must never be stored (see SignupRecoveryKey).
+  const [signupKey, setSignupKey] = useState(false);
 
   // Check E2EE status on mount
   useEffect(() => {
@@ -173,18 +177,21 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     }
   }, [needsPassphrase, autoUnlockAttempted, isUnlocking, getPendingPassword, clearPendingPassword, unlockE2EE]);
 
-  // Auto-setup E2EE with pending password (from registration)
+  // Auto-setup E2EE with pending password (from registration). Until v2.179.3
+  // this also made a recovery key and never showed it, so the fingerprint
+  // prompt then asked new people for a key they had never seen. Now no
+  // recovery key is made here: SignupRecoveryKey makes one, shows it, and
+  // stores it only with the fingerprint, once the person says it is saved.
   useEffect(() => {
     const pendingPassword = getPendingPassword();
     if (needsSetup && pendingPassword && !isSettingUp) {
       console.log('E2EE: Auto-setting up with login password...');
       setIsSettingUp(true);
-      setupE2EE(pendingPassword, true)
-        .then((result) => {
+      setupE2EE(pendingPassword, false)
+        .then(() => {
           console.log('E2EE: Auto-setup successful');
           clearPendingPassword();
-          // Note: Recovery key is still generated and available, but we don't show the modal
-          // Users can regenerate it from Profile Settings if needed
+          setSignupKey(true);
         })
         .catch((err) => {
           console.error('E2EE: Auto-setup failed:', err);
@@ -319,6 +326,11 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
   }
   if (needsSetup && !isSettingUp) {
     return <LoadingSpinner message="Preparing encryption setup..." />;
+  }
+
+  // Just signed up: the recovery key and fingerprint come before anything else.
+  if (signupKey) {
+    return <SignupRecoveryKey onDone={() => setSignupKey(false)} />;
   }
 
   // E2EE is unlocked - render the main app

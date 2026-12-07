@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.179.3] - unreleased
+
+New accounts are no longer asked for a recovery key they were never given. No migration, no server change.
+
+### Fixed
+- **Sign-up shows the recovery key, then makes the fingerprint with it.**
+  - **The bug:** since v2.150.0, sign-up made a recovery key, stored it and never showed it. The fingerprint window then asked the new person for that key. They couldn't know what a fingerprint was or where the key was, and CREATE MY FINGERPRINT could only fail. Reported from QA on 2.179.2.
+  - **The fix:** sign-up now makes the encryption keys only, then shows a new recovery key once, with COPY and DOWNLOAD. When the person taps I'VE SAVED IT, the fingerprint is made and the recovery key stored, in one request, through the same path Settings already uses (`createIdentity({ isNewRecoveryKey: true })`). Then it shows their fingerprint, says it's in Settings under Security, and goes on to the app. No key is ever asked for (`SignupRecoveryKey` in `KeyFingerprint.jsx`).
+  - **Closing the app before saving** stores nothing made with that key. The next visit finds no fingerprint and offers a new recovery key. No one is left with a recovery key they never saw.
+  - **The recovery key never leaves the device:** it is generated there and only wraps keys before they are sent, as before. DOWNLOAD saves a text file made in the browser.
+- **People who already have no fingerprint** (everyone who signed up since v2.150.0 and never set one up) are offered MAKE A RECOVERY KEY first. I HAVE MY RECOVERY KEY, the second choice, shows the key field. A new key replaces the old recovery key, which was never shown anyway, and the window says so.
+
+  Verified:
+  - **Real app, throwaway server, 13 of 13 checks,** with network use refused beyond the machine itself, at phone and desktop sizes:
+    - before the tap, no recovery key or fingerprint is stored;
+    - after it, both are stored and the key shown opens both;
+    - after a reload there is no prompt;
+    - an account closed before saving is offered a new key, and the unsaved key is refused.
+  - **`tests/e2ee-key-safety.test.cjs`:** a new account sees the key screen, with nothing sent to the recovery or identity routes. With the old sign-up code put back, that test fails, showing the app with the fingerprint window over it and an unseen recovery key stored.
+
 ## [2.179.2] - unreleased
 
 Urgent security corrections on top of 2.179.1, which was never released by itself. No migration.

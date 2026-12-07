@@ -301,6 +301,8 @@ async function open(t, { keys = null, pending = null, fault = () => undefined, o
   return { window, server, text, settle, until, press, enter, close, e2ee: () => window.__e2ee() };
 }
 
+// Since v2.179.3 sign-up shows the new recovery key before the app (SignupRecoveryKey).
+const SIGNUP = /SAVE YOUR RECOVERY KEY/;
 const APP = /THE APP/, UNLOCK = /Unlock Encryption/, SETUP = /Enable End-to-End Encryption/, PROBLEM = /Couldn't Check Your Encryption/, RESET = /Reset Encryption Keys/;
 
 const BAD = {
@@ -340,7 +342,7 @@ for (const [label, answer] of Object.entries(BAD)) {
 test('gate counterfactual: the old rule with the old server replaces the keys, with no screen', { timeout: 60000 }, async (t) => {
   const keys = await existing();
   const g = await open(t, { keys, pending: PASSWORD, oldRule: true, oldServer: true, fault: (p, n) => (p === '/e2ee/status' && n === 1 ? BAD['503 (session check unavailable)'] : undefined) });
-  await g.until(APP);
+  await g.until(SIGNUP); // as for a new account: no warning, and new keys
   assert.equal(g.server.keys.keyVersion, 2);
   assert.notEqual(g.server.keys.publicKey, keys.publicKey);
 });
@@ -451,9 +453,15 @@ test('request: an expired request is not repeated as somebody else', { timeout: 
 
 test('gate: a new account is set up, once, with and without the password at hand', { timeout: 60000 }, async (t) => {
   const a = await open(t, { pending: PASSWORD });
-  await a.until(APP);
+  await a.until(SIGNUP);
   assert.equal(a.server.registers, 1);
   assert.equal(a.e2ee().isUnlocked, true);
+  // v2.179.3: the recovery key is on screen and nothing has been made with it
+  // yet. It is stored, with the fingerprint, only once the person says it is
+  // saved (tested end to end in the real app; see the CHANGELOG).
+  assert.match(a.window.document.querySelector('[data-recovery-key]')?.textContent || '', /^[A-Z0-9]{4}(-[A-Z0-9]{4}){5}$/);
+  assert.ok(!a.server.calls.some(c => /\/e2ee\/recovery|POST \/e2ee\/identity/.test(c)), a.server.calls.join(', '));
+  assert.doesNotMatch(a.text(), /CREATE MY FINGERPRINT|Your recovery key/);
   await a.close();
   for (const user of [{}, { isCrossPort: true }]) {
     const b = await open(t, { user });
