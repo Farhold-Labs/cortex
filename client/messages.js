@@ -431,10 +431,29 @@ export const KEY_FINGERPRINT = {
 
   // Your own identity
   noneTitle: "You don't have a fingerprint yet.",
-  noneHint: 'Your fingerprint lets people check that nobody has swapped your keys, and it stays the same when you replace them. It is locked by your recovery key, not your password, so someone who steals your password can\'t take it.',
+  noneHint: 'Your fingerprint lets people check that nobody has swapped your keys, and it stays the same when you replace them. It is locked by a recovery key, not your password, so someone who steals your password can\'t take it. To set it up, make a recovery key and save it.',
   enterRecovery: 'Your recovery key',
   create: 'CREATE MY FINGERPRINT',
   noRecovery: "I DON'T HAVE MY RECOVERY KEY",
+  // Since v2.179.3 a new key is offered first: most people without a
+  // fingerprint were never shown a recovery key at sign-up.
+  makeNewRecovery: 'MAKE A RECOVERY KEY',
+  haveRecovery: 'I HAVE MY RECOVERY KEY',
+  download: 'DOWNLOAD',
+  downloadName: 'cortex-recovery-key.txt',
+  downloadText: (key, where) => `Cortex recovery key${where ? ` for ${where}` : ''}\n\n${key}\n\nKeep this somewhere safe, away from your password. It opens your encrypted messages if you forget your password, and it locks your fingerprint. Cortex keeps no copy.\n`,
+  // Sign-up (v2.179.3): the recovery key is shown once, and the fingerprint is
+  // made with it only after the person says it is saved.
+  signupTitle: 'Save your recovery key',
+  signupHint: 'Your messages are end-to-end encrypted. If you ever forget your password, this recovery key is the only way back into them. Save it somewhere safe, away from your password: Cortex keeps no copy and can\'t show it again.',
+  signupFingerprintTitle: 'Your fingerprint',
+  signupFingerprintHint: 'Friends can compare this with what their app shows for you, to know nobody has swapped your keys. You don\'t need to do anything with it now; it is always in Settings, under Security.',
+  signupContinue: 'CONTINUE',
+  signupRetry: 'TRY AGAIN',
+  signupSaving: 'Saving, then checking it was saved…',
+  signupNotSaved: "It wasn't saved. Your recovery key above is still the one to keep; try again.",
+  signupUnconfirmed: "Couldn't confirm it was saved: the connection may have dropped. Keep the recovery key above and try again; nothing is made twice.",
+  signupMadeElsewhere: 'Your fingerprint was already set up in another window or on another device, with a different recovery key. The key shown before was not used: keep the one you saved there.',
   newRecoveryTitle: 'Your new recovery key',
   newRecoveryHint: 'Save it somewhere safe, away from your password. It opens your encryption if you forget your password, and it is the only thing that can change your keys while keeping your fingerprint. It replaces your old one.',
   saved: "I'VE SAVED IT",
