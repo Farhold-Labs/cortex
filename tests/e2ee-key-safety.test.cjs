@@ -272,6 +272,25 @@ async function open(t, { keys = null, pending = null, fault = () => undefined, o
     }
     if (p === '/e2ee/keys/reset') { server.keys = null; return json(200, { success: true }); }
     if (p === '/e2ee/recovery/setup') return json(200, { success: true });
+    // Identity and recovery (v2.179.3 sign-up tests): kept as the client sends
+    // them, answered in the real server's shapes. Signatures are checked by the
+    // client on reading, with real crypto.
+    if (p === '/e2ee/identity' && (opts.method || 'GET') === 'GET') {
+      if (!server.identity) return json(404, { error: 'No identity yet', needsIdentity: true, nextSeq: 1 });
+      return json(200, { ...server.identity, pending: null, statement: server.statement, current: true, nextSeq: (server.statement?.seq || 0) + 1 });
+    }
+    if (p === '/e2ee/identity') {
+      const b = JSON.parse(opts.body);
+      if (b.mode !== 'create') return json(400, { error: 'only create here' });
+      if (server.identity) return json(409, { error: 'You already have an identity', code: 'IDENTITY_EXISTS' });
+      server.identity = { identityKey: b.identityKey, wrappedIdentity: b.wrappedIdentity, identitySalt: b.identitySalt, createdAt: new Date().toISOString() };
+      server.statement = { seq: b.statement.seq, issuedAt: b.statement.issuedAt, signature: b.statement.signature, encryptionKey: server.keys.publicKey, signingKey: b.signingKey };
+      if (b.recovery) server.recovery = b.recovery;
+      server.identityWrites = (server.identityWrites || 0) + 1;
+      if (f === 'store-then-lose') throw new window.TypeError('Failed to fetch');
+      return json(200, { success: true, seq: b.statement.seq });
+    }
+    if (p === '/e2ee/recovery') return server.recovery ? json(200, { ...server.recovery, pending: null }) : json(404, { error: 'No recovery key configured' });
     return json(404, {});
   };
   Object.defineProperty(window, 'crypto', { value: webcrypto, configurable: true });
@@ -301,6 +320,8 @@ async function open(t, { keys = null, pending = null, fault = () => undefined, o
   return { window, server, text, settle, until, press, enter, close, e2ee: () => window.__e2ee() };
 }
 
+// Since v2.179.3 sign-up shows the new recovery key before the app (SignupRecoveryKey).
+const SIGNUP = /SAVE YOUR RECOVERY KEY/;
 const APP = /THE APP/, UNLOCK = /Unlock Encryption/, SETUP = /Enable End-to-End Encryption/, PROBLEM = /Couldn't Check Your Encryption/, RESET = /Reset Encryption Keys/;
 
 const BAD = {
@@ -340,7 +361,7 @@ for (const [label, answer] of Object.entries(BAD)) {
 test('gate counterfactual: the old rule with the old server replaces the keys, with no screen', { timeout: 60000 }, async (t) => {
   const keys = await existing();
   const g = await open(t, { keys, pending: PASSWORD, oldRule: true, oldServer: true, fault: (p, n) => (p === '/e2ee/status' && n === 1 ? BAD['503 (session check unavailable)'] : undefined) });
-  await g.until(APP);
+  await g.until(SIGNUP); // as for a new account: no warning, and new keys
   assert.equal(g.server.keys.keyVersion, 2);
   assert.notEqual(g.server.keys.publicKey, keys.publicKey);
 });
@@ -451,9 +472,15 @@ test('request: an expired request is not repeated as somebody else', { timeout: 
 
 test('gate: a new account is set up, once, with and without the password at hand', { timeout: 60000 }, async (t) => {
   const a = await open(t, { pending: PASSWORD });
-  await a.until(APP);
+  await a.until(SIGNUP);
   assert.equal(a.server.registers, 1);
   assert.equal(a.e2ee().isUnlocked, true);
+  // v2.179.3: the recovery key is on screen and nothing has been made with it
+  // yet. It is stored, with the fingerprint, only once the person says it is
+  // saved (tested end to end in the real app; see the CHANGELOG).
+  assert.match(a.window.document.querySelector('[data-recovery-key]')?.textContent || '', /^[A-Z0-9]{4}(-[A-Z0-9]{4}){5}$/);
+  assert.ok(!a.server.calls.some(c => /\/e2ee\/recovery|POST \/e2ee\/identity/.test(c)), a.server.calls.join(', '));
+  assert.doesNotMatch(a.text(), /CREATE MY FINGERPRINT|Your recovery key/);
   await a.close();
   for (const user of [{}, { isCrossPort: true }]) {
     const b = await open(t, { user });
@@ -526,4 +553,154 @@ test('gate: a remembered key survives a 404 that is not the server\'s, and not o
   const gone = await open(t, { keys: null, storage: { local } });
   await gone.until(SETUP);
   assert.equal(gone.window.localStorage.getItem('farhold_e2ee_persistent_key'), null);
+});
+
+// ============ 4. Sign-up: the recovery key and the fingerprint (v2.179.3) ============
+//
+// Codex's review of b69adf0 found two ways to finish without proof: a failed
+// identity read closed the key screen before anything was saved, and a save
+// whose read-back failed showed "…" with CONTINUE. The screen now moves on only
+// on what a read-back shows the server holds. Each fault below is injected
+// into the real component with real crypto.
+
+const FP = (w) => w.document.querySelector('[data-signup-fingerprint] [aria-label]')?.getAttribute('aria-label')?.replace(/^Fingerprint /, '') || null;
+const shownKey = (w) => w.document.querySelector('[data-recovery-key]')?.textContent || null;
+const NOT_SAVED = /It wasn't saved/, UNCONFIRMED = /Couldn't confirm it was saved/, ELSEWHERE = /already set up in another window/;
+
+/** What the server holds is ours: the key shown opens both wraps, and the fingerprint shown is the stored one's. */
+async function assertStoredIsShown(g, key) {
+  const c = await import('../client/crypto.js');
+  assert.ok(g.server.identity && g.server.recovery, 'identity and recovery stored');
+  await c.unwrapIdentity(g.server.identity.wrappedIdentity, g.server.identity.identitySalt, key);
+  await c.recoverPrivateKey(key, g.server.recovery.encryptedPrivateKey, g.server.recovery.recoverySalt);
+  assert.equal(FP(g.window), await c.identityFingerprint(g.server.identity.identityKey), 'the fingerprint shown is derived from the stored identity');
+  assert.equal(g.server.identityWrites, 1, 'made once');
+}
+
+/** A failed save offers only TRY AGAIN, never a way into the app (no CONTINUE, no LATER: Codex review of e1639e3), and stays put. */
+async function assertStaysInSetup(g, key) {
+  const buttons = () => [...g.window.document.querySelectorAll('button')].map(b => b.textContent.trim());
+  for (let i = 0; i < 10; i++) await g.settle(100);
+  assert.deepEqual(buttons().filter(b => !/^(COPY|DOWNLOAD|I'VE SAVED IT|TRY AGAIN)$/.test(b)), [], 'no exit from a failed save');
+  assert.ok(buttons().includes('TRY AGAIN'));
+  assert.match(g.text(), SIGNUP); assert.doesNotMatch(g.text(), APP);
+  assert.doesNotMatch(g.text(), /YOUR FINGERPRINT|CONTINUE|LATER|…/);
+  assert.equal(shownKey(g.window), key, 'the same key stays on screen');
+}
+
+test('sign-up: a failed identity read before the tap keeps the key on screen and saves nothing (Codex blocker 1)', { timeout: 60000 }, async (t) => {
+  const g = await open(t, { pending: PASSWORD, fault: (p, n, m) => (p === '/e2ee/identity' && m === 'GET' ? BAD['500'] : undefined) });
+  await g.until(SIGNUP);
+  for (let i = 0; i < 20; i++) await g.settle(100); // reads fail meanwhile
+  assert.ok((g.server.seen['/e2ee/identity'] || 0) >= 1, 'the identity read was attempted and failed');
+  assert.match(g.text(), SIGNUP); assert.doesNotMatch(g.text(), APP);
+  assert.ok(shownKey(g.window));
+  assert.ok(!g.server.identity && !g.server.recovery);
+});
+
+test('sign-up: saved, the answer lost, reads failing for a while: the stored fingerprint is shown (Codex blocker 2)', { timeout: 60000 }, async (t) => {
+  let failReads = 0;
+  const g = await open(t, { pending: PASSWORD, fault: (p, n, m) => {
+    if (p === '/e2ee/identity' && m === 'POST') { failReads = 2; return 'store-then-lose'; }
+    if (p === '/e2ee/identity' && m === 'GET' && failReads > 0) { failReads--; return BAD['500']; }
+  } });
+  await g.until(SIGNUP); const key = shownKey(g.window);
+  await g.press(/I'VE SAVED IT/);
+  await g.until(/YOUR FINGERPRINT/, 30000);
+  assert.doesNotMatch(g.text(), /…/);
+  await assertStoredIsShown(g, key);
+  await g.press(/^CONTINUE$/); await g.until(APP);
+});
+
+test('sign-up: saved but no read succeeds: says it couldn\'t confirm, offers no way out; trying again shows the stored fingerprint, made once', { timeout: 60000 }, async (t) => {
+  let reads = 'ok';
+  const g = await open(t, { pending: PASSWORD, fault: (p, n, m) => {
+    if (p === '/e2ee/identity' && m === 'POST' && !g?.server.identity) { reads = 'fail'; return 'store-then-lose'; }
+    if (p === '/e2ee/identity' && m === 'GET' && reads === 'fail') return BAD['500'];
+  } });
+  await g.until(SIGNUP); const key = shownKey(g.window);
+  await g.press(/I'VE SAVED IT/);
+  await g.until(UNCONFIRMED, 30000);
+  assert.ok(g.server.identity, 'the server did commit');
+  await assertStaysInSetup(g, key);
+  reads = 'ok';
+  await g.press(/^TRY AGAIN$/);
+  await g.until(/YOUR FINGERPRINT/, 30000);
+  await assertStoredIsShown(g, key);
+});
+
+test('sign-up: a save that did not commit says so, offers no way out, and trying again saves it', { timeout: 60000 }, async (t) => {
+  let posts = 0; // GETs and POSTs share the per-path count, so count the saves here
+  const g = await open(t, { pending: PASSWORD, fault: (p, n, m) => (p === '/e2ee/identity' && m === 'POST' && ++posts === 1 ? BAD['500'] : undefined) });
+  await g.until(SIGNUP); const key = shownKey(g.window);
+  await g.press(/I'VE SAVED IT/);
+  await g.until(NOT_SAVED, 30000);
+  assert.ok(!g.server.identity && !g.server.recovery);
+  await assertStaysInSetup(g, key);
+  await g.press(/^TRY AGAIN$/);
+  await g.until(/YOUR FINGERPRINT/, 30000);
+  await assertStoredIsShown(g, key);
+});
+
+test('sign-up: a fingerprint made meanwhile elsewhere with another key: told this key was not used, shown the stored fingerprint', { timeout: 60000 }, async (t) => {
+  const c = await import('../client/crypto.js');
+  const g = await open(t, { pending: PASSWORD });
+  await g.until(SIGNUP); const key = shownKey(g.window);
+  // Another session of the same account wins the race with its own key.
+  const other = c.generateRecoveryKey(); const id = await c.generateSigningKeypair(); const identityKey = await c.exportPublicKey(id.publicKey);
+  const signing = await c.generateSigningKeypair(); const signingKey = await c.exportPublicKey(signing.publicKey); const issuedAt = new Date().toISOString();
+  g.server.identity = { identityKey, ...(await c.wrapIdentity(id.privateKey, other)), createdAt: issuedAt };
+  g.server.statement = { seq: 1, issuedAt, encryptionKey: g.server.keys.publicKey, signingKey, signature: await c.signKeyStatement(id.privateKey, { userId: 'wash', seq: 1, encryptionKey: g.server.keys.publicKey, signingKey, issuedAt }) };
+  await g.press(/I'VE SAVED IT/);
+  await g.until(ELSEWHERE, 30000);
+  assert.equal(FP(g.window), await c.identityFingerprint(identityKey));
+  assert.ok(!g.server.identityWrites, 'nothing of this screen was stored');
+  await assert.rejects(c.unwrapIdentity(g.server.identity.wrappedIdentity, g.server.identity.identitySalt, key));
+});
+
+test('sign-up: COPY puts the key on the clipboard, DOWNLOAD saves it in a file made in the browser; neither sends it', { timeout: 60000 }, async (t) => {
+  const g = await open(t, { pending: PASSWORD });
+  await g.until(SIGNUP); const key = shownKey(g.window); const w = g.window;
+  let clip = null, blob = null, name = null;
+  Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: async (s) => { clip = s; } }, configurable: true });
+  w.URL.createObjectURL = (b) => { blob = b; return 'blob:test'; }; w.URL.revokeObjectURL = () => {};
+  w.HTMLAnchorElement.prototype.click = function () { name = this.download; };
+  const calls = g.server.calls.length;
+  await g.press(/^COPY$/); await g.settle(50);
+  await g.press(/^DOWNLOAD$/); await g.settle(50);
+  assert.equal(clip, key);
+  assert.equal(name, 'cortex-recovery-key.txt');
+  assert.ok((await new Promise(r => { const fr = new w.FileReader(); fr.onload = () => r(fr.result); fr.readAsText(blob); })).includes(key));
+  assert.ok(!g.server.calls.slice(calls).some(c => /POST/.test(c)), 'no request sent by copying or downloading');
+});
+
+test('existing account with a saved recovery key and no fingerprint: I HAVE MY RECOVERY KEY keeps that key; MAKE A RECOVERY KEY replaces it', { timeout: 90000 }, async (t) => {
+  const c = await import('../client/crypto.js');
+  for (const choice of ['have', 'make']) {
+    const keys = await existing();
+    const priv = await c.unlockPrivateKey(PASSWORD, keys.encryptedPrivateKey, keys.keyDerivationSalt);
+    const old = await c.createRecoveryBackup(priv);
+    const g = await open(t, { keys, pending: PASSWORD });
+    g.server.recovery = { encryptedPrivateKey: old.encryptedPrivateKey, recoverySalt: old.recoverySalt };
+    await g.until(/You don't have a fingerprint yet/, 30000);
+    assert.match(g.text(), /MAKE A RECOVERY KEY/); assert.ok(!g.window.document.querySelector('input[placeholder^=XXXX]'), 'no key field until asked for');
+    if (choice === 'have') {
+      await g.press(/^I HAVE MY RECOVERY KEY$/);
+      await g.window.__act(async () => { const e = g.window.document.querySelector('input[placeholder^=XXXX]'); Object.getOwnPropertyDescriptor(g.window.HTMLInputElement.prototype, 'value').set.call(e, old.recoveryKey); e.dispatchEvent(new g.window.Event('input', { bubbles: true })); });
+      await g.press(/CREATE MY FINGERPRINT/);
+      await g.until(/fingerprint is set up/, 30000);
+      assert.equal(g.server.recovery.encryptedPrivateKey, old.encryptedPrivateKey, 'the saved recovery wrap is kept');
+      await c.unwrapIdentity(g.server.identity.wrappedIdentity, g.server.identity.identitySalt, old.recoveryKey);
+    } else {
+      await g.press(/^MAKE A RECOVERY KEY$/);
+      await g.until(/It replaces your old one/);
+      const key = shownKey(g.window); assert.notEqual(key, old.recoveryKey);
+      await g.press(/I'VE SAVED IT/);
+      await g.until(/fingerprint is set up/, 30000);
+      await c.recoverPrivateKey(key, g.server.recovery.encryptedPrivateKey, g.server.recovery.recoverySalt);
+      await assert.rejects(c.recoverPrivateKey(old.recoveryKey, g.server.recovery.encryptedPrivateKey, g.server.recovery.recoverySalt), undefined, 'the old key no longer opens it');
+      await c.unwrapIdentity(g.server.identity.wrappedIdentity, g.server.identity.identitySalt, key);
+    }
+    await g.close();
+  }
 });

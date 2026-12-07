@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.179.3] - unreleased
+
+New accounts are no longer asked for a recovery key they were never given. No migration, no server change.
+
+### Fixed
+- **Sign-up shows the recovery key, then makes the fingerprint with it.**
+  - **The bug:** since v2.150.0, sign-up made a recovery key, stored it and never showed it. The fingerprint window then asked the new person for that key. They couldn't know what a fingerprint was or where the key was, and CREATE MY FINGERPRINT could only fail. Reported from QA on 2.179.2.
+  - **The fix:** sign-up now makes the encryption keys only, then shows a new recovery key once, with COPY and DOWNLOAD. When the person taps I'VE SAVED IT, the fingerprint is made and the recovery key stored, in one request, through the same path Settings already uses (`createIdentity({ isNewRecoveryKey: true })`). Then it shows their fingerprint, says it's in Settings under Security, and goes on to the app. No key is ever asked for (`SignupRecoveryKey` in `KeyFingerprint.jsx`).
+  - **Closing the app before saving** stores nothing made with that key. The next visit finds no fingerprint and offers a new recovery key. No one is left with a recovery key they never saw.
+  - **The recovery key never leaves the device:** it is generated there and only wraps keys before they are sent, as before. DOWNLOAD saves a text file made in the browser.
+  - **Only proof moves the screen on** (after Codex's review of the first version). The save's own answer is never taken as the outcome, because it can be lost after the server committed, or the read after it can fail. Every save is followed by reading back what the server holds (`utils/signupReadBack.js`):
+    - **a fingerprint this key opens, with its recovery wrap:** the stored fingerprint is shown;
+    - **one this key doesn't open:** it was made in another window first, and the person is told this key was not used;
+    - **none:** "It wasn't saved", with TRY AGAIN;
+    - **no clear answer after four reads:** "Couldn't confirm", with TRY AGAIN. A retry never makes a second fingerprint; the server refuses one.
+
+    Neither failure offers a way into the app. The second version still offered LATER there, which opened the app with no recovery key saved, or without the fingerprint ever shown (Codex's second review). Only TRY AGAIN remains; a reload is the only way out, and the next visit asks again.
+
+    Before the tap, the screen closes by itself only on a read showing a fingerprint already exists. A failed read keeps the key on screen. The first version closed on a failed read, letting someone into the app with neither, and could show "…" with CONTINUE after a save whose read failed.
+- **People who already have no fingerprint** (everyone who signed up since v2.150.0 and never set one up) are offered MAKE A RECOVERY KEY first. I HAVE MY RECOVERY KEY, the second choice, shows the key field. A new key replaces the old recovery key, which was never shown anyway, and the window says so.
+
+  Verified:
+  - **Real app, throwaway server, 13 of 13 checks,** with network use refused beyond the machine itself, at phone and desktop sizes:
+    - before the tap, no recovery key or fingerprint is stored;
+    - after it, both are stored and the key shown opens both;
+    - after a reload there is no prompt;
+    - an account closed before saving is offered a new key, and the unsaved key is refused.
+  - **`tests/e2ee-key-safety.test.cjs`:** a new account sees the key screen, with nothing sent to the recovery or identity routes. With the old sign-up code put back, that test fails, showing the app with the fingerprint window over it and an unseen recovery key stored.
+  - **Same file, section 4: the real component with real crypto, against a fake server that stores what it is sent and fails on demand.** It covers:
+    - a failed identity read before the tap;
+    - a save committed with its answer lost and reads failing, after which the fingerprint shown is checked against one derived from the stored identity;
+    - every read failing, then a retry;
+    - a save that didn't commit;
+    - a fingerprint made meanwhile by another session with another key;
+    - COPY and DOWNLOAD;
+    - an existing account with a saved recovery key, through both choices: I HAVE MY RECOVERY KEY keeps the wrap, and MAKE A RECOVERY KEY replaces it.
+
+    With the first version's component put back, the three tests for Codex's findings fail. With the second version's put back, both failure tests fail on its LATER button: they assert that the only buttons are COPY, DOWNLOAD, I'VE SAVED IT and TRY AGAIN, and that the key screen stays.
+
 ## [2.179.2] - unreleased
 
 Urgent security corrections on top of 2.179.1, which was never released by itself. No migration.

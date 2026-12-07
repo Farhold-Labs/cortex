@@ -1,7 +1,8 @@
-import React, { useContext, useEffect, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import E2EEContext from '../../../e2ee-context.jsx';
 import { KEY_FINGERPRINT as K } from '../../../messages.js';
 import { askConfirm } from '../../utils/askConfirm.jsx';
+import { IDENTITY_EXISTS_STATES, readBackIdentity } from '../../utils/signupReadBack.js';
 
 // Fingerprints (v2.149.0; of a lasting identity since v2.150.0,
 // docs/federated-e2ee/02-identity-keys.md).
@@ -67,19 +68,26 @@ function RecoveryKeyInput({ label, value, onChange, autoFocus = false }) {
 }
 
 /** A new recovery key, shown once. Nothing changes until the person says they saved it. */
-function NewRecoveryKeyCard({ recoveryKey, onSaved, onCancel, busy }) {
+function NewRecoveryKeyCard({ recoveryKey, onSaved, onCancel, busy, title = K.newRecoveryTitle, text = K.newRecoveryHint }) {
   const [copied, setCopied] = useState(false);
+  // Made on the device and saved on the device: the key never leaves it.
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([K.downloadText(recoveryKey, window.location.host)], { type: 'text/plain' }));
+    const a = document.createElement('a'); a.href = url; a.download = K.downloadName;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '12px', border: '1px solid var(--accent-green)' }}>
-      <div style={{ ...mono, color: 'var(--accent-green)', fontSize: '0.75rem' }}>{K.newRecoveryTitle.toUpperCase()}</div>
-      <div style={{ ...mono, color: 'var(--accent-green)', fontSize: '1rem', letterSpacing: '1px', wordBreak: 'break-all', userSelect: 'all' }}>{recoveryKey}</div>
-      <div style={hint}>{K.newRecoveryHint}</div>
+      <div style={{ ...mono, color: 'var(--accent-green)', fontSize: '0.75rem' }}>{title.toUpperCase()}</div>
+      <div data-recovery-key style={{ ...mono, color: 'var(--accent-green)', fontSize: '1rem', letterSpacing: '1px', overflowWrap: 'break-word', userSelect: 'all' }}>{recoveryKey}</div>
+      <div style={hint}>{text}</div>
       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
         <button type="button" style={buttonStyle('--accent-green', false)} onClick={async () => {
           try { await navigator.clipboard.writeText(recoveryKey); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { /* select it instead */ }
         }}>{copied ? K.copied : K.copy}</button>
+        <button type="button" style={buttonStyle('--accent-green', false)} onClick={download}>{K.download}</button>
         <button type="button" disabled={busy} style={buttonStyle('--accent-green', busy)} onClick={onSaved}>{K.saved}</button>
-        <button type="button" disabled={busy} style={buttonStyle('--border-primary', busy)} onClick={onCancel}>{K.cancel}</button>
+        {onCancel && <button type="button" disabled={busy} style={buttonStyle('--border-primary', busy)} onClick={onCancel}>{K.cancel}</button>}
       </div>
     </div>
   );
@@ -99,6 +107,7 @@ function MyIdentity({ e2ee }) {
   const [password, setPassword] = useState('');
   const [newKey, setNewKey] = useState(null);   // { key, then }
   const [replacing, setReplacing] = useState(false);
+  const [haveKey, setHaveKey] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [done, setDone] = useState(null);
@@ -127,18 +136,31 @@ function MyIdentity({ e2ee }) {
     );
   }
 
+  // A new recovery key first (v2.179.3): until then sign-up made a recovery key
+  // and never showed it, so most people here have none to type in.
   if (id.state === 'none') {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
         <div style={{ color: 'var(--text-primary)', fontSize: '0.85rem' }}>{K.noneTitle}</div>
         <div style={hint}>{K.noneHint}</div>
-        <RecoveryKeyInput label={K.enterRecovery} value={recovery} onChange={setRecovery} />
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          <button type="button" disabled={busy || !recovery.trim()} style={buttonStyle('--accent-green', busy)}
-            onClick={() => run(async () => { await e2ee.createIdentity({ recoveryKey: recovery.trim() }); setRecovery(''); setDone(K.identityDone); })}>{K.create}</button>
-          <button type="button" disabled={busy} style={buttonStyle('--border-primary', busy)}
-            onClick={() => withNewKey(key => e2ee.createIdentity({ recoveryKey: key, isNewRecoveryKey: true }))}>{K.noRecovery}</button>
-        </div>
+        {!haveKey ? (
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <button type="button" disabled={busy} style={buttonStyle('--accent-green', busy)}
+              onClick={() => withNewKey(key => e2ee.createIdentity({ recoveryKey: key, isNewRecoveryKey: true }))}>{K.makeNewRecovery}</button>
+            <button type="button" disabled={busy} style={buttonStyle('--border-primary', busy)}
+              onClick={() => setHaveKey(true)}>{K.haveRecovery}</button>
+          </div>
+        ) : (
+          <>
+            <RecoveryKeyInput label={K.enterRecovery} value={recovery} onChange={setRecovery} autoFocus />
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button type="button" disabled={busy || !recovery.trim()} style={buttonStyle('--accent-green', busy)}
+                onClick={() => run(async () => { await e2ee.createIdentity({ recoveryKey: recovery.trim() }); setRecovery(''); setDone(K.identityDone); })}>{K.create}</button>
+              <button type="button" disabled={busy} style={buttonStyle('--border-primary', busy)}
+                onClick={() => withNewKey(key => e2ee.createIdentity({ recoveryKey: key, isNewRecoveryKey: true }))}>{K.noRecovery}</button>
+            </div>
+          </>
+        )}
         {errorLine}{doneLine}
       </div>
     );
@@ -358,6 +380,86 @@ export function IdentityPrompt() {
         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
           <button type="button" onClick={close} style={buttonStyle(finished ? '--accent-green' : '--border-primary', false)}>{finished ? 'DONE' : K.later}</button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Straight after sign-up (v2.179.3). A recovery key is made on the device and
+ * shown once. Only when the person says they have saved it is the fingerprint
+ * made with it, and the recovery key stored with it, in one request
+ * (`createIdentity({ isNewRecoveryKey: true })`, the same path Settings uses).
+ * Close the app before that and nothing was made with this key: the next visit
+ * finds no fingerprint and IdentityPrompt offers a new key first. So nobody is
+ * left with a recovery key they never saw, and nobody is asked for one.
+ *
+ * The write's own answer is never taken as the outcome: it can be lost after
+ * the server committed, or the read after it can fail. So every save is
+ * followed by reading what the server has, and only proof moves the screen on:
+ *   - a fingerprint this key opens: ours, stored; show the stored fingerprint.
+ *   - a fingerprint this key doesn't open: made elsewhere; this key was not
+ *     used, and the person is told so and shown the stored fingerprint.
+ *   - no fingerprint: not saved; say so and offer to try again.
+ *   - no clear answer: say so and offer to try again. Never "done".
+ * Neither failure offers a way out (no LATER): leaving there could mean an
+ * account with no recovery key saved, or one whose fingerprint was never
+ * shown (Codex review of e1639e3). Reloading is the only exit, and the next
+ * visit then asks again through IdentityPrompt.
+ * Before the tap, the screen closes by itself only on a read that shows a
+ * fingerprint exists; a failed read ('unknown') or anything else keeps the key
+ * on screen (Codex review of b69adf0, blockers 1 and 2).
+ */
+export function SignupRecoveryKey({ onDone, wait }) {
+  const e2ee = useContext(E2EEContext);
+  const [key] = useState(() => e2ee.newRecoveryKey());
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState(null);
+  const [result, setResult] = useState(null); // { kind: 'mine' | 'other', fingerprint }
+  const tapped = useRef(false); // once tapped, only a read-back moves this screen
+  const state = e2ee?.myIdentity?.state;
+  useEffect(() => { if (!tapped.current && IDENTITY_EXISTS_STATES.includes(state)) onDone(); }, [state, onDone]);
+  const saved = async () => {
+    tapped.current = true; setBusy(true); setProblem(null);
+    let writeError = null;
+    try { await e2ee.createIdentity({ recoveryKey: key, isNewRecoveryKey: true }); }
+    catch (err) { writeError = err; }
+    try {
+      const r = await readBackIdentity(e2ee, key, wait);
+      if (r.kind === 'mine' || r.kind === 'other') setResult(r);
+      else if (r.kind === 'none') setProblem(writeError?.message ? `${K.signupNotSaved} ${writeError.message}` : K.signupNotSaved);
+      else setProblem(K.signupUnconfirmed);
+    } finally { setBusy(false); }
+  };
+  const done = !!result?.fingerprint;
+  return (
+    <div role="dialog" aria-modal="true" aria-label={done ? K.signupFingerprintTitle : K.signupTitle}
+      style={{ position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,0.85)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
+      <div style={{ background: 'var(--bg-elevated)', border: done ? '1px solid var(--accent-green)' : 'none', padding: done ? '16px' : 0, width: '100%', maxWidth: '30rem', maxHeight: '90vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        {!done ? (
+          <>
+            <NewRecoveryKeyCard recoveryKey={key} busy={busy} onSaved={saved} title={K.signupTitle} text={K.signupHint} />
+            {busy && <div role="status" style={hint}>{K.signupSaving}</div>}
+            {problem && !busy && (
+              <>
+                <div role="alert" style={warn('--accent-orange')}>{problem}</div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button type="button" style={buttonStyle('--accent-green', false)} onClick={saved}>{K.signupRetry}</button>
+                </div>
+              </>
+            )}
+          </>
+        ) : (
+          <>
+            <div style={{ ...mono, color: 'var(--accent-teal)', fontSize: '0.85rem' }}>{K.signupFingerprintTitle.toUpperCase()}</div>
+            {result.kind === 'other' && <div role="alert" style={warn('--accent-amber')}>{K.signupMadeElsewhere}</div>}
+            <div data-signup-fingerprint><FingerprintText fingerprint={result.fingerprint} size="1rem" /></div>
+            <div style={hint}>{K.signupFingerprintHint}</div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="button" style={buttonStyle('--accent-green', false)} onClick={onDone}>{K.signupContinue}</button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
