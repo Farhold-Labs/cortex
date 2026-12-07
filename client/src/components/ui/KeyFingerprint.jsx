@@ -2,6 +2,7 @@ import React, { useContext, useEffect, useRef, useState } from 'react';
 import E2EEContext from '../../../e2ee-context.jsx';
 import { KEY_FINGERPRINT as K } from '../../../messages.js';
 import { askConfirm } from '../../utils/askConfirm.jsx';
+import { IDENTITY_EXISTS_STATES, readBackIdentity } from '../../utils/signupReadBack.js';
 
 // Fingerprints (v2.149.0; of a lasting identity since v2.150.0,
 // docs/federated-e2ee/02-identity-keys.md).
@@ -392,41 +393,55 @@ export function IdentityPrompt() {
  * Close the app before that and nothing was made with this key: the next visit
  * finds no fingerprint and IdentityPrompt offers a new key first. So nobody is
  * left with a recovery key they never saw, and nobody is asked for one.
+ *
+ * The write's own answer is never taken as the outcome: it can be lost after
+ * the server committed, or the read after it can fail. So every save is
+ * followed by reading what the server has, and only proof moves the screen on:
+ *   - a fingerprint this key opens: ours, stored; show the stored fingerprint.
+ *   - a fingerprint this key doesn't open: made elsewhere; this key was not
+ *     used, and the person is told so and shown the stored fingerprint.
+ *   - no fingerprint: not saved; say so and offer to try again.
+ *   - no clear answer: say so and offer to try again. Never "done".
+ * Before the tap, the screen closes by itself only on a read that shows a
+ * fingerprint exists; a failed read ('unknown') or anything else keeps the key
+ * on screen (Codex review of b69adf0, blockers 1 and 2).
  */
-export function SignupRecoveryKey({ onDone }) {
+export function SignupRecoveryKey({ onDone, wait }) {
   const e2ee = useContext(E2EEContext);
   const [key] = useState(() => e2ee.newRecoveryKey());
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  const [made, setMade] = useState(false);
-  const making = useRef(false); // from the tap on: a fingerprint appearing is this screen's own doing
+  const [problem, setProblem] = useState(null);
+  const [result, setResult] = useState(null); // { kind: 'mine' | 'other', fingerprint }
+  const tapped = useRef(false); // once tapped, only a read-back moves this screen
   const state = e2ee?.myIdentity?.state;
-  // Already has a fingerprint (made on another device, or a second mount): nothing to do here.
-  useEffect(() => { if (!making.current && state && state !== 'none') onDone(); }, [state, onDone]);
+  useEffect(() => { if (!tapped.current && IDENTITY_EXISTS_STATES.includes(state)) onDone(); }, [state, onDone]);
   const saved = async () => {
-    making.current = true; setBusy(true); setError(null);
-    try { await e2ee.createIdentity({ recoveryKey: key, isNewRecoveryKey: true }); setMade(true); }
-    catch (err) {
-      making.current = false;
-      // Someone made it meanwhile (another tab): this key was not stored, so don't keep showing it.
-      if (err.code === 'IDENTITY_EXISTS' || /already have an identity/i.test(err.message || '')) { onDone(); return; }
-      setError(err.message || String(err));
+    tapped.current = true; setBusy(true); setProblem(null);
+    let writeError = null;
+    try { await e2ee.createIdentity({ recoveryKey: key, isNewRecoveryKey: true }); }
+    catch (err) { writeError = err; }
+    try {
+      const r = await readBackIdentity(e2ee, key, wait);
+      if (r.kind === 'mine' || r.kind === 'other') setResult(r);
+      else if (r.kind === 'none') setProblem(writeError?.message ? `${K.signupNotSaved} ${writeError.message}` : K.signupNotSaved);
+      else setProblem(K.signupUnconfirmed);
     } finally { setBusy(false); }
   };
-  const fingerprint = e2ee?.myIdentity?.fingerprint;
+  const done = !!result?.fingerprint;
   return (
-    <div role="dialog" aria-modal="true" aria-label={made ? K.signupFingerprintTitle : K.signupTitle}
+    <div role="dialog" aria-modal="true" aria-label={done ? K.signupFingerprintTitle : K.signupTitle}
       style={{ position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,0.85)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
-      <div style={{ background: 'var(--bg-elevated)', border: made ? '1px solid var(--accent-green)' : 'none', padding: made ? '16px' : 0, width: '100%', maxWidth: '30rem', maxHeight: '90vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-        {!made ? (
+      <div style={{ background: 'var(--bg-elevated)', border: done ? '1px solid var(--accent-green)' : 'none', padding: done ? '16px' : 0, width: '100%', maxWidth: '30rem', maxHeight: '90vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        {!done ? (
           <>
             <NewRecoveryKeyCard recoveryKey={key} busy={busy} onSaved={saved} title={K.signupTitle} text={K.signupHint} />
-            {error && (
+            {busy && <div role="status" style={hint}>{K.signupSaving}</div>}
+            {problem && !busy && (
               <>
-                <div role="alert" style={warn('--accent-orange')}>{error}</div>
+                <div role="alert" style={warn('--accent-orange')}>{problem}</div>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  <button type="button" disabled={busy} style={buttonStyle('--accent-green', busy)} onClick={saved}>{K.signupRetry}</button>
-                  <button type="button" disabled={busy} style={buttonStyle('--border-primary', busy)} onClick={onDone}>{K.later}</button>
+                  <button type="button" style={buttonStyle('--accent-green', false)} onClick={saved}>{K.signupRetry}</button>
+                  <button type="button" style={buttonStyle('--border-primary', false)} onClick={onDone}>{K.later}</button>
                 </div>
               </>
             )}
@@ -434,7 +449,8 @@ export function SignupRecoveryKey({ onDone }) {
         ) : (
           <>
             <div style={{ ...mono, color: 'var(--accent-teal)', fontSize: '0.85rem' }}>{K.signupFingerprintTitle.toUpperCase()}</div>
-            {fingerprint ? <FingerprintText fingerprint={fingerprint} size="1rem" /> : <div style={hint}>…</div>}
+            {result.kind === 'other' && <div role="alert" style={warn('--accent-amber')}>{K.signupMadeElsewhere}</div>}
+            <div data-signup-fingerprint><FingerprintText fingerprint={result.fingerprint} size="1rem" /></div>
             <div style={hint}>{K.signupFingerprintHint}</div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button type="button" style={buttonStyle('--accent-green', false)} onClick={onDone}>{K.signupContinue}</button>
