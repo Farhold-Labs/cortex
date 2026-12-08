@@ -7282,6 +7282,14 @@ const mfaLimiter = rateLimit({
   message: { error: 'Too many MFA attempts, please try again later' }
 });
 
+// A six-digit code sent by email: 100000 to 999999, every one equally likely.
+// From the system's secure generator (CORTEX-SEC-014). Math.random() is
+// predictable to someone who has seen enough of its output, and this code is a
+// second factor.
+function newEmailedMfaCode() {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
 // Get MFA status for current user
 app.get('/api/auth/mfa/status', authenticateToken, (req, res) => {
   try {
@@ -7447,7 +7455,7 @@ app.post('/api/auth/mfa/email/enable', authenticateToken, async (req, res) => {
     }
 
     // Send test code to verify email works
-    const testCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const testCode = newEmailedMfaCode();
     const emailService = getEmailService();
 
     if (!emailService.configured) {
@@ -7568,7 +7576,7 @@ app.post('/api/auth/mfa/email/disable/request', authenticateToken, mfaLimiter, a
     }
 
     // Generate and send verification code
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const code = newEmailedMfaCode();
     const codeHash = crypto.createHash('sha256').update(code).digest('hex');
 
     // Create challenge for verification
@@ -7736,7 +7744,7 @@ app.post('/api/auth/mfa/send-email-code', mfaLimiter, async (req, res) => {
     }
 
     // Generate and send code
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const code = newEmailedMfaCode();
 
     const emailService = getEmailService();
     if (!emailService.configured) {
