@@ -11870,22 +11870,66 @@ export class DatabaseSQLite {
   // are stored, never a usable secret. One pending replacement per kind and
   // subject: regenerating again replaces the unconfirmed one, which nobody has.
 
+  //
+  // Every waiting replacement has a `revision`: random, made when it is stored
+  // and never changed (recovery-key receipt, 2026-12). A confirmation names
+  // the revision it saw, and only that one is put in place. Confirming "the
+  // one waiting" put a later replacement in place of the working credential
+  // when two renewals overlapped.
+
+  /** Store a replacement, in place of any still waiting. @returns {string} its revision */
   setHandover(kind, subjectId, payload) {
+    const revision = crypto.randomBytes(16).toString('hex');
     this.db.prepare(`
       INSERT INTO credential_handovers (kind, subject_id, payload, created_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(kind, subject_id) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at
-    `).run(kind, subjectId, JSON.stringify(payload), new Date().toISOString());
+    `).run(kind, subjectId, JSON.stringify({ ...payload, revision }), new Date().toISOString());
+    return revision;
   }
 
+  /**
+   * The replacement waiting, with its revision. One stored before revisions
+   * existed is given one now, only if it still has none (so two readers get
+   * the same), and the revision is read back with the payload it belongs to.
+   */
   getHandover(kind, subjectId) {
-    const r = this.db.prepare('SELECT payload, created_at FROM credential_handovers WHERE kind = ? AND subject_id = ?')
-      .get(kind, subjectId);
+    const read = () => this.db.prepare('SELECT payload, created_at FROM credential_handovers WHERE kind = ? AND subject_id = ?').get(kind, subjectId);
+    let r = read();
     if (!r) return null;
-    try { return { payload: JSON.parse(r.payload), createdAt: r.created_at }; } catch { return null; }
+    let payload;
+    try { payload = JSON.parse(r.payload); } catch { return null; }
+    if (!payload?.revision) {
+      const revision = crypto.randomBytes(16).toString('hex');
+      this.db.prepare('UPDATE credential_handovers SET payload = ? WHERE kind = ? AND subject_id = ? AND payload = ?')
+        .run(JSON.stringify({ ...payload, revision }), kind, subjectId, r.payload);
+      r = read();
+      if (!r) return null;
+      try { payload = JSON.parse(r.payload); } catch { return null; }
+      if (!payload?.revision) return null;
+    }
+    return { payload, createdAt: r.created_at, revision: payload.revision };
   }
 
-  // Take the pending replacement, if it is still there. Two confirmations
-  // racing each other get it once.
+  /**
+   * Put a named replacement in place: take it only if `revision` is still the
+   * one waiting, and run `apply(payload)` in the same transaction. A throw in
+   * `apply` rolls everything back, so the waiting one and the current one both
+   * stay. @returns {{ payload, result } | null} null when stale or missing
+   */
+  promoteHandover(kind, subjectId, revision, apply) {
+    if (typeof revision !== 'string' || !revision) return null;
+    return this.atomically(() => {
+      const r = this.db.prepare(`
+        DELETE FROM credential_handovers WHERE kind = ? AND subject_id = ? AND json_extract(payload, '$.revision') = ? RETURNING payload
+      `).get(kind, subjectId, revision);
+      if (!r) return null;
+      const payload = JSON.parse(r.payload);
+      return { payload, result: apply(payload) };
+    });
+  }
+
+  // Take the pending replacement, whichever it is. Only for clean-up and for
+  // receipts that identify it themselves; a confirmation uses promoteHandover.
   takeHandover(kind, subjectId) {
     const r = this.db.prepare('DELETE FROM credential_handovers WHERE kind = ? AND subject_id = ? RETURNING payload')
       .get(kind, subjectId);

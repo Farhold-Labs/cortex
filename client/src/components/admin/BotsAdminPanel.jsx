@@ -18,6 +18,8 @@ const BotsAdminPanel = ({ fetchAPI, showToast, isMobile, isOpen, onToggle }) => 
   const [newApiKey, setNewApiKey] = useState(null);
   // The bot whose old key still works beside the new one (v2.146.1).
   const [oldKeyBotId, setOldKeyBotId] = useState(null);
+  // The revision of the key shown, named when retiring the old one (2026-12).
+  const [newKeyRevision, setNewKeyRevision] = useState(null);
   const [newWebhookSecret, setNewWebhookSecret] = useState(null);
   const [postingTokens, setPostingTokens] = useState([]);
 
@@ -113,6 +115,7 @@ const BotsAdminPanel = ({ fetchAPI, showToast, isMobile, isOpen, onToggle }) => 
       const data = await fetchAPI(`/admin/bots/${botId}/regenerate`, { method: 'POST' });
       setNewApiKey(data.apiKey);
       setOldKeyBotId(data.oldKeyActive ? botId : null);
+      setNewKeyRevision(data.revision || null);
       setNewWebhookSecret(null);
       setShowApiKeyModal(true);
       showToast('API key regenerated', 'success');
@@ -485,7 +488,8 @@ const BotsAdminPanel = ({ fetchAPI, showToast, isMobile, isOpen, onToggle }) => 
                 <button
                   onClick={async () => {
                     try {
-                      await fetchAPI(`/admin/bots/${oldKeyBotId}/regenerate/confirm`, { method: 'POST' });
+                      // Names the key shown, by its revision (2026-12).
+                      await fetchAPI(`/admin/bots/${oldKeyBotId}/regenerate/confirm`, { method: 'POST', body: { revision: newKeyRevision } });
                       setOldKeyBotId(null);
                       showToast('Old key retired', 'success');
                     } catch (err) {

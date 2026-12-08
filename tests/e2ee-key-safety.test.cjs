@@ -129,9 +129,10 @@ test('server: registering over existing keys is refused, and they still open the
   assert.equal((await s.api('POST', '/e2ee/keys/register', p.token, wire(fresh))).status, 200);
   // On purpose: a rotation, which waits for its confirmation.
   const next = await c.setupUserE2EE(PASSWORD);
-  assert.equal((await s.api('POST', '/e2ee/keys/rotate', p.token, wire(next))).body.pendingConfirm, true);
+  const rotated = await s.api('POST', '/e2ee/keys/rotate', p.token, wire(next));
+  assert.equal(rotated.body.pendingConfirm, true);
   assert.equal((await s.api('GET', '/e2ee/keys/me', p.token)).body.publicKey, fresh.publicKey);
-  assert.equal((await s.api('POST', '/e2ee/keys/rotate/confirm', p.token)).body.confirmed, true);
+  assert.equal((await s.api('POST', '/e2ee/keys/rotate/confirm', p.token, { revision: rotated.body.revision })).body.confirmed, true);
   assert.equal((await s.api('GET', '/e2ee/keys/me', p.token)).body.publicKey, next.publicKey);
   // A new password for the same keys, as a password change does.
   const again = await c.reencryptPrivateKey(next.keyPair.privateKey, 'Changed-password1');

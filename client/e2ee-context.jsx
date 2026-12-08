@@ -541,7 +541,10 @@ export function E2EEProvider({ children, token, API_URL }) {
       } catch (err) {
         if (!pending?.encryptedPrivateKey) throw err;
         privKey = await crypto.recoverPrivateKey(recoveryPassphrase, pending.encryptedPrivateKey, pending.recoverySalt);
-        await fetchAPI('/e2ee/recovery/confirm', { method: 'POST' }).catch(() => {});
+        // The receipt names the waiting wrap this key opened (2026-12): if a
+        // newer renewal replaced it meanwhile, nothing is put in place. Its
+        // failure doesn't fail the recovery.
+        await fetchAPI('/e2ee/recovery/confirm', { method: 'POST', body: JSON.stringify({ revision: pending.revision }) }).catch(() => {});
       }
 
       // Fetch public key
@@ -1375,9 +1378,31 @@ export function E2EEProvider({ children, token, API_URL }) {
         identityProof: await crypto.signIdentityRewrap(identity.privateKey, { userId: me.userId, wrappedIdentity, identitySalt }),
       });
     }
-    await fetchJSON('/e2ee/recovery/regenerate', { method: 'POST', body: JSON.stringify(body) });
-    return { success: true, recoveryKey: recovery.recoveryKey };
+    const answer = await fetchJSON('/e2ee/recovery/regenerate', { method: 'POST', body: JSON.stringify(body) });
+    // `revision` names this key when confirming it (2026-12).
+    return { success: true, recoveryKey: recovery.recoveryKey, revision: answer?.revision || null };
   }, [token, privateKey, fetchAPI, fetchJSON, openIdentity, getSealIdentity]);
+
+  /**
+   * Where a recovery key stands, read from the server, for an answer that
+   * was lost or refused: 'current' (it is the recovery key now), 'waiting'
+   * (still waiting to be confirmed), 'neither' (it was replaced, or never
+   * stored), or 'unknown' (couldn't ask). Never guesses.
+   */
+  const recoveryKeyStanding = useCallback(async (recoveryKey) => {
+    let data;
+    try {
+      const res = await fetchAPI('/e2ee/recovery');
+      if (!res.ok) return 'unknown';
+      data = await res.json();
+    } catch { return 'unknown'; }
+    const opensWrap = (w) => w?.encryptedPrivateKey
+      ? crypto.recoverPrivateKey(recoveryKey, w.encryptedPrivateKey, w.recoverySalt).then(() => true, () => false)
+      : Promise.resolve(false);
+    if (await opensWrap(data)) return 'current';
+    if (await opensWrap(data.pending)) return 'waiting';
+    return 'neither';
+  }, [fetchAPI]);
 
   useEffect(() => {
     if (privateKey && publicKeyBase64) refreshIdentity();
@@ -2322,6 +2347,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     unlockE2EE,
     recoverWithPassphrase,
     regenerateRecoveryKey,
+    recoveryKeyStanding,
     reencryptWithPassword,
     resetE2EEKeys,
     clearE2EE,

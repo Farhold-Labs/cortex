@@ -383,6 +383,13 @@ token that did not work).
 | Guest cancel link | sent with each event reminder | never: every link a guest was sent works until the RSVP goes |
 | Session (`/api/auth/renew`, `/api/auth/refresh`) | — | the new token is first used |
 
+**Confirmations name what they confirm (2026-12).** Each waiting replacement has a `revision`.
+- **Where it comes from:** the answer that made it (`revision` beside `pendingConfirm` or `oldKeyActive`), and `pending.revision` in `GET /api/e2ee/recovery` and `GET /api/e2ee/identity`.
+- **How to confirm:** send `{ revision }` with the confirmation. Only that replacement is put in place, together with anything it carries (an E2EE recovery key's identity wrap), in one transaction.
+- **A different or missing `revision`:** 409 and nothing changes. The codes are `RECOVERY_STALE`, `RECOVERY_CODES_STALE`, `KEYPAIR_STALE`, or `retiredOld: false` for a bot. That covers a newer replacement made meanwhile, one already confirmed, and an app that sends none.
+- **A failed write:** 500, with the current credential and the waiting one both kept.
+- **Sign-in with a waiting MFA code, or a bot using its new key:** the code or key itself names its replacement.
+
 #### POST /api/auth/refresh
 
 Refresh the current session by issuing a new JWT token. Requires a valid (non-expired) token and the user's password. Creates a new session; the old one is retired when the new token is first used (v2.146.1), not before. Rate-limited.

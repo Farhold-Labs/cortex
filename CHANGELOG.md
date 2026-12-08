@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **[SECURITY] Confirming a new recovery key confirms that key, not whichever one is waiting.**
+  - **The defect (since v2.146.1):** a new recovery key waits until you confirm you saved it, or recover with it. The confirmation didn't say which key it was for. Make a new key on one device, and another on a second device or tab, then confirm the first: the second was put in place, though nobody had confirmed saving it. The old key stopped working too. Since v2.150.0 that key also carries your fingerprint.
+  - **The same pattern applied to** MFA recovery codes, a rotated keypair and an administrator retiring a bot's old key.
+  - **The fix:** every waiting replacement now has a `revision`. The answer that made it returns it, and so do `GET /api/e2ee/recovery` and `GET /api/e2ee/identity` with the waiting wrap.
+    - **A confirmation must name the revision.** Only that one is put in place, and the recovery wrap and the fingerprint's wrap go in together, in one transaction.
+    - **A stale or missing revision** is 409 and nothing changes.
+    - **A failed write** keeps both the current key and the waiting one.
+    - **Recovering with a waiting key** sends the revision of the wrap it opened.
+    - **Settings,** when a confirmation is refused or gets no clear answer, asks the server where the key stands before saying anything. It never claims the old key still works without knowing.
+    - **A waiting key stored before this** is given a revision the first time it is read.
+  - **Verified:** `tests/recovery-receipt.test.cjs`, 11 tests with real encryption on a disposable server.
+    - Two renewals, then confirming the first, by hand and while recovering.
+    - Two confirmations at once.
+    - A failure injected between the two writes.
+    - An app that sends no revision.
+    - A waiting key from before.
+    - MFA codes, bot keys, and the logs.
+    - The keys and identity are unchanged throughout.
+  - **Counterfactual:** against the previous server, 9 of the 10 server tests fail. In the first, confirming the first renewal put the second in place.
+  - The existing handover tests now pass the revision.
+
 ## [2.180.0] - unreleased
 
 ### Changed
