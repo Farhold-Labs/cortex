@@ -7,8 +7,13 @@ import { unsubscribeFromPush } from '../utils/pwa.js';
 // it is shown before the network answers, so it must never outlive its owner.
 import { clearAllCache } from '../utils/waveCache.js';
 import { signOutOnServer, LOGOUT_UNCONFIRMED_NOTICE } from '../utils/logoutResult.js';
+import { checkSession, setRevocationClaimHandler, isSocketAuthenticated } from '../utils/sessionWatch.js';
 import { AuthContext } from '../hooks/useAPI.js';
 import { LoadingSpinner } from '../components/ui/SimpleComponents.jsx';
+
+// How often a signed-in screen without an authenticated socket asks whether
+// its session still stands (2026-12). A test may shorten it.
+const SESSION_WATCH_MS = (typeof window !== 'undefined' && window.__cortexSessionWatchMs) || 15000;
 
 // How often to check expiry
 const EXPIRY_CHECK_INTERVAL_MS = 30 * 1000; // 30 seconds
@@ -210,17 +215,62 @@ function AuthProvider({ children }) {
 
   // When rotation fails terminally (reuse detected, revoked, idle window over)
   // there is nothing to recover — clear local state and show the login screen.
-  useEffect(() => {
-    setSessionLostHandler((code) => {
-      console.warn(`🔒 Session ended (${code}) — signing out.`);
-      pendingPasswordRef.current = null;
-      storage.removeToken(); storage.removeUser(); clearAllCache(); storage.removeSessionStart();
-      storage.removeRefreshToken(); storage.removeSessionExpiresAt();
-      setSessionExpired(false); setSessionExpiring(false); setSessionExpiresAt(null);
-      setToken(null); setUser(null);
-    });
-    return () => setSessionLostHandler(null);
+  const dropEndedSession = useCallback((code) => {
+    console.warn(`🔒 Session ended (${code}) — signing out.`);
+    pendingPasswordRef.current = null;
+    storage.removeToken(); storage.removeUser(); clearAllCache(); storage.removeSessionStart();
+    storage.removeRefreshToken(); storage.removeSessionExpiresAt();
+    setSessionExpired(false); setSessionExpiring(false); setSessionExpiresAt(null);
+    setToken(null); setUser(null);
   }, []);
+  useEffect(() => {
+    setSessionLostHandler(dropEndedSession);
+    return () => setSessionLostHandler(null);
+  }, [dropEndedSession]);
+
+  // An ended session is noticed promptly, on every screen (2026-12). A socket
+  // saying so, coming back to the app, and, while no authenticated socket is
+  // up (the encryption screens have none), every 15 s: each asks the server
+  // once whether this sign-in still stands. Only a clear "it ended" signs this
+  // device out, the same way an ended refresh does; an outage changes nothing.
+  // Nothing about encryption is cleared beyond what any sign-out clears.
+  const checkingRef = useRef(null);
+  const lastCheckRef = useRef(0);
+  useEffect(() => {
+    if (!token) return undefined;
+    const confirm = (why, force = false) => {
+      if (checkingRef.current) return checkingRef.current;
+      if (!force && Date.now() - lastCheckRef.current < 3000) return null;
+      lastCheckRef.current = Date.now();
+      const asked = storage.getToken();
+      checkingRef.current = checkSession({
+        fetchImpl: fetch, apiUrl: API_URL, token: asked,
+        refresh: refreshAccessToken, hasRefresh: hasRefreshToken,
+      }).then((verdict) => {
+        // Signed in again meanwhile: the answer was about another session.
+        if (verdict === 'revoked' && (storage.getToken() === asked || !storage.getToken())) dropEndedSession(why);
+        return verdict;
+      }).finally(() => { checkingRef.current = null; });
+      return checkingRef.current;
+    };
+    // A claim with no reason (a socket closed for its rate) is checked no
+    // more than every 3 s; one naming why is checked at once.
+    setRevocationClaimHandler((why) => confirm(why || 'socket', !!why));
+    const onVisible = () => { if (document.visibilityState === 'visible') confirm('visible'); };
+    const onFocus = () => confirm('focus');
+    const onOnline = () => confirm('online', true);
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+    const timer = setInterval(() => { if (!isSocketAuthenticated()) confirm('no-socket'); }, SESSION_WATCH_MS);
+    return () => {
+      setRevocationClaimHandler(null);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+      clearInterval(timer);
+    };
+  }, [token, dropEndedSession]);
 
   // Adopt tokens rotated by other parts of the app (useAPI retries, the
   // background timer) so React state does not keep serving a stale one.

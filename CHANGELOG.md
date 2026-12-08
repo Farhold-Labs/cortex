@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **An ended session shows the sign-in page at once, on every screen.** "Log out all other devices", a staff password reset and Force Logout already ended the other devices' access straight away. But their screens went on looking signed in until some later request failed, and the encryption screens, which have no socket, never noticed. That was found in the 2.179.2 QA checks.
+  - **When the server closes a socket** for an ended session (`auth_error` with `SESSION_REVOKED`, or close 1008), the app treats it as a claim. It checks the sign-in once (`GET /api/auth/session-check`, plus at most one refresh) and goes to sign-in only on a clear answer that it ended.
+  - **A server outage, a 5xx or a timeout** changes nothing, so a dropped connection signs no one out.
+  - **While no authenticated socket is up,** as on the encryption screens, the same check runs every 15 s. It also runs on coming back to the app.
+  - **Signing out this way** clears what any ended session clears, and nothing more.
+  - **Verified in two real browsers** on a throwaway server:
+    - "log out other devices", Force Logout and a staff reset reached the sign-in page in about 0.2 s;
+    - the encryption unlock screen in 14.6 s;
+    - a 25-second server outage signed nobody out.
+    - With v2.180.0 none of the four reached it within 30 to 40 s.
+  - `tests/session-watch.test.cjs` covers what each answer means.
+
 ## [2.180.0] - unreleased
 
 ### Changed

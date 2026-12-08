@@ -6179,6 +6179,17 @@ app.post('/api/auth/logout', answerIfAlreadySignedOut, authenticateToken, (req, 
 // The proof is a short-lived signed token rather than server state, because the
 // access token rotates roughly hourly and session-bound state would be lost
 // every rotation.
+// Is this sign-in still good? (2026-12, client session sync.) Answered by the
+// same checks as every authenticated request, and nothing else: 200 while it
+// is, 401 SESSION_REVOKED / SESSION_EXPIRED when it was ended, 401
+// TOKEN_EXPIRED when only the access token is old, 403 when the account was
+// moderated, 503 when it can't be told. The app asks when a socket says the
+// session ended, and on its encryption screens, which have no socket.
+app.get('/api/auth/session-check', authenticateToken, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ ok: true });
+});
+
 app.post('/api/auth/step-up', loginLimiter, authenticateToken, async (req, res) => {
   const password = req.body?.password;
   if (!password) return res.status(400).json({ error: 'Password is required' });
