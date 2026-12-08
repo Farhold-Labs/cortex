@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { T } from '../../config/terminology.js';
 import CommunitySettingsPanel from './CommunitySettingsPanel.jsx';
 import CollapsibleSection from '../ui/CollapsibleSection.jsx';
-import { useModalDismiss } from '../../hooks/useModalDismiss.js';
+import { GlowText } from '../ui/SimpleComponents.jsx';
 
 /**
  * Managing communities (v2.99.0, Phase 6 — rebuilt).
@@ -24,6 +24,12 @@ import { useModalDismiss } from '../../hooks/useModalDismiss.js';
  * v2.124.0: when it opens on a Community, that Community's manager comes first
  * and everything else (switching, creating, joining, browsing) folds into one
  * YOUR COMMUNITIES section, so the screen is no longer a long scroll.
+ *
+ * v2.180.0: a page, laid out like Settings, instead of a popup. The popup was
+ * 680px wide and 85% of the height, so every section was squeezed into it.
+ * Now it fills the main area, its sections are Settings-sized, and ← BACK (or
+ * the system back) returns to where it was opened from. `onClose` is that way
+ * back.
  */
 const CommunityPanel = ({ fetchAPI, showToast, onClose, onChanged, initialCommunityId = null, focus = null, voiceEnabled = false, isMobile = false }) => {
   const [communities, setCommunities] = useState([]);
@@ -40,17 +46,6 @@ const CommunityPanel = ({ fetchAPI, showToast, onClose, onChanged, initialCommun
   // the caller asked for something that lives in it.
   const [listOpen, setListOpen] = useState(!initialCommunityId || ['create', 'join', 'browse'].includes(focus));
 
-  /**
-   * What a stray backdrop click would cost.
-   *
-   * An OPEN CREATE FORM counts, even with nothing typed in it yet. Opening it
-   * is already an intention, and losing the form because the pointer landed an
-   * inch wide is the annoyance being fixed — not merely losing the characters.
-   */
-  const hasUnsavedInput = () =>
-    Boolean(creating || newName.trim() || joinToken.trim() || search.trim());
-
-  const { backdropProps, bumped } = useModalDismiss({ onClose, hasUnsavedInput });
   const [search, setSearch] = useState('');
 
   const loadMine = useCallback(async () => {
@@ -165,23 +160,6 @@ const CommunityPanel = ({ fetchAPI, showToast, onClose, onChanged, initialCommun
     }
   };
 
-  // Matches the other modals: the same dim, the same solid surface.
-  //
-  // This panel used `--bg-secondary`, which is declared in exactly ONE of the
-  // sixteen themes — so on every other theme the variable was unset and the
-  // panel had no background at all. Only the overlay's dimming stood between
-  // the text behind it and the text in front, which is why it read as a
-  // deliberate transparency effect rather than as a missing colour.
-  const overlay = {
-    position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)',
-    display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem',
-  };
-  const sheet = {
-    background: 'var(--bg-elevated)', border: '1px solid var(--accent-amber)40',
-    borderRadius: 4, padding: '1rem', width: 'min(680px, 100%)',
-    maxHeight: '85vh', overflowY: 'auto',
-    boxShadow: '0 8px 40px rgba(0,0,0,0.6)',
-  };
   const btn = (active) => ({
     padding: '0.45rem 0.6rem', marginRight: '0.35rem', marginBottom: '0.35rem',
     cursor: 'pointer', fontFamily: 'inherit', fontSize: '0.8rem',
@@ -192,13 +170,11 @@ const CommunityPanel = ({ fetchAPI, showToast, onClose, onChanged, initialCommun
   const input = { width: '100%', padding: '0.45rem', fontFamily: 'inherit', marginBottom: '0.4rem' };
 
   return (
-    <div style={overlay} {...backdropProps}>
-      <div style={{ ...sheet, ...(bumped ? { borderColor: 'var(--accent-amber)' } : {}) }} onClick={e => e.stopPropagation()}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div style={{ color: 'var(--accent-amber)', fontSize: '0.8rem', letterSpacing: '0.1em' }}>
-            COMMUNITIES
-          </div>
-          <button onClick={onClose} style={btn(false)}>Close</button>
+    <div style={{ flex: 1, padding: isMobile ? '16px' : '20px', overflowY: 'auto' }}>
+      <div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <button onClick={onClose} aria-label="Back" style={{ ...btn(false), marginRight: 0, marginBottom: 0, minHeight: isMobile ? '36px' : 'auto' }}>← BACK</button>
+          <GlowText color="var(--accent-amber)" size="1.1rem">COMMUNITIES</GlowText>
         </div>
 
         {loading ? (
@@ -206,9 +182,9 @@ const CommunityPanel = ({ fetchAPI, showToast, onClose, onChanged, initialCommun
         ) : (
           <>
             {detail && (
-              <div style={{ marginTop: '0.6rem' }}>
+              <div style={{ marginTop: '16px' }}>
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <span style={{ color: 'var(--accent-amber)', fontSize: '0.95rem' }}>{detail.community.name}</span>
+                  <span style={{ color: 'var(--text-primary)', fontSize: '1.1rem' }}>{detail.community.name}</span>
                   <span style={{ color: 'var(--text-dim)', fontSize: '0.7rem', letterSpacing: '0.05em' }}>
                     {(detail.community.visibility || '').toUpperCase()}
                     {detail.myRoles?.length ? ` · ${(detail.myRoles[0].name || '').toUpperCase()}` : ''}
@@ -236,7 +212,6 @@ const CommunityPanel = ({ fetchAPI, showToast, onClose, onChanged, initialCommun
               isOpen={listOpen}
               onToggle={() => setListOpen(o => !o)}
               isMobile={isMobile}
-              dense
             >
               <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem', marginBottom: '0.6rem', lineHeight: 1.4 }}>
                 A community holds channels; a channel holds {T.waves}. Channels appear in the {T.wave} list

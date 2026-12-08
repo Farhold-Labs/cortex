@@ -711,12 +711,32 @@ function MainApp({ sharePingId }) {
   // On a phone, back from a Community's panel goes home (v2.125.0). Armed only
   // once the panel is on screen without a wave over it: a wave pushes its own
   // back entry, and ours must sit beneath it, not above.
+  //
+  // The Community page (v2.180.0) also stacks above it, so opening that page
+  // leaves this armed. Disarming there dropped the panel's entry in the same
+  // moment the page pushed its own, and the page took that pop for back and
+  // closed at once.
   const [panelBackArmed, setPanelBackArmed] = useState(false);
   useEffect(() => {
-    if (!isMobile || !openContainerValid || activeView !== 'waves') setPanelBackArmed(false);
+    if (!isMobile || !openContainerValid || (activeView !== 'waves' && activeView !== 'community')) setPanelBackArmed(false);
     else if (!selectedWave) setPanelBackArmed(true);
   }, [isMobile, openContainerValid, activeView, selectedWave]);
   useSystemBack(panelBackArmed, () => setOpenContainer(null), { marker: 'cortex-panel' });
+
+  // Managing Communities is a page (v2.180.0), shown in place of the current
+  // view like Settings, not a popup over it. ← BACK and the system back return
+  // to the view it was opened from; any other navigation simply leaves it.
+  const communityReturnRef = useRef('waves');
+  const openCommunityPage = useCallback((communityId, focus) => {
+    setActiveView(v => { if (v !== 'community') communityReturnRef.current = v; return 'community'; });
+    setCommunityPanelFor({ communityId, focus });
+  }, []);
+  const closeCommunityPage = useCallback(() => {
+    setCommunityPanelFor(null);
+    setActiveView(v => (v === 'community' ? communityReturnRef.current || 'waves' : v));
+  }, []);
+  useEffect(() => { if (activeView !== 'community') setCommunityPanelFor(null); }, [activeView]);
+  useSystemBack(activeView === 'community' && !!communityPanelFor, closeCommunityPage, { marker: 'cortex-community' });
   // channel id → whether it is a stage (v2.119.0). Pushed with presence, so a
   // channel switched to a stage changes for everyone without a reload.
   const [voiceStage, setVoiceStage] = useState({});
@@ -2501,9 +2521,8 @@ function MainApp({ sharePingId }) {
                   onLeaveVoice={() => globalVoiceCall.leaveCall()}
                   onModerateVoice={handleModerateVoice}
                   myUserId={user?.id}
-                  onManageCommunities={(focus) => setCommunityPanelFor({ communityId: null, focus })}
-                  onManageCommunity={(channel, focus) =>
-                    setCommunityPanelFor({ communityId: channel.communityId, focus })}
+                  onManageCommunities={(focus) => openCommunityPage(null, focus)}
+                  onManageCommunity={(channel, focus) => openCommunityPage(channel.communityId, focus)}
                   onNewWaveIn={handleNewWaveIn}
                   ghostMode={ghostMode}
                   onToggleGhostProtocol={handleToggleGhostProtocol}
@@ -2813,6 +2832,20 @@ function MainApp({ sharePingId }) {
           />
         )}
 
+        {activeView === 'community' && communityPanelFor && (
+          <CommunityPanel
+            key={`${communityPanelFor.communityId || 'all'}:${communityPanelFor.focus || ''}`}
+            fetchAPI={fetchAPI}
+            showToast={showToastMsg}
+            initialCommunityId={communityPanelFor.communityId}
+            focus={communityPanelFor.focus}
+            voiceEnabled={voiceEnabled}
+            isMobile={isMobile}
+            onClose={closeCommunityPage}
+            onChanged={() => { loadCommunityChannels(); loadWaves(); }}
+          />
+        )}
+
         {activeView === 'settings' && (
           <ProfileSettings user={user} fetchAPI={fetchAPI} showToast={showToastMsg} onUserUpdate={updateUser} onLogout={logout} federationRequestsRefresh={federationRequestsRefresh} onNotifPrefsChange={updateNotifPrefs} />
         )}
@@ -2888,19 +2921,6 @@ function MainApp({ sharePingId }) {
       {instanceFeaturesLoaded && instanceFeatures.communities && (
         <OwnershipOffers fetchAPI={fetchAPI} showToast={showToastMsg} isMobile={isMobile}
           onChanged={() => { loadCommunityChannels(); loadWaves(); }} />
-      )}
-
-      {communityPanelFor && (
-        <CommunityPanel
-          fetchAPI={fetchAPI}
-          showToast={showToastMsg}
-          initialCommunityId={communityPanelFor.communityId}
-          focus={communityPanelFor.focus}
-          voiceEnabled={voiceEnabled}
-          isMobile={isMobile}
-          onClose={() => setCommunityPanelFor(null)}
-          onChanged={() => { loadCommunityChannels(); loadWaves(); }}
-        />
       )}
 
       <CategoryManagementModal

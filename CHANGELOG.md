@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.180.0] - unreleased
+
+### Changed
+- **Managing Communities is a page, laid out like Settings, instead of a popup.** The popup was at most 680px wide and 85% of the screen tall, and a Community's eight sections (About, Channels, Waves to review, Members, Invites, Roles, Activity, Leave or close) were squeezed into it in their compact size.
+  - It now fills the main area, like Settings, with the same full-size collapsible sections, one open at a time. ← BACK, or the phone's or browser's back, returns to where it was opened from. Choosing WAVES, FEED or another view also leaves it.
+  - It opens from the same places: the list's ⋮ (Manage Communities), and a Community's ⋮ (Manage Community, New Channel, Invite People).
+  - Nothing it can do has changed, and the server still decides what each person may do.
+- **Fixed with it:** on a phone, opening Manage Community from inside a Community's own panel closed the page at once. The panel dropped its back entry at the moment the page added its own, and the page took that for back. The panel's entry now stays beneath the page: one back closes the page, the next closes the panel.
+
+  Verified:
+  - `tests/community-page.test.cjs` pins the page, its section size, where it's mounted and the back-stack rule; it fails on the old files.
+  - Headless Chrome on a throwaway server, desktop and phone, 17 of 17:
+    - both ways in open a page in the main area at full width, not a popup;
+    - the Community's name and sections show, and a section opens in place;
+    - ← BACK and the system back both return, and the app stays open;
+    - on a phone, from a Community's panel, one back closes only the page and a second goes to the list.
+  - Before the back-stack fix, the panel case failed.
+
 ## [2.179.4] - unreleased
 
 ### Changed
