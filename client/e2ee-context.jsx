@@ -18,6 +18,10 @@ import { askE2EEStatus, statesNoKeys } from './src/utils/e2eeStatus.js';
 import { refreshingFetch } from './src/utils/refreshingFetch.js';
 
 // ============ Constants ============
+// Paths whose requests are time-limited (see fetchAPI): recovery and identity.
+const BOUNDED_PATHS = /^\/e2ee\/(identity|recovery|keys\/update)(\/|\?|$)/;
+// 15 s; a test may shorten it.
+const recoveryTimeoutMs = () => (typeof window !== 'undefined' && window.__cortexRecoveryTimeoutMs) || 15000;
 const WAVE_KEY_CACHE_MAX = 100;  // Max cached wave keys
 
 // Session storage keys (cleared when browser closes)
@@ -136,6 +140,11 @@ export function E2EEProvider({ children, token, API_URL }) {
   // another device), 'outdated' (this page holds keys the server no longer
   // has, v2.150.1), 'mismatch' (the statement served doesn't check), 'unknown'.
   const [myIdentity, setMyIdentity] = useState(null);
+  // Sign-up's recovery key and fingerprint, still owed (2026-12): null not
+  // known yet, 'owed', 'done', or 'unknown' when it couldn't be asked. Read
+  // from the server after every unlock, never kept only in a screen's state,
+  // so a reload or an outage can't let the app open without them.
+  const [enrollment, setEnrollment] = useState(null);
   const myFingerprint = myIdentity?.fingerprint || null;
   // Who this device is, as format-2 seals name people: { userId, nodeName } (v2.149.0).
   const sealIdentityRef = useRef(null);
@@ -292,10 +301,29 @@ export function E2EEProvider({ children, token, API_URL }) {
   }, [token]);
 
   // Fetch helper. Refreshes an expired access token and asks again.
-  const fetchAPI = useCallback((path, options = {}) => refreshingFetch(`${API_URL}${path}`, {
-    ...options,
-    headers: { 'Content-Type': 'application/json', ...options.headers }
-  }, token), [API_URL, token]);
+  //
+  // Requests about the recovery key and the fingerprint have a time limit
+  // (2026-12): one that never answers used to hold the screen that depends on
+  // it for good. Past the limit the request is cancelled and the call fails
+  // with `code: 'TIMEOUT'`, which callers treat as "unknown", never as "it
+  // failed": a write may have committed, so they read back before trying again.
+  const fetchAPI = useCallback((path, options = {}) => {
+    const { timeoutMs, ...rest } = options;
+    const opts = { ...rest, headers: { 'Content-Type': 'application/json', ...rest.headers } };
+    const ms = timeoutMs ?? (BOUNDED_PATHS.test(path) ? recoveryTimeoutMs() : 0);
+    if (!ms) return refreshingFetch(`${API_URL}${path}`, opts, token);
+    const controller = new AbortController();
+    if (rest.signal) rest.signal.addEventListener('abort', () => controller.abort(), { once: true });
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(Object.assign(new Error('The server did not answer in time.'), { code: 'TIMEOUT' }));
+      }, ms);
+    });
+    return Promise.race([refreshingFetch(`${API_URL}${path}`, { ...opts, signal: controller.signal }, token), late])
+      .finally(() => clearTimeout(timer));
+  }, [API_URL, token]);
 
   // ============ E2EE Status Check ============
   const checkE2EEStatus = useCallback(async () => {
@@ -389,7 +417,10 @@ export function E2EEProvider({ children, token, API_URL }) {
   // { identity: true } makes your fingerprint with the recovery key, for a
   // setup that shows the person that key; automatic setup at registration
   // doesn't, so it leaves the fingerprint to IdentityPrompt (v2.150.0).
-  const setupE2EE = useCallback(async (passphrase, createRecoveryKey = true, rememberDuration = 'auto', { identity = false } = {}) => {
+  // { enrollment: true } (sign-up, 2026-12): the recovery key and fingerprint
+  // come after the keys, so the server records them as owed with the keys,
+  // in the same request; see `enrollment`.
+  const setupE2EE = useCallback(async (passphrase, createRecoveryKey = true, rememberDuration = 'auto', { identity = false, enrollment: owed = false } = {}) => {
     if (!token) throw new Error('Not authenticated');
 
     try {
@@ -402,7 +433,8 @@ export function E2EEProvider({ children, token, API_URL }) {
         body: JSON.stringify({
           publicKey: pubKeyBase64,
           encryptedPrivateKey,
-          salt
+          salt,
+          ...(owed ? { enrollmentPending: true } : {}),
         })
       });
 
@@ -1120,7 +1152,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       const me = await getSealIdentity();
       // Keys changed on another device while this page held the old ones
       // (v2.150.1): nothing can be signed for them here, so say so first.
-      const mine = await fetchAPI('/e2ee/keys/me');
+      const mine = await fetchAPI('/e2ee/keys/me', { timeoutMs: recoveryTimeoutMs() });
       if (mine.ok && (await mine.json()).publicKey !== publicKeyBase64) {
         const v = { state: 'outdated' }; setMyIdentity(v); return v;
       }
@@ -1159,6 +1191,44 @@ export function E2EEProvider({ children, token, API_URL }) {
       return null;
     }
   }, [privateKey, publicKeyBase64, getSealIdentity, fetchAPI, loadKeyRecords, applyRecords]);
+
+  /**
+   * Is sign-up's recovery key and fingerprint still owed? Asked of the server
+   * (`enrollmentPending` on /e2ee/keys/me), a few times, each time-limited.
+   * Only an answer moves `enrollment`; no answer is 'unknown', which the gate
+   * never treats as "nothing owed". A server from before the flag answers
+   * without it, which means nothing is owed (it never recorded any).
+   */
+  const enrollmentRunRef = useRef(0);
+  const checkEnrollment = useCallback(async (tries = [0, 1000, 2500]) => {
+    const run = ++enrollmentRunRef.current;
+    setEnrollment(prev => (prev === 'unknown' ? null : prev));
+    for (const ms of tries) {
+      if (ms) await new Promise(r => setTimeout(r, ms));
+      if (run !== enrollmentRunRef.current) return null;
+      try {
+        const res = await fetchAPI('/e2ee/keys/me', { timeoutMs: recoveryTimeoutMs() });
+        if (!res.ok) continue;
+        const body = await res.json();
+        if (!body || typeof body.publicKey !== 'string') continue;
+        if (run !== enrollmentRunRef.current) return null;
+        const v = body.enrollmentPending === true ? 'owed' : 'done';
+        setEnrollment(v);
+        return v;
+      } catch { /* time limit, network: try again */ }
+    }
+    if (run === enrollmentRunRef.current) setEnrollment('unknown');
+    return 'unknown';
+  }, [fetchAPI]);
+
+  // After every unlock, before the app opens (the gate waits for it).
+  useEffect(() => {
+    if (privateKey && publicKeyBase64) checkEnrollment();
+    else { enrollmentRunRef.current++; setEnrollment(null); }
+  }, [privateKey, publicKeyBase64]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** The recovery key and fingerprint are stored, shown by a read-back: nothing is owed. */
+  const enrollmentFinished = useCallback(() => { enrollmentRunRef.current++; setEnrollment('done'); }, []);
 
   /**
    * This person's signing key, for signing pings (v2.151.0): only when their
@@ -2130,6 +2200,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     wrapperChecksRef.current.clear();
     signerRef.current = null;
     setMyIdentity(null);
+    setEnrollment(null);
     setKeyChanges([]);
     clearSessionCache();
     sessionRestoreAttempted.current = false;
@@ -2371,6 +2442,9 @@ export function E2EEProvider({ children, token, API_URL }) {
     myFingerprint,
     myIdentity,
     refreshIdentity,
+    enrollment,
+    checkEnrollment,
+    enrollmentFinished,
     checkRecoveryKey,
     checkIdentityKey,
     createIdentity,

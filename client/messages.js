@@ -453,7 +453,7 @@ export const KEY_FINGERPRINT = {
   signupSaving: 'Saving, then checking it was saved…',
   signupNotSaved: "It wasn't saved. Your recovery key above is still the one to keep; try again.",
   signupUnconfirmed: "Couldn't confirm it was saved: the connection may have dropped. Keep the recovery key above and try again; nothing is made twice.",
-  signupMadeElsewhere: 'Your fingerprint was already set up in another window or on another device, with a different recovery key. The key shown before was not used: keep the one you saved there.',
+  signupMadeElsewhere: 'Your fingerprint was already set up in another window or on another device, with a different recovery key. The key shown here was not used and opens nothing: discard it, and keep the one you saved there.',
   newRecoveryTitle: 'Your new recovery key',
   newRecoveryHint: 'Save it somewhere safe, away from your password. It opens your encryption if you forget your password, and it is the only thing that can change your keys while keeping your fingerprint. It replaces your old one.',
   saved: "I'VE SAVED IT",

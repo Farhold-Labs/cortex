@@ -406,9 +406,16 @@ export function IdentityPrompt() {
  * account with no recovery key saved, or one whose fingerprint was never
  * shown (Codex review of e1639e3). Reloading is the only exit, and the next
  * visit then asks again through IdentityPrompt.
- * Before the tap, the screen closes by itself only on a read that shows a
- * fingerprint exists; a failed read ('unknown') or anything else keeps the key
- * on screen (Codex review of b69adf0, blockers 1 and 2).
+ * Before the tap, a read that shows a fingerprint exists no longer closes the
+ * screen by itself (2026-12, inspection of v2.180.0): the person may already
+ * have copied the key shown, so it is checked against the stored fingerprint
+ * and the outcome is said: made elsewhere, this key not used. A failed read
+ * ('unknown') or anything else keeps the key on screen (Codex review of
+ * b69adf0, blockers 1 and 2).
+ * TRY AGAIN reads what the server has first, and writes only if it holds
+ * nothing: a request that ran out of time may have been stored.
+ * That this is owed is recorded by the server with the keys, so closing the
+ * app here brings this screen back with a new key (`enrollment`).
  */
 export function SignupRecoveryKey({ onDone, wait }) {
   const e2ee = useContext(E2EEContext);
@@ -417,10 +424,26 @@ export function SignupRecoveryKey({ onDone, wait }) {
   const [problem, setProblem] = useState(null);
   const [result, setResult] = useState(null); // { kind: 'mine' | 'other', fingerprint }
   const tapped = useRef(false); // once tapped, only a read-back moves this screen
+  const checking = useRef(false);
   const state = e2ee?.myIdentity?.state;
-  useEffect(() => { if (!tapped.current && IDENTITY_EXISTS_STATES.includes(state)) onDone(); }, [state, onDone]);
+  // A fingerprint made meanwhile in another window or on another device: say
+  // so, with the stored fingerprint, rather than close as if all were done.
+  useEffect(() => {
+    if (tapped.current || checking.current || !IDENTITY_EXISTS_STATES.includes(state)) return;
+    checking.current = true;
+    readBackIdentity(e2ee, key, wait, [0])
+      .then(r => { if (!tapped.current && (r.kind === 'mine' || r.kind === 'other')) setResult(r); })
+      .finally(() => { checking.current = false; });
+  }, [state]); // eslint-disable-line react-hooks/exhaustive-deps
   const saved = async () => {
+    const retry = tapped.current;
     tapped.current = true; setBusy(true); setProblem(null);
+    // Trying again: what does the server hold now? Only "nothing" writes.
+    if (retry) {
+      const first = await readBackIdentity(e2ee, key, wait, [0]).catch(() => ({ kind: 'unknown' }));
+      if (first.kind === 'mine' || first.kind === 'other') { setResult(first); setBusy(false); return; }
+      if (first.kind !== 'none') { setProblem(K.signupUnconfirmed); setBusy(false); return; }
+    }
     let writeError = null;
     try { await e2ee.createIdentity({ recoveryKey: key, isNewRecoveryKey: true }); }
     catch (err) { writeError = err; }

@@ -28,6 +28,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - The keys and identity are unchanged throughout.
   - **Counterfactual:** against the previous server, 9 of the 10 server tests fail. In the first, confirming the first renewal put the second in place.
   - The existing handover tests now pass the revision.
+- **[SECURITY] Sign-up's recovery key can't be skipped by a reload, a second window or a request that never answers (inspection of v2.180.0).** All three were confirmed against v2.180.0.
+  - **Owed is recorded by the server.** Sign-up registers its keys with `enrollmentPending: true`, in the same request. The flag (`user_encryption_keys.enrollment_pending`, added at start-up, default 0) clears in the same transaction that stores the fingerprint and its recovery key. `/api/e2ee/status` and `/api/e2ee/keys/me` report it.
+    - **After every unlock** the app asks before opening. If owed, it shows a new recovery key (never the unsaved one). With no answer it shows "Couldn't Check Your Recovery Key" and keeps asking; it never opens.
+    - **Before,** the only record was the screen's own memory. A reload while the fingerprint couldn't be read opened the app with no recovery key.
+    - **Accounts from before** have nothing recorded, so they keep the optional fingerprint prompt.
+  - **A fingerprint made in another window or device before the tap** is now said: "The key shown here was not used and opens nothing: discard it", with the stored fingerprint. Before, the screen closed by itself, even after the person had copied the key.
+  - **Requests about the recovery key and fingerprint have a time limit:** 15 s, and each read-back attempt 30 s. A request past its limit is cancelled and counts as "unknown", never "failed".
+    - **TRY AGAIN** reads what the server holds first, and writes only if it holds nothing.
+    - **Before,** one read that never answered held "Saving…" for good.
+  - **Verified:** `tests/e2ee-key-safety.test.cjs`, with the real gate and real encryption under jsdom.
+    - A fingerprint made elsewhere after COPY.
+    - A reload during an identity outage.
+    - The check itself unanswerable.
+    - A held read after the save.
+    - A save whose answer never comes.
+    - An account from before.
+    - `tests/recovery-receipt.test.cjs` covers the server flag.
+  - **Counterfactual:** with the v2.180.0 client files put back, 5 of the 6 new gate tests fail. The account from before passes on both, as it should.
+  - **Two earlier tests changed in expectation:**
+    - A registration kept but unanswered now asks for the recovery key before the app, instead of opening it. That is the interrupted case.
+    - The SEC-012 server counterfactual matches the new registration call.
 
 ## [2.180.0] - unreleased
 

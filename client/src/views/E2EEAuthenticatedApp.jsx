@@ -102,6 +102,30 @@ function E2EEStatusProblem({ problem, onRetry, onOpenLocked, onLogout }) {
   );
 }
 
+// Sign-up's recovery key couldn't be checked (2026-12). Nothing is assumed:
+// the app opens only once the server says whether it is still owed.
+function EnrollmentCheckProblem({ onRetry, onLogout }) {
+  const tries = useRef(0);
+  useEffect(() => {
+    const timer = setTimeout(onRetry, RETRY_MS[Math.min(tries.current++, RETRY_MS.length - 1)]);
+    window.addEventListener('online', onRetry);
+    return () => { clearTimeout(timer); window.removeEventListener('online', onRetry); };
+  }, [onRetry]);
+  const button = { width: '100%', padding: '12px', borderRadius: '4px', fontFamily: 'inherit', fontSize: '14px', cursor: 'pointer', marginBottom: '10px' };
+  return (
+    <div style={{ position: 'fixed', inset: 0, backgroundColor: 'var(--bg-base)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px', zIndex: 10000 }}>
+      <div role="alert" style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--border-primary)', borderRadius: '8px', padding: '24px', maxWidth: '400px', width: '100%' }}>
+        <h2 style={{ color: 'var(--accent-amber)', marginBottom: '8px', fontSize: '20px' }}>Couldn't Check Your Recovery Key</h2>
+        <p style={{ color: 'var(--text-secondary)', marginBottom: '20px', fontSize: '14px' }}>
+          The server didn't answer whether your recovery key is set up. This is usually a passing connection problem. Nothing has been changed. Cortex will keep trying.
+        </p>
+        <button onClick={onRetry} style={{ ...button, background: 'var(--accent-green)', border: 'none', color: 'var(--bg-base)', fontWeight: 'bold' }}>Try Again</button>
+        <button onClick={onLogout} style={{ ...button, background: 'transparent', border: '1px solid var(--border-secondary)', color: 'var(--text-secondary)' }}>Log Out</button>
+      </div>
+    </div>
+  );
+}
+
 function E2EEAuthenticatedApp({ sharePingId, logout }) {
   const { getPendingPassword, clearPendingPassword, sessionExpiring, sessionExpired, reauth } = useAuth();
   const {
@@ -117,7 +141,11 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     recoverWithPassphrase,
     resetE2EEKeys,
     clearE2EE,
-    isCryptoAvailable
+    isCryptoAvailable,
+    isUnlocked,
+    enrollment,
+    checkEnrollment,
+    enrollmentFinished,
   } = useE2EE();
 
   const [isSettingUp, setIsSettingUp] = useState(false);
@@ -137,8 +165,10 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
   const makingKeysRef = useRef(false);
   const [openLocked, setOpenLocked] = useState(false);
   // Sign-up just made this person's keys: show their recovery key, then make
-  // the fingerprint with it (v2.179.3). Not kept across a reload on purpose:
-  // a key never shown must never be stored (see SignupRecoveryKey).
+  // the fingerprint with it (v2.179.3). The key itself is never kept across a
+  // reload: a key never shown must never be stored (see SignupRecoveryKey).
+  // That it is owed is kept, by the server (`enrollment`, 2026-12): a reload
+  // or an outage then shows a new key instead of opening the app without one.
   const [signupKey, setSignupKey] = useState(false);
 
   // Check E2EE status on mount
@@ -187,7 +217,7 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     if (needsSetup && pendingPassword && !isSettingUp) {
       console.log('E2EE: Auto-setting up with login password...');
       setIsSettingUp(true);
-      setupE2EE(pendingPassword, false)
+      setupE2EE(pendingPassword, false, 'auto', { enrollment: true })
         .then(() => {
           console.log('E2EE: Auto-setup successful');
           clearPendingPassword();
@@ -328,9 +358,18 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     return <LoadingSpinner message="Preparing encryption setup..." />;
   }
 
-  // Just signed up: the recovery key and fingerprint come before anything else.
-  if (signupKey) {
-    return <SignupRecoveryKey onDone={() => setSignupKey(false)} />;
+  // Just signed up, or the server says sign-up's recovery key and fingerprint
+  // are still owed: they come before anything else. Until the server has said
+  // which (after each unlock), the app doesn't open; with no answer it keeps
+  // asking (2026-12).
+  if (isUnlocked && (signupKey || enrollment === 'owed')) {
+    return <SignupRecoveryKey onDone={() => { setSignupKey(false); enrollmentFinished(); }} />;
+  }
+  if (isUnlocked && enrollment === 'unknown') {
+    return <EnrollmentCheckProblem onRetry={() => checkEnrollment()} onLogout={handleLogout} />;
+  }
+  if (isUnlocked && enrollment === null) {
+    return <LoadingSpinner message="Checking your recovery key..." />;
   }
 
   // E2EE is unlocked - render the main app

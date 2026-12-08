@@ -4250,6 +4250,15 @@ export class DatabaseSQLite {
         this.db.exec('ALTER TABLE user_encryption_keys ADD COLUMN signing_key TEXT');
         this.db.exec('ALTER TABLE user_encryption_keys ADD COLUMN encrypted_signing_key TEXT');
       }
+      // 2026-12 (recovery enrollment): keys registered at sign-up whose
+      // recovery key and fingerprint are still owed. Kept here, not only on
+      // the device, so a reload or an outage while reading the identity can't
+      // let the app open without them. Set only by apps that make the
+      // recovery key after the keys; accounts from before stay 0 and keep
+      // their optional prompt. Cleared with the identity's first write.
+      if (cols.length && !cols.includes('enrollment_pending')) {
+        this.db.exec('ALTER TABLE user_encryption_keys ADD COLUMN enrollment_pending INTEGER NOT NULL DEFAULT 0');
+      }
     }
 
     // v2.151.0 — the server name in this server's people's addresses in
@@ -13443,12 +13452,12 @@ export class DatabaseSQLite {
    * keeps them, whoever asks. One statement, so two registrations can't both win.
    * @returns {{ userId, keyVersion }|null} null when the account already has keys
    */
-  registerUserEncryptionKeys(userId, publicKey, encryptedPrivateKey, salt) {
+  registerUserEncryptionKeys(userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending = false } = {}) {
     const done = this.db.prepare(`
-      INSERT INTO user_encryption_keys (user_id, public_key, encrypted_private_key, key_derivation_salt, key_version, created_at)
-      VALUES (?, ?, ?, ?, 1, ?)
+      INSERT INTO user_encryption_keys (user_id, public_key, encrypted_private_key, key_derivation_salt, key_version, created_at, enrollment_pending)
+      VALUES (?, ?, ?, ?, 1, ?, ?)
       ON CONFLICT(user_id) DO NOTHING
-    `).run(userId, publicKey, encryptedPrivateKey, salt, new Date().toISOString());
+    `).run(userId, publicKey, encryptedPrivateKey, salt, new Date().toISOString(), enrollmentPending ? 1 : 0);
     return done.changes === 1 ? { userId, keyVersion: 1 } : null;
   }
 
@@ -13481,7 +13490,7 @@ export class DatabaseSQLite {
   getUserEncryptionKeys(userId) {
     const row = this.db.prepare(`
       SELECT user_id, public_key, encrypted_private_key, key_derivation_salt, key_version, created_at, updated_at,
-        signing_key, encrypted_signing_key
+        signing_key, encrypted_signing_key, enrollment_pending
       FROM user_encryption_keys WHERE user_id = ?
     `).get(userId);
 
@@ -13497,6 +13506,7 @@ export class DatabaseSQLite {
       updatedAt: row.updated_at,
       signingKey: row.signing_key || null,
       encryptedSigningKey: row.encrypted_signing_key || null,
+      enrollmentPending: row.enrollment_pending === 1,
     };
   }
 
@@ -14060,6 +14070,8 @@ export class DatabaseSQLite {
             ON CONFLICT(user_id) DO UPDATE SET identity_key = excluded.identity_key, wrapped_identity = excluded.wrapped_identity,
               identity_salt = excluded.identity_salt, created_at = excluded.created_at, updated_at = NULL
           `).run(userId, identity.identityKey, identity.wrappedIdentity, identity.identitySalt, now);
+          // The recovery key and fingerprint owed since sign-up are here now.
+          this.db.prepare('UPDATE user_encryption_keys SET enrollment_pending = 0 WHERE user_id = ?').run(userId);
         }
         if (recovery) {
           this.db.prepare(`

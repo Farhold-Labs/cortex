@@ -43,7 +43,7 @@ function swap(source, from, to, label) {
 // ============ 1. Server ============
 
 // What registration did until v2.179.1.
-const oldRegister = (s) => swap(s, 'const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);',
+const oldRegister = (s) => swap(s, 'const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true });',
   `if (db.hasUserEncryptionKeys(req.user.userId) && db.getIdentity(req.user.userId)) return res.status(409).json({ code: 'USE_REPLACE_KEYS' });
     const result = db.createUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);`, 'register');
 
@@ -243,11 +243,11 @@ async function existing() {
  * `fault(path, n)` may answer instead of the server: a response spec, 'network',
  * or undefined. `oldServer`: registration overwrites.
  */
-async function open(t, { keys = null, pending = null, fault = () => undefined, oldServer = false, oldRule = false, user = {}, refresh = null, storage = {} } = {}) {
+async function open(t, { keys = null, pending = null, fault = () => undefined, oldServer = false, oldRule = false, user = {}, refresh = null, storage = {}, enrollmentPending = false, timeoutMs = null } = {}) {
   const code = await bundle({ oldRule });
   const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: 'https://cortex.test/', runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
-  const server = { keys, calls: [], seen: {}, registers: 0, refreshes: 0, live: tokenFor('wash', 1), fault };
+  const server = { keys, calls: [], seen: {}, registers: 0, refreshes: 0, live: tokenFor('wash', 1), fault, enrollmentPending };
   const json = (status, body, text) => ({ ok: status >= 200 && status < 300, status, headers: new window.Headers(), clone() { return this; }, json: async () => { if (text) throw new SyntaxError('not JSON'); return body; } });
   window.fetch = async (url, opts = {}) => {
     const p = String(url).replace('https://cortex.test/api', '').split('?')[0];
@@ -255,23 +255,25 @@ async function open(t, { keys = null, pending = null, fault = () => undefined, o
     server.seen[p] = (server.seen[p] || 0) + 1;
     server.calls.push(`${opts.method || 'GET'} ${p}`);
     await sleep(1);
-    const f = server.fault(p, server.seen[p], opts.method || 'GET');
+    // A fault may also be a promise: the request waits on it (held).
+    const f = await server.fault(p, server.seen[p], opts.method || 'GET');
     if (f === 'network') throw new window.TypeError('Failed to fetch');
     if (f && f !== 'store-then-lose') return json(f.status, f.body, f.text);
     if (p === '/auth/token/refresh') { server.refreshes++; if (!refresh) return json(401, { code: 'REFRESH_INVALID' }); server.live = refresh; return json(200, { token: refresh, refreshToken: 'r2' }); }
     if (p === '/auth/token/confirm') return json(200, {});
     if (bearer !== server.live) return json(401, { error: 'Token expired', code: 'TOKEN_EXPIRED' });
-    if (p === '/e2ee/status') return json(200, { e2eeEnabled: !!server.keys, keyVersion: server.keys?.keyVersion ?? null, userId: 'wash', nodeName: null });
-    if (p === '/e2ee/keys/me') return server.keys ? json(200, server.keys) : json(404, { error: 'No encryption keys found', needsSetup: true });
+    if (p === '/e2ee/status') return json(200, { e2eeEnabled: !!server.keys, keyVersion: server.keys?.keyVersion ?? null, userId: 'wash', nodeName: null, enrollmentPending: !!server.keys && server.enrollmentPending });
+    if (p === '/e2ee/keys/me') return server.keys ? json(200, { ...server.keys, enrollmentPending: server.enrollmentPending }) : json(404, { error: 'No encryption keys found', needsSetup: true });
     if (p === '/e2ee/keys/register') {
       server.registers++;
       if (server.keys && !oldServer) return json(409, { error: 'This account already has encryption keys, and they were not changed. Reload the app, then unlock.', code: 'KEYS_EXIST' });
       const b = JSON.parse(opts.body);
       server.keys = { publicKey: b.publicKey, encryptedPrivateKey: b.encryptedPrivateKey, keyDerivationSalt: b.salt, keyVersion: (server.keys?.keyVersion || 0) + 1 };
+      server.enrollmentPending = b.enrollmentPending === true;
       if (f === 'store-then-lose') throw new window.TypeError('Failed to fetch');
       return json(200, { success: true, keyVersion: server.keys.keyVersion });
     }
-    if (p === '/e2ee/keys/reset') { server.keys = null; return json(200, { success: true }); }
+    if (p === '/e2ee/keys/reset') { server.keys = null; server.enrollmentPending = false; return json(200, { success: true }); }
     if (p === '/e2ee/recovery/setup') return json(200, { success: true });
     // Identity and recovery (v2.179.3 sign-up tests): kept as the client sends
     // them, answered in the real server's shapes. Signatures are checked by the
@@ -287,6 +289,7 @@ async function open(t, { keys = null, pending = null, fault = () => undefined, o
       server.identity = { identityKey: b.identityKey, wrappedIdentity: b.wrappedIdentity, identitySalt: b.identitySalt, createdAt: new Date().toISOString() };
       server.statement = { seq: b.statement.seq, issuedAt: b.statement.issuedAt, signature: b.statement.signature, encryptionKey: server.keys.publicKey, signingKey: b.signingKey };
       if (b.recovery) server.recovery = b.recovery;
+      server.enrollmentPending = false; // cleared with the identity, as the real server does
       server.identityWrites = (server.identityWrites || 0) + 1;
       if (f === 'store-then-lose') throw new window.TypeError('Failed to fetch');
       return json(200, { success: true, seq: b.statement.seq });
@@ -299,6 +302,7 @@ async function open(t, { keys = null, pending = null, fault = () => undefined, o
     MessageChannel: class { constructor() { const a = { onmessage: null, close() {} }, b = { onmessage: null, close() {} }; a.postMessage = d => setImmediate(() => b.onmessage?.({ data: d })); b.postMessage = d => setImmediate(() => a.onmessage?.({ data: d })); this.port1 = a; this.port2 = b; } } });
   for (const m of ['error', 'warn', 'log']) window.console[m] = () => {};
   window.__token = storage.token || server.live; window.__pending = pending;
+  if (timeoutMs) window.__cortexRecoveryTimeoutMs = timeoutMs;
   window.localStorage.setItem('farhold_token', window.__token);
   window.localStorage.setItem('farhold_user', JSON.stringify({ id: 'wash', ...user }));
   if (refresh) window.localStorage.setItem('farhold_refresh', 'r1');
@@ -521,7 +525,16 @@ test('gate: a new account whose registration was kept but not answered is unlock
   await g.until(SETUP);
   const kept = { ...g.server.keys };
   await g.enter(PASSWORD); await g.until(UNLOCK);
-  await g.enter(PASSWORD); await g.until(APP);
+  await g.enter(PASSWORD);
+  // The registration was sign-up's, so its recovery key is still owed
+  // (2026-12, an interrupted registration): asked for before the app opens.
+  await g.until(SIGNUP);
+  assert.deepEqual(g.server.keys, kept);
+  assert.equal(g.server.registers, 2, 'the second registration was refused, not made');
+  await g.press(/I'VE SAVED IT/);
+  await g.until(/YOUR FINGERPRINT/, 30000);
+  await g.press(/^CONTINUE$/);
+  await g.until(APP);
   assert.deepEqual(g.server.keys, kept);
 });
 
@@ -657,6 +670,116 @@ test('sign-up: a fingerprint made meanwhile elsewhere with another key: told thi
   assert.equal(FP(g.window), await c.identityFingerprint(identityKey));
   assert.ok(!g.server.identityWrites, 'nothing of this screen was stored');
   await assert.rejects(c.unwrapIdentity(g.server.identity.wrappedIdentity, g.server.identity.identitySalt, key));
+});
+
+// ---- Inspection of v2.180.0 (2026-12): concurrent sessions, reload during an
+// identity outage, a held request after the save. Each reproduces a confirmed
+// finding; the counterfactuals below put the v2.180.0 files back.
+
+test('sign-up: a fingerprint made elsewhere before the tap is said, not closed over, after the key was copied', { timeout: 60000 }, async (t) => {
+  const c = await import('../client/crypto.js');
+  let finishRead; const held = new Promise(r => { finishRead = r; });
+  const g = await open(t, { pending: PASSWORD, fault: (p, n, m) => (p === '/e2ee/identity' && m === 'GET' ? held : undefined) });
+  await g.until(SIGNUP);
+  const key = shownKey(g.window);
+  let clipboard;
+  Object.defineProperty(g.window.navigator, 'clipboard', { value: { writeText: async (v) => { clipboard = v; } } });
+  await g.press(/^COPY$/);
+  assert.equal(clipboard, key);
+  // Another session of the account makes the fingerprint with its own key.
+  const other = c.generateRecoveryKey(); const id = await c.generateSigningKeypair(); const identityKey = await c.exportPublicKey(id.publicKey);
+  const signing = await c.generateSigningKeypair(); const signingKey = await c.exportPublicKey(signing.publicKey); const issuedAt = new Date().toISOString();
+  g.server.identity = { identityKey, ...(await c.wrapIdentity(id.privateKey, other)), createdAt: issuedAt };
+  g.server.statement = { seq: 1, issuedAt, encryptionKey: g.server.keys.publicKey, signingKey, signature: await c.signKeyStatement(id.privateKey, { userId: 'wash', seq: 1, encryptionKey: g.server.keys.publicKey, signingKey, issuedAt }) };
+  g.server.enrollmentPending = false;
+  finishRead();
+  await g.until(ELSEWHERE, 30000);
+  assert.match(g.text(), /key shown here was not used/);
+  assert.equal(FP(g.window), await c.identityFingerprint(identityKey));
+  assert.doesNotMatch(g.text(), APP, 'closed over as if the copied key were in use');
+  assert.ok(!g.server.identityWrites);
+  await assert.rejects(c.unwrapIdentity(g.server.identity.wrappedIdentity, g.server.identity.identitySalt, clipboard));
+  await g.press(/^CONTINUE$/);
+  await g.until(APP);
+});
+
+test('sign-up owed is kept by the server: a reload during an identity outage shows a recovery key, not the app', { timeout: 60000 }, async (t) => {
+  const fault = (p, n, m) => (p === '/e2ee/identity' && m === 'GET' ? BAD['500'] : undefined);
+  const fresh = await open(t, { pending: PASSWORD, fault });
+  await fresh.until(SIGNUP);
+  assert.equal(fresh.server.enrollmentPending, true, 'registered as owed, with the keys');
+  const keys = fresh.server.keys; const firstKey = shownKey(fresh.window);
+  await fresh.close();
+  // Reload: the password signs in again, the identity read is still failing.
+  const reloaded = await open(t, { keys, pending: PASSWORD, fault, enrollmentPending: true });
+  await reloaded.until(SIGNUP);
+  for (let i = 0; i < 10; i++) await reloaded.settle(100);
+  assert.doesNotMatch(reloaded.text(), APP);
+  assert.ok(shownKey(reloaded.window) && shownKey(reloaded.window) !== firstKey, 'a new key, never the unsaved one');
+  assert.ok(!reloaded.server.identity && !reloaded.server.recovery);
+  // Back up: saving it finishes, and the server no longer owes it.
+  reloaded.server.fault = () => undefined;
+  const secondKey = shownKey(reloaded.window);
+  await reloaded.press(/I'VE SAVED IT/);
+  await reloaded.until(/YOUR FINGERPRINT/, 30000);
+  await assertStoredIsShown(reloaded, secondKey);
+  assert.equal(reloaded.server.enrollmentPending, false);
+  await reloaded.press(/^CONTINUE$/);
+  await reloaded.until(APP);
+});
+
+test('an account from before (keys, no fingerprint, nothing owed) still opens during an identity outage', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  const g = await open(t, { keys, pending: PASSWORD, fault: (p, n, m) => (p === '/e2ee/identity' && m === 'GET' ? BAD['500'] : undefined) });
+  await g.until(APP);
+  assert.doesNotMatch(g.text(), SIGNUP);
+});
+
+test('when whether it is owed cannot be read, the app does not open; it opens once it can', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  let down = true;
+  const g = await open(t, { keys, pending: PASSWORD, enrollmentPending: true, timeoutMs: 200,
+    fault: (p, n, m) => (down && p === '/e2ee/keys/me' && n > 1 ? new Promise(() => {}) : undefined) });
+  await g.until(/Couldn't Check Your Recovery Key/, 30000);
+  assert.doesNotMatch(g.text(), APP);
+  down = false;
+  await g.press(/Try Again/);
+  await g.until(SIGNUP, 30000);
+});
+
+test('sign-up: a read held after the save ends in "couldn\'t confirm"; TRY AGAIN reads first and writes nothing twice', { timeout: 60000 }, async (t) => {
+  let committed = false; let holding = true; let heldReads = 0;
+  const g = await open(t, { pending: PASSWORD, timeoutMs: 1500, fault: (p, n, m) => {
+    if (p === '/e2ee/identity' && m === 'POST') committed = true;
+    if (holding && committed && p === '/e2ee/identity' && m === 'GET') { heldReads++; return new Promise(() => {}); }
+  } });
+  await g.until(SIGNUP); const key = shownKey(g.window);
+  await g.press(/I'VE SAVED IT/);
+  await g.until(UNCONFIRMED, 30000);
+  assert.ok(heldReads > 1, 'each held read was given up and asked again');
+  assert.ok(g.server.identity, 'the save itself was stored');
+  await assertStaysInSetup(g, key);
+  holding = false;
+  await g.press(/^TRY AGAIN$/);
+  await g.until(/YOUR FINGERPRINT/, 30000);
+  await assertStoredIsShown(g, key);
+  assert.equal(g.server.identityWrites, 1, 'trying again wrote again');
+});
+
+test('sign-up: a save whose answer never comes is read back, not taken as failed', { timeout: 60000 }, async (t) => {
+  const g = await open(t, { pending: PASSWORD, timeoutMs: 1500 });
+  // The real server stores, then its answer is held for good.
+  const realFetch = g.window.fetch;
+  g.window.fetch = async (url, opts = {}) => {
+    const r = await realFetch(url, opts);
+    if (String(url).endsWith('/e2ee/identity') && opts.method === 'POST') return new Promise(() => {});
+    return r;
+  };
+  await g.until(SIGNUP); const key = shownKey(g.window);
+  await g.press(/I'VE SAVED IT/);
+  await g.until(/YOUR FINGERPRINT/, 30000);
+  await assertStoredIsShown(g, key);
+  assert.equal(g.server.identityWrites, 1);
 });
 
 test('sign-up: COPY puts the key on the clipboard, DOWNLOAD saves it in a file made in the browser; neither sends it', { timeout: 60000 }, async (t) => {

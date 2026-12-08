@@ -76,7 +76,7 @@ async function startServer(t) {
 }
 
 /** A person with keys, an identity and recovery key A, made as the app makes them. */
-async function person(c, s, handle) {
+async function person(c, s, handle, { beforeIdentity = null } = {}) {
   const reg = await s.api('POST', '/api/auth/register', { body: { handle, email: `${handle}@example.test`, password: PASSWORD, displayName: handle } });
   assert.ok(reg.status < 300, JSON.stringify(reg.body));
   const login = await s.api('POST', '/api/auth/login', { body: { handle, password: PASSWORD } });
@@ -89,6 +89,7 @@ async function person(c, s, handle) {
   const signing = await c.generateSigningKeypair();
   const signingKey = await c.exportPublicKey(signing.publicKey);
   const issuedAt = new Date().toISOString();
+  if (beforeIdentity) beforeIdentity(id, token);
   const r = await s.api('POST', '/api/e2ee/identity', { token, body: {
     mode: 'create',
     identityKey: await c.exportPublicKey(identity.publicKey),
@@ -295,4 +296,32 @@ test('every confirmation the app sends names its revision', () => {
     }
   }
   assert.equal(seen, 4);
+});
+
+test('sign-up\'s owed recovery key is recorded with the keys and cleared only with the identity', T, async (t) => {
+  const c = await loadCrypto(); const s = await startServer(t);
+  const reg = async (handle, extra) => {
+    await s.api('POST', '/api/auth/register', { body: { handle, email: `${handle}@example.test`, password: PASSWORD, displayName: handle } });
+    const token = (await s.api('POST', '/api/auth/login', { body: { handle, password: PASSWORD } })).body.token;
+    const enc = await c.setupUserE2EE(PASSWORD);
+    const r = await s.api('POST', '/api/e2ee/keys/register', { token, body: { publicKey: enc.publicKey, encryptedPrivateKey: enc.encryptedPrivateKey, salt: enc.salt, ...extra } });
+    return { token, r };
+  };
+  const owed = await reg('owes', { enrollmentPending: true });
+  assert.equal(owed.r.status, 200);
+  assert.equal((await s.api('GET', '/api/e2ee/status', { token: owed.token })).body.enrollmentPending, true);
+  assert.equal((await s.api('GET', '/api/e2ee/keys/me', { token: owed.token })).body.enrollmentPending, true);
+  // An app from before, or a setup that made the recovery key itself: nothing owed.
+  const before = await reg('older', {});
+  assert.equal((await s.api('GET', '/api/e2ee/keys/me', { token: before.token })).body.enrollmentPending, false);
+  assert.equal((await reg('typo', { enrollmentPending: 'yes' })).r.status, 400);
+  // A recovery key set up on its own doesn't clear it; the identity does.
+  const p = await person(c, s, 'clears');
+  assert.equal((await s.api('GET', '/api/e2ee/keys/me', { token: p.token })).body.enrollmentPending, false);
+  s.sql('UPDATE user_encryption_keys SET enrollment_pending = 1 WHERE user_id = ?', p.id);
+  await renew(c, s, p);
+  assert.equal((await s.api('GET', '/api/e2ee/keys/me', { token: p.token })).body.enrollmentPending, true);
+  // Storing the identity (with its recovery key) is what clears it.
+  const q = await person(c, s, 'enrolls', { beforeIdentity: (id) => s.sql('UPDATE user_encryption_keys SET enrollment_pending = 1 WHERE user_id = ?', id) });
+  assert.equal((await s.api('GET', '/api/e2ee/keys/me', { token: q.token })).body.enrollmentPending, false);
 });

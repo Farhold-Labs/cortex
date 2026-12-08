@@ -7915,10 +7915,13 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
 // Register user's encryption keys (E2EE setup)
 app.post('/api/e2ee/keys/register', authenticateToken, (req, res) => {
   try {
-    const { publicKey, encryptedPrivateKey, salt } = req.body;
+    const { publicKey, encryptedPrivateKey, salt, enrollmentPending } = req.body;
 
     if (!publicKey || !encryptedPrivateKey || !salt) {
       return res.status(400).json({ error: 'Missing required fields: publicKey, encryptedPrivateKey, salt' });
+    }
+    if (enrollmentPending !== undefined && typeof enrollmentPending !== 'boolean') {
+      return res.status(400).json({ error: 'Invalid enrollmentPending' });
     }
 
     // Validate Base64 format (basic check)
@@ -7932,7 +7935,10 @@ app.post('/api/e2ee/keys/register', authenticateToken, (req, res) => {
     // them (v2.150.0), and clients up to v2.179.1 could call it for existing
     // people. This protects them whatever client they run. Replacing keys is
     // /keys/replace or /keys/rotate; starting over is /keys/reset first.
-    const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);
+    // `enrollmentPending`: sign-up makes the recovery key and fingerprint
+    // next; until they are stored the app must ask for them, wherever and
+    // whenever it is next opened (2026-12).
+    const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true });
     if (!result) {
       return res.status(409).json({
         error: 'This account already has encryption keys, and they were not changed. Reload the app, then unlock with your password or recovery key.',
@@ -7977,6 +7983,7 @@ app.get('/api/e2ee/keys/me', authenticateToken, (req, res) => {
       createdAt: keys.createdAt,
       signingKey: keys.signingKey,
       encryptedSigningKey: keys.encryptedSigningKey,
+      enrollmentPending: !!keys.enrollmentPending,
     });
   } catch (err) {
     console.error('E2EE key fetch error:', err);
@@ -8025,6 +8032,8 @@ app.get('/api/e2ee/status', authenticateToken, (req, res) => {
       nodeName: sealNodeName() || null,
       // v2.150.0
       hasIdentity: !!db.getIdentity(req.user.userId),
+      // 2026-12: sign-up's recovery key and fingerprint are still owed.
+      enrollmentPending: !!keys?.enrollmentPending,
     });
   } catch (err) {
     console.error('E2EE status check error:', err);
