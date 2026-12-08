@@ -7,6 +7,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Getting back into encrypted messages after a password reset.** The keys stay locked by the password from before, and signing in with the new one led to a screen whose only offer was to reset them, which loses the messages they open. Now:
+  - **The previous password or the recovery key opens them,** with everything as it was: the same keys, fingerprint and history.
+  - **They are then locked with the current password,** so a new device needs only that one. When the app doesn't have it at hand it asks, and the server checks it, so a typo can't become the lock.
+  - **Not now** opens the app with encrypted messages locked, and asks again next time.
+  - **Starting over** comes last, says what it costs and needs a tick and a second press.
+  - **A recovery key from an earlier set of keys** is recognised and left unused. Before, the app would have gone on with keys that aren't the account's.
+  - **A new lock is stored only for the key pair it was made for** (`/api/e2ee/keys/update` takes `publicKey`).
+  - **It replaces only the lock it was opened from** (`expectedSalt`; 409 `LOCK_CHANGED` otherwise). So of two devices locking the same pair at once, for example two passphrases chosen for an account from another server, one is told and doesn't think its lock stands.
+  - **A refused or lost answer is read back,** and the screen says only what it found:
+    - the lock stored, and in;
+    - the old lock still standing;
+    - locked elsewhere with something else;
+    - couldn't confirm.
+    "They still open with what you used a moment ago" is said only when that was read.
+  - **Getting back in with a recovery key that is still waiting** sends the receipt with the revision of the wrap it opened. A renewal made meanwhile is not put in place.
+  - **This was written as batch B1 (`21ae8ea`) and not accepted then.** The independent review found the receipt flaw, two locks at once, and the lost-answer claim. The corrections above and the recovery-key receipt answer them.
+
+  **Verified:** `tests/e2ee-account-recovery.test.cjs`, 23 tests, runs the real app gate against a real server through emailed and staff resets.
+  - A message from before the reset is read again, and the new password alone opens it on a new device.
+  - Wrong input, missing answers and races leave the stored keys exactly as they were.
+  - **New tests:**
+    - a renewal landing between opening the waiting key and its receipt;
+    - two locks at once;
+    - an answer lost after the lock was stored, with and without a read-back;
+    - another account's recovery key, and a request naming another account.
+  - **Counterfactuals:**
+    - with "whichever waits" put back, the working recovery key is lost;
+    - with B1's lock handling put back, both locks are stored, and the screen claims the old lock still works after it was replaced.
+
+### Security
+- **[SECURITY] Confirming a new recovery key confirms that key, not whichever one is waiting.**
+  - **The defect (since v2.146.1):** a new recovery key waits until you confirm you saved it, or recover with it. The confirmation didn't say which key it was for. Make a new key on one device, and another on a second device or tab, then confirm the first: the second was put in place, though nobody had confirmed saving it. The old key stopped working too. Since v2.150.0 that key also carries your fingerprint.
+  - **The same pattern applied to** MFA recovery codes, a rotated keypair and an administrator retiring a bot's old key.
+  - **The fix:** every waiting replacement now has a `revision`. The answer that made it returns it, and so do `GET /api/e2ee/recovery` and `GET /api/e2ee/identity` with the waiting wrap.
+    - **A confirmation must name the revision.** Only that one is put in place, and the recovery wrap and the fingerprint's wrap go in together, in one transaction.
+    - **A stale or missing revision** is 409 and nothing changes.
+    - **A failed write** keeps both the current key and the waiting one.
+    - **Recovering with a waiting key** sends the revision of the wrap it opened.
+    - **Settings,** when a confirmation is refused or gets no clear answer, asks the server where the key stands before saying anything. It never claims the old key still works without knowing.
+    - **A waiting key stored before this** is given a revision the first time it is read.
+  - **Verified:** `tests/recovery-receipt.test.cjs`, 11 tests with real encryption on a disposable server.
+    - Two renewals, then confirming the first, by hand and while recovering.
+    - Two confirmations at once.
+    - A failure injected between the two writes.
+    - An app that sends no revision.
+    - A waiting key from before.
+    - MFA codes, bot keys, and the logs.
+    - The keys and identity are unchanged throughout.
+  - **Counterfactual:** against the previous server, 9 of the 10 server tests fail. In the first, confirming the first renewal put the second in place.
+  - The existing handover tests now pass the revision.
+- **[SECURITY] Sign-up's recovery key can't be skipped by a reload, a second window or a request that never answers (inspection of v2.180.0).** All three were confirmed against v2.180.0.
+  - **Owed is recorded by the server.** Sign-up registers its keys with `enrollmentPending: true`, in the same request. The flag (`user_encryption_keys.enrollment_pending`, added at start-up, default 0) clears in the same transaction that stores the fingerprint and its recovery key. `/api/e2ee/status` and `/api/e2ee/keys/me` report it.
+    - **After every unlock** the app asks before opening. If owed, it shows a new recovery key (never the unsaved one). With no answer it shows "Couldn't Check Your Recovery Key" and keeps asking; it never opens.
+    - **Before,** the only record was the screen's own memory. A reload while the fingerprint couldn't be read opened the app with no recovery key.
+    - **Accounts from before** have nothing recorded, so they keep the optional fingerprint prompt.
+  - **Starting over after a reset keeps the identity.** Such an account owes no sign-up recovery key: the server records nothing, and the screen says "You already have a fingerprint, from before your encryption keys were replaced. The key shown here was not used". It points to Settings, where the fingerprint is kept with its own recovery key.
+  - **A fingerprint made in another window or device before the tap** is now said: "The key shown here was not used and opens nothing: discard it", with the stored fingerprint. Before, the screen closed by itself, even after the person had copied the key.
+  - **Requests about the recovery key and fingerprint have a time limit:** 15 s, and each read-back attempt 30 s. A request past its limit is cancelled and counts as "unknown", never "failed".
+    - **TRY AGAIN** reads what the server holds first, and writes only if it holds nothing.
+    - **Before,** one read that never answered held "Saving…" for good.
+  - **Verified:** `tests/e2ee-key-safety.test.cjs`, with the real gate and real encryption under jsdom.
+    - A fingerprint made elsewhere after COPY.
+    - A reload during an identity outage.
+    - The check itself unanswerable.
+    - A held read after the save.
+    - A save whose answer never comes.
+    - An account from before.
+    - `tests/recovery-receipt.test.cjs` covers the server flag.
+  - **Counterfactual:** with the v2.180.0 client files put back, 5 of the 6 new gate tests fail. The account from before passes on both, as it should.
+  - **Two earlier tests changed in expectation:**
+    - A registration kept but unanswered now asks for the recovery key before the app, instead of opening it. That is the interrupted case.
+    - The SEC-012 server counterfactual matches the new registration call.
+
 ## [2.180.0] - unreleased
 
 ### Changed

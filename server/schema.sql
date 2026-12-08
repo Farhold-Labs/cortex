@@ -439,7 +439,7 @@ CREATE TABLE IF NOT EXISTS user_encryption_keys (
     key_version INTEGER DEFAULT 1,         -- Incremented on key rotation
     created_at TEXT NOT NULL,
     updated_at TEXT
-, signing_key TEXT, encrypted_signing_key TEXT);
+, signing_key TEXT, encrypted_signing_key TEXT, enrollment_pending INTEGER NOT NULL DEFAULT 0);
 
 CREATE TABLE IF NOT EXISTS wave_encryption_keys (
     id TEXT PRIMARY KEY,

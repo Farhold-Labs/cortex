@@ -5796,7 +5796,7 @@ function authenticateBotToken(req, res, next) {
   // (v2.146.1). Until then the old key kept working.
   if (!bot && db.findHandoverByField) {
     const pending = db.findHandoverByField('bot-key', 'keyHash', tokenHash);
-    if (pending && promoteBotKey(pending.subjectId)) bot = db.findBotByApiKeyHash(tokenHash);
+    if (pending && promoteBotKey(pending.subjectId, pending.payload.revision)) bot = db.findBotByApiKeyHash(tokenHash);
   }
 
   if (!bot) {
@@ -7390,7 +7390,8 @@ app.post('/api/auth/mfa/totp/verify', authenticateToken, mfaLimiter, (req, res) 
       success: true,
       message: 'TOTP enabled successfully',
       recoveryCodes, // Return plaintext codes once (user must save them)
-      pendingConfirm: recoveryCodesPending,
+      pendingConfirm: !!recoveryCodesPending,
+      ...(recoveryCodesPending ? { revision: recoveryCodesPending } : {}),
     });
   } catch (err) {
     console.error('TOTP verify error:', err);
@@ -7641,22 +7642,36 @@ app.post('/api/auth/mfa/email/disable', authenticateToken, mfaLimiter, async (re
 
 // New recovery codes wait until the person confirms they saved them (v2.146.1).
 // With none held there is nothing to retire, so they take effect at once.
-// True when they are waiting.
+// The revision of the waiting set, which the confirmation names; false when
+// they took effect at once.
 function handOverRecoveryCodes(userId, hashedCodes) {
   const current = db.getRecoveryCodes(userId) || [];
   if (!current.length || !db.setHandover) {
     db.storeRecoveryCodes(userId, hashedCodes);
     return false;
   }
-  db.setHandover('mfa-recovery-codes', userId, { hashes: hashedCodes });
-  return true;
+  return db.setHandover('mfa-recovery-codes', userId, { hashes: hashedCodes });
 }
 
+// Only the set the person was shown, named by its revision (2026-12): a
+// confirmation for an older set, replaced meanwhile, changes nothing.
 app.post('/api/auth/mfa/recovery/confirm', authenticateToken, (req, res) => {
-  const pending = db.takeHandover ? db.takeHandover('mfa-recovery-codes', req.user.userId) : null;
-  if (!pending?.hashes) return res.json({ confirmed: false });
-  db.storeRecoveryCodes(req.user.userId, pending.hashes);
-  if (db.logActivity) db.logActivity(req.user.userId, 'mfa_recovery_codes_confirmed', 'user', req.user.userId, getRequestMeta(req));
+  const userId = req.user.userId;
+  let done;
+  try {
+    done = db.promoteHandover('mfa-recovery-codes', userId, req.body?.revision, (pending) => {
+      if (!Array.isArray(pending?.hashes)) throw new Error('waiting codes are unreadable');
+      db.storeRecoveryCodes(userId, pending.hashes);
+      return true;
+    });
+  } catch (err) {
+    console.error('[MFA] Recovery code confirmation could not be stored:', err.message);
+    return res.status(500).json({ confirmed: false, error: 'Nothing was changed. Your current codes still work; try again.' });
+  }
+  if (!done) return res.status(409).json({ confirmed: false, code: 'RECOVERY_CODES_STALE', error: 'Those codes are no longer the ones waiting. Your current codes still work.' });
+  try {
+    if (db.logActivity) db.logActivity(userId, 'mfa_recovery_codes_confirmed', 'user', userId, getRequestMeta(req));
+  } catch (err) { console.error('[MFA] Activity log failed:', err.message); }
   res.json({ confirmed: true });
 });
 
@@ -7712,7 +7727,8 @@ app.post('/api/auth/mfa/recovery/regenerate', authenticateToken, mfaLimiter, asy
       success: true,
       message: 'Recovery codes regenerated',
       recoveryCodes, // Return plaintext codes once (user must save them)
-      pendingConfirm,
+      pendingConfirm: !!pendingConfirm,
+      ...(pendingConfirm ? { revision: pendingConfirm } : {}),
     });
   } catch (err) {
     console.error('Recovery codes regenerate error:', err);
@@ -7826,10 +7842,15 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
       }
       // A code from a set not yet confirmed: using it is the receipt (v2.146.1).
       if (!verified && db.getHandover) {
-        const pending = db.getHandover('mfa-recovery-codes', challenge.userId)?.payload?.hashes || [];
+        const waiting = db.getHandover('mfa-recovery-codes', challenge.userId);
+        const pending = waiting?.payload?.hashes || [];
         const pendingIndex = pending.indexOf(codeHash);
-        if (pendingIndex !== -1 && db.takeHandover('mfa-recovery-codes', challenge.userId)) {
-          db.storeRecoveryCodes(challenge.userId, pending.filter((_, i) => i !== pendingIndex));
+        // The code names its set; that set is put in place, less the code, in
+        // one transaction with taking it.
+        if (pendingIndex !== -1 && db.promoteHandover('mfa-recovery-codes', challenge.userId, waiting.revision, (p) => {
+          db.storeRecoveryCodes(challenge.userId, p.hashes.filter(h => h !== codeHash));
+          return true;
+        })) {
           verified = true;
         }
       }
@@ -7894,10 +7915,13 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
 // Register user's encryption keys (E2EE setup)
 app.post('/api/e2ee/keys/register', authenticateToken, (req, res) => {
   try {
-    const { publicKey, encryptedPrivateKey, salt } = req.body;
+    const { publicKey, encryptedPrivateKey, salt, enrollmentPending } = req.body;
 
     if (!publicKey || !encryptedPrivateKey || !salt) {
       return res.status(400).json({ error: 'Missing required fields: publicKey, encryptedPrivateKey, salt' });
+    }
+    if (enrollmentPending !== undefined && typeof enrollmentPending !== 'boolean') {
+      return res.status(400).json({ error: 'Invalid enrollmentPending' });
     }
 
     // Validate Base64 format (basic check)
@@ -7911,7 +7935,12 @@ app.post('/api/e2ee/keys/register', authenticateToken, (req, res) => {
     // them (v2.150.0), and clients up to v2.179.1 could call it for existing
     // people. This protects them whatever client they run. Replacing keys is
     // /keys/replace or /keys/rotate; starting over is /keys/reset first.
-    const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);
+    // `enrollmentPending`: sign-up makes the recovery key and fingerprint
+    // next; until they are stored the app must ask for them, wherever and
+    // whenever it is next opened (2026-12).
+    // Not for an account that already has an identity (it started over after
+    // a reset): that one is kept with its recovery key, from Settings.
+    const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true && !db.getIdentity(req.user.userId) });
     if (!result) {
       return res.status(409).json({
         error: 'This account already has encryption keys, and they were not changed. Reload the app, then unlock with your password or recovery key.',
@@ -7956,6 +7985,7 @@ app.get('/api/e2ee/keys/me', authenticateToken, (req, res) => {
       createdAt: keys.createdAt,
       signingKey: keys.signingKey,
       encryptedSigningKey: keys.encryptedSigningKey,
+      enrollmentPending: !!keys.enrollmentPending,
     });
   } catch (err) {
     console.error('E2EE key fetch error:', err);
@@ -8004,6 +8034,8 @@ app.get('/api/e2ee/status', authenticateToken, (req, res) => {
       nodeName: sealNodeName() || null,
       // v2.150.0
       hasIdentity: !!db.getIdentity(req.user.userId),
+      // 2026-12: sign-up's recovery key and fingerprint are still owed.
+      enrollmentPending: !!keys?.enrollmentPending,
     });
   } catch (err) {
     console.error('E2EE status check error:', err);
@@ -8083,12 +8115,16 @@ app.get('/api/e2ee/key-requests', authenticateToken, (req, res) => {
 // Put a rotated keypair in place, once the device that made it has it (v2.146.1).
 app.post('/api/e2ee/keys/rotate/confirm', authenticateToken, (req, res) => {
   try {
-    const pending = db.takeHandover('e2ee-keypair', req.user.userId);
-    if (!pending?.publicKey) return res.json({ confirmed: false });
     if (db.getIdentity(req.user.userId)) {
       return res.status(409).json({ error: 'Replace your keys from Settings → Security instead.', code: 'USE_REPLACE_KEYS' });
     }
-    const result = db.createUserEncryptionKeys(req.user.userId, pending.publicKey, pending.encryptedPrivateKey, pending.salt);
+    // Only the keypair the device made, named by its revision (2026-12).
+    const done = db.promoteHandover('e2ee-keypair', req.user.userId, req.body?.revision, (pending) => {
+      if (!pending?.publicKey) throw new Error('waiting keypair is unreadable');
+      return db.createUserEncryptionKeys(req.user.userId, pending.publicKey, pending.encryptedPrivateKey, pending.salt);
+    });
+    if (!done) return res.status(409).json({ confirmed: false, code: 'KEYPAIR_STALE', error: 'That keypair is no longer the one waiting. Your current keys still work.' });
+    const result = done.result;
     announceKeyChange(req.user.userId); // v2.152.0
     if (db.logActivity) {
       db.logActivity(req.user.userId, 'e2ee_key_rotation', 'user', req.user.userId, {
@@ -8123,12 +8159,13 @@ app.post('/api/e2ee/keys/rotate', authenticateToken, (req, res) => {
     // The new keypair is not put in place until the device that made it
     // confirms it has kept it (v2.146.1). Until then the current keys stand,
     // and a lost answer leaves nothing half-switched.
-    db.setHandover('e2ee-keypair', req.user.userId, { publicKey, encryptedPrivateKey, salt });
+    const revision = db.setHandover('e2ee-keypair', req.user.userId, { publicKey, encryptedPrivateKey, salt });
 
     res.json({
       success: true,
       message: 'New keys waiting for confirmation',
       pendingConfirm: true,
+      revision,
     });
   } catch (err) {
     console.error('E2EE key rotation error:', err);
@@ -8140,10 +8177,16 @@ app.post('/api/e2ee/keys/rotate', authenticateToken, (req, res) => {
 // This keeps the same public key but re-encrypts the private key with a new password
 app.post('/api/e2ee/keys/update', authenticateToken, (req, res) => {
   try {
-    const { encryptedPrivateKey, salt } = req.body;
+    const { encryptedPrivateKey, salt, publicKey, expectedSalt } = req.body;
 
     if (!encryptedPrivateKey || !salt) {
       return res.status(400).json({ error: 'Missing required fields' });
+    }
+    if (publicKey !== undefined && typeof publicKey !== 'string') {
+      return res.status(400).json({ error: 'Invalid public key' });
+    }
+    if (expectedSalt !== undefined && typeof expectedSalt !== 'string') {
+      return res.status(400).json({ error: 'Invalid expected salt' });
     }
 
     // Check if user has keys
@@ -8151,8 +8194,21 @@ app.post('/api/e2ee/keys/update', authenticateToken, (req, res) => {
       return res.status(400).json({ error: 'No encryption keys found. Use /api/e2ee/keys/register first.' });
     }
 
-    // Update only the encrypted private key and salt (not the public key)
-    db.updateEncryptedPrivateKey(req.user.userId, encryptedPrivateKey, salt);
+    // Update only the encrypted private key and salt (not the public key). The
+    // app says which pair it has locked: one that was replaced meanwhile on
+    // another device must not be stored over the current one, which nothing
+    // could then open. Apps before v2.179.2 don't say.
+    //
+    // `expectedSalt` (2026-12): the lock it opened. Stored only if that is
+    // still the lock, so of two devices locking the same pair at once one is
+    // told, rather than silently superseded (Codex, review of 21ae8ea).
+    const stored = db.updateEncryptedPrivateKey(req.user.userId, encryptedPrivateKey, salt, publicKey ?? null, expectedSalt ?? null);
+    if (stored?.refused === 'KEYS_CHANGED') {
+      return res.status(409).json({ error: 'Your encryption keys were changed on another device. Nothing was stored; reload the app.', code: 'KEYS_CHANGED' });
+    }
+    if (stored?.refused === 'LOCK_CHANGED') {
+      return res.status(409).json({ error: 'Your encryption keys were locked again on another device meanwhile. Nothing was stored here.', code: 'LOCK_CHANGED' });
+    }
 
     // Log the update
     if (db.logActivity) {
@@ -8206,8 +8262,8 @@ app.post('/api/e2ee/recovery/setup', authenticateToken, (req, res) => {
     if (db.getRecoveryKeyInfo(req.user.userId) && db.setHandover) {
       const rewrap = identityRewrap(req.user.userId, req.body);
       if (rewrap === false) return res.status(403).json({ error: 'Enter your current recovery key to keep your fingerprint.', code: 'IDENTITY_PROOF_REQUIRED' });
-      db.setHandover('e2ee-recovery-key', req.user.userId, { encryptedPrivateKey, recoverySalt, hint: sanitizedHint, ...(rewrap || {}) });
-      return res.json({ success: true, message: 'Recovery key waiting for confirmation', hasHint: !!sanitizedHint, pendingConfirm: true });
+      const revision = db.setHandover('e2ee-recovery-key', req.user.userId, { encryptedPrivateKey, recoverySalt, hint: sanitizedHint, ...(rewrap || {}) });
+      return res.json({ success: true, message: 'Recovery key waiting for confirmation', hasHint: !!sanitizedHint, pendingConfirm: true, revision });
     }
     const result = db.createRecoveryKey(req.user.userId, encryptedPrivateKey, recoverySalt, sanitizedHint);
 
@@ -8264,7 +8320,7 @@ app.post('/api/e2ee/recovery/regenerate', authenticateToken, (req, res) => {
     if (rewrap === false) return res.status(403).json({ error: 'Enter your current recovery key to keep your fingerprint.', code: 'IDENTITY_PROOF_REQUIRED' });
     // The new key replaces the old one only once the person confirms they saved
     // it, or recovers with it (v2.146.1). Until then the old key still works.
-    db.setHandover('e2ee-recovery-key', req.user.userId, { encryptedPrivateKey, recoverySalt, ...(rewrap || {}) });
+    const revision = db.setHandover('e2ee-recovery-key', req.user.userId, { encryptedPrivateKey, recoverySalt, ...(rewrap || {}) });
 
     // Log recovery regeneration
     if (db.logActivity) {
@@ -8275,6 +8331,8 @@ app.post('/api/e2ee/recovery/regenerate', authenticateToken, (req, res) => {
       success: true,
       message: 'Recovery key regenerated',
       pendingConfirm: true,
+      // Name it when confirming: only this one is then put in place.
+      revision,
     });
   } catch (err) {
     console.error('E2EE recovery regenerate error:', err);
@@ -8283,16 +8341,44 @@ app.post('/api/e2ee/recovery/regenerate', authenticateToken, (req, res) => {
 });
 
 // The person has the new recovery key: put it in place of the old one (v2.146.1).
+//
+// The confirmation names the revision it saw: the answer to the renewal, or
+// the waiting wrap it opened (recovery-key receipt, 2026-12). Only that one is
+// put in place, with the fingerprint's wrap it carries, in one transaction.
+// Anything else changes nothing: a newer renewal replaced it, it was already
+// confirmed (a lost answer), or the app is from before and names none. Then
+// the current key still works, and the app can tell which case it is by
+// opening the current wrap with the key it holds.
 app.post('/api/e2ee/recovery/confirm', authenticateToken, (req, res) => {
-  const pending = db.takeHandover ? db.takeHandover('e2ee-recovery-key', req.user.userId) : null;
-  if (!pending?.encryptedPrivateKey) return res.json({ confirmed: false });
-  if (pending.hint !== undefined) {
-    db.createRecoveryKey(req.user.userId, pending.encryptedPrivateKey, pending.recoverySalt, pending.hint);
-  } else {
-    db.updateRecoveryKey(req.user.userId, pending.encryptedPrivateKey, pending.recoverySalt);
+  const userId = req.user.userId;
+  const { revision } = req.body || {};
+  let done;
+  try {
+    done = db.promoteHandover('e2ee-recovery-key', userId, revision, (pending) => {
+      if (!pending?.encryptedPrivateKey) throw new Error('waiting recovery key is unreadable');
+      if (pending.hint !== undefined) {
+        db.createRecoveryKey(userId, pending.encryptedPrivateKey, pending.recoverySalt, pending.hint);
+      } else {
+        db.updateRecoveryKey(userId, pending.encryptedPrivateKey, pending.recoverySalt);
+      }
+      if (pending.wrappedIdentity) db.setIdentityWrap(userId, pending.wrappedIdentity, pending.identitySalt);
+      return true;
+    });
+  } catch (err) {
+    console.error('[E2EE] Recovery key confirmation could not be stored:', err.message);
+    return res.status(500).json({ confirmed: false, code: 'RECOVERY_CONFIRM_FAILED', error: 'Nothing was changed. Your current recovery key still works; try again.' });
   }
-  if (pending.wrappedIdentity) db.setIdentityWrap(req.user.userId, pending.wrappedIdentity, pending.identitySalt);
-  if (db.logActivity) db.logActivity(req.user.userId, 'e2ee_recovery_confirmed', 'user', req.user.userId, getRequestMeta(req));
+  if (!done) {
+    return res.status(409).json({
+      confirmed: false, code: 'RECOVERY_STALE',
+      error: typeof revision === 'string' && revision
+        ? 'That recovery key is no longer the one waiting: a newer one replaced it, or it was already put in place.'
+        : 'Reload the app and confirm again: this confirmation did not say which recovery key it was for.',
+    });
+  }
+  try {
+    if (db.logActivity) db.logActivity(userId, 'e2ee_recovery_confirmed', 'user', userId, getRequestMeta(req));
+  } catch (err) { console.error('[E2EE] Activity log after recovery confirmation failed:', err.message); }
   res.json({ confirmed: true });
 });
 
@@ -8316,6 +8402,7 @@ app.get('/api/e2ee/recovery', authenticateToken, (req, res) => {
       pending: pending ? {
         encryptedPrivateKey: pending.payload.encryptedPrivateKey,
         recoverySalt: pending.payload.recoverySalt,
+        revision: pending.revision,
       } : null,
     });
   } catch (err) {
@@ -8418,7 +8505,7 @@ app.get('/api/e2ee/identity', authenticateToken, (req, res) => {
     wrappedIdentity: identity.wrappedIdentity,
     identitySalt: identity.identitySalt,
     createdAt: identity.createdAt,
-    pending: pending?.payload?.wrappedIdentity ? { wrappedIdentity: pending.payload.wrappedIdentity, identitySalt: pending.payload.identitySalt } : null,
+    pending: pending?.payload?.wrappedIdentity ? { wrappedIdentity: pending.payload.wrappedIdentity, identitySalt: pending.payload.identitySalt, revision: pending.revision } : null,
     statement: statementView(latest),
     current: !!(latest && keys && latest.identityKey === identity.identityKey && latest.encryptionKey === keys.publicKey && latest.signingKey === keys.signingKey),
     nextSeq: db.nextStatementSeq(userId),
@@ -15134,12 +15221,13 @@ app.delete('/api/admin/bots/:id', authenticateToken, (req, res) => {
   }
 });
 
-// Put a bot's regenerated key in place of the old one. False if none waits.
-function promoteBotKey(botId) {
-  const pending = db.takeHandover('bot-key', botId);
-  if (!pending?.keyHash) return false;
-  db.regenerateBotApiKey(botId, pending.keyHash);
-  return true;
+// Put a bot's regenerated key in place of the old one, named by its revision
+// (2026-12). False if that one isn't waiting.
+function promoteBotKey(botId, revision) {
+  return !!db.promoteHandover('bot-key', botId, revision, (pending) => {
+    if (!pending?.keyHash) throw new Error('waiting bot key is unreadable');
+    return db.regenerateBotApiKey(botId, pending.keyHash);
+  });
 }
 
 // The admin has the new key: retire the old one now (v2.146.1).
@@ -15148,7 +15236,7 @@ app.post('/api/admin/bots/:id/regenerate/confirm', authenticateToken, (req, res)
   if (!requireRole(admin, ROLES.ADMIN, res)) return;
   const botId = sanitizeInput(req.params.id);
   if (!db.getBot(botId)) return res.status(404).json({ error: 'Bot not found' });
-  const retired = promoteBotKey(botId);
+  const retired = promoteBotKey(botId, req.body?.revision);
   if (retired && db.logActivity) {
     db.logActivity(req.user.userId, 'retire_old_bot_key', 'bot', botId, getRequestMeta(req));
   }
@@ -15178,7 +15266,7 @@ app.post('/api/admin/bots/:id/regenerate', authenticateToken, (req, res) => {
     // retires it (below) — so a lost answer never leaves the bot locked out
     // (v2.146.1). A leaked key is retired with the confirm call, or by
     // suspending the bot.
-    db.setHandover('bot-key', botId, { keyHash: newApiKeyHash });
+    const revision = db.setHandover('bot-key', botId, { keyHash: newApiKeyHash });
 
     // Log activity
     if (db.logActivity) {
@@ -15189,7 +15277,7 @@ app.post('/api/admin/bots/:id/regenerate', authenticateToken, (req, res) => {
     }
 
     // Return new key ONCE
-    res.json({ apiKey: newApiKey, oldKeyActive: true });
+    res.json({ apiKey: newApiKey, oldKeyActive: true, revision });
   } catch (err) {
     console.error('Regenerate bot key error:', err);
     res.status(500).json({ error: 'Failed to regenerate bot key' });

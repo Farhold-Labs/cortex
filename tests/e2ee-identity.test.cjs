@@ -372,7 +372,7 @@ test('the server keeps only statements its person\'s identity signed, and the id
     let wrapNow = (await api('GET', '/api/e2ee/identity', { token: zoe.token })).body;
     await c.unwrapIdentity(wrapNow.wrappedIdentity, wrapNow.identitySalt, recovery.recoveryKey);
     await c.unwrapIdentity(wrapNow.pending.wrappedIdentity, wrapNow.pending.identitySalt, fresh.recoveryKey);
-    await api('POST', '/api/e2ee/recovery/confirm', { token: zoe.token });
+    await api('POST', '/api/e2ee/recovery/confirm', { token: zoe.token, body: { revision: res.body.revision } });
     wrapNow = (await api('GET', '/api/e2ee/identity', { token: zoe.token })).body;
     await c.unwrapIdentity(wrapNow.wrappedIdentity, wrapNow.identitySalt, fresh.recoveryKey);
 

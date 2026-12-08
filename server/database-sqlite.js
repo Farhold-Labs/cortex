@@ -4250,6 +4250,15 @@ export class DatabaseSQLite {
         this.db.exec('ALTER TABLE user_encryption_keys ADD COLUMN signing_key TEXT');
         this.db.exec('ALTER TABLE user_encryption_keys ADD COLUMN encrypted_signing_key TEXT');
       }
+      // 2026-12 (recovery enrollment): keys registered at sign-up whose
+      // recovery key and fingerprint are still owed. Kept here, not only on
+      // the device, so a reload or an outage while reading the identity can't
+      // let the app open without them. Set only by apps that make the
+      // recovery key after the keys; accounts from before stay 0 and keep
+      // their optional prompt. Cleared with the identity's first write.
+      if (cols.length && !cols.includes('enrollment_pending')) {
+        this.db.exec('ALTER TABLE user_encryption_keys ADD COLUMN enrollment_pending INTEGER NOT NULL DEFAULT 0');
+      }
     }
 
     // v2.151.0 — the server name in this server's people's addresses in
@@ -11870,22 +11879,66 @@ export class DatabaseSQLite {
   // are stored, never a usable secret. One pending replacement per kind and
   // subject: regenerating again replaces the unconfirmed one, which nobody has.
 
+  //
+  // Every waiting replacement has a `revision`: random, made when it is stored
+  // and never changed (recovery-key receipt, 2026-12). A confirmation names
+  // the revision it saw, and only that one is put in place. Confirming "the
+  // one waiting" put a later replacement in place of the working credential
+  // when two renewals overlapped.
+
+  /** Store a replacement, in place of any still waiting. @returns {string} its revision */
   setHandover(kind, subjectId, payload) {
+    const revision = crypto.randomBytes(16).toString('hex');
     this.db.prepare(`
       INSERT INTO credential_handovers (kind, subject_id, payload, created_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(kind, subject_id) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at
-    `).run(kind, subjectId, JSON.stringify(payload), new Date().toISOString());
+    `).run(kind, subjectId, JSON.stringify({ ...payload, revision }), new Date().toISOString());
+    return revision;
   }
 
+  /**
+   * The replacement waiting, with its revision. One stored before revisions
+   * existed is given one now, only if it still has none (so two readers get
+   * the same), and the revision is read back with the payload it belongs to.
+   */
   getHandover(kind, subjectId) {
-    const r = this.db.prepare('SELECT payload, created_at FROM credential_handovers WHERE kind = ? AND subject_id = ?')
-      .get(kind, subjectId);
+    const read = () => this.db.prepare('SELECT payload, created_at FROM credential_handovers WHERE kind = ? AND subject_id = ?').get(kind, subjectId);
+    let r = read();
     if (!r) return null;
-    try { return { payload: JSON.parse(r.payload), createdAt: r.created_at }; } catch { return null; }
+    let payload;
+    try { payload = JSON.parse(r.payload); } catch { return null; }
+    if (!payload?.revision) {
+      const revision = crypto.randomBytes(16).toString('hex');
+      this.db.prepare('UPDATE credential_handovers SET payload = ? WHERE kind = ? AND subject_id = ? AND payload = ?')
+        .run(JSON.stringify({ ...payload, revision }), kind, subjectId, r.payload);
+      r = read();
+      if (!r) return null;
+      try { payload = JSON.parse(r.payload); } catch { return null; }
+      if (!payload?.revision) return null;
+    }
+    return { payload, createdAt: r.created_at, revision: payload.revision };
   }
 
-  // Take the pending replacement, if it is still there. Two confirmations
-  // racing each other get it once.
+  /**
+   * Put a named replacement in place: take it only if `revision` is still the
+   * one waiting, and run `apply(payload)` in the same transaction. A throw in
+   * `apply` rolls everything back, so the waiting one and the current one both
+   * stay. @returns {{ payload, result } | null} null when stale or missing
+   */
+  promoteHandover(kind, subjectId, revision, apply) {
+    if (typeof revision !== 'string' || !revision) return null;
+    return this.atomically(() => {
+      const r = this.db.prepare(`
+        DELETE FROM credential_handovers WHERE kind = ? AND subject_id = ? AND json_extract(payload, '$.revision') = ? RETURNING payload
+      `).get(kind, subjectId, revision);
+      if (!r) return null;
+      const payload = JSON.parse(r.payload);
+      return { payload, result: apply(payload) };
+    });
+  }
+
+  // Take the pending replacement, whichever it is. Only for clean-up and for
+  // receipts that identify it themselves; a confirmation uses promoteHandover.
   takeHandover(kind, subjectId) {
     const r = this.db.prepare('DELETE FROM credential_handovers WHERE kind = ? AND subject_id = ? RETURNING payload')
       .get(kind, subjectId);
@@ -13399,12 +13452,12 @@ export class DatabaseSQLite {
    * keeps them, whoever asks. One statement, so two registrations can't both win.
    * @returns {{ userId, keyVersion }|null} null when the account already has keys
    */
-  registerUserEncryptionKeys(userId, publicKey, encryptedPrivateKey, salt) {
+  registerUserEncryptionKeys(userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending = false } = {}) {
     const done = this.db.prepare(`
-      INSERT INTO user_encryption_keys (user_id, public_key, encrypted_private_key, key_derivation_salt, key_version, created_at)
-      VALUES (?, ?, ?, ?, 1, ?)
+      INSERT INTO user_encryption_keys (user_id, public_key, encrypted_private_key, key_derivation_salt, key_version, created_at, enrollment_pending)
+      VALUES (?, ?, ?, ?, 1, ?, ?)
       ON CONFLICT(user_id) DO NOTHING
-    `).run(userId, publicKey, encryptedPrivateKey, salt, new Date().toISOString());
+    `).run(userId, publicKey, encryptedPrivateKey, salt, new Date().toISOString(), enrollmentPending ? 1 : 0);
     return done.changes === 1 ? { userId, keyVersion: 1 } : null;
   }
 
@@ -13437,7 +13490,7 @@ export class DatabaseSQLite {
   getUserEncryptionKeys(userId) {
     const row = this.db.prepare(`
       SELECT user_id, public_key, encrypted_private_key, key_derivation_salt, key_version, created_at, updated_at,
-        signing_key, encrypted_signing_key
+        signing_key, encrypted_signing_key, enrollment_pending
       FROM user_encryption_keys WHERE user_id = ?
     `).get(userId);
 
@@ -13453,6 +13506,7 @@ export class DatabaseSQLite {
       updatedAt: row.updated_at,
       signingKey: row.signing_key || null,
       encryptedSigningKey: row.encrypted_signing_key || null,
+      enrollmentPending: row.enrollment_pending === 1,
     };
   }
 
@@ -13470,15 +13524,27 @@ export class DatabaseSQLite {
 
   // Update encrypted private key (for password changes)
   // Keeps the same public key but updates the encrypted private key and salt
-  updateEncryptedPrivateKey(userId, encryptedPrivateKey, salt) {
+  // `publicKey`: the pair the caller holds. With it the lock is stored only if
+  // that is still the account's pair, in the one statement.
+  // `expectedSalt` (2026-12): the salt of the lock the caller opened. With it
+  // the new lock replaces only that one, in the same statement, so two
+  // devices locking the same pair at once can't both think theirs stands.
+  // @returns {{ success: true } | { refused: 'KEYS_CHANGED' | 'LOCK_CHANGED' }}
+  updateEncryptedPrivateKey(userId, encryptedPrivateKey, salt, publicKey = null, expectedSalt = null) {
     const now = new Date().toISOString();
 
     const result = this.db.prepare(`
       UPDATE user_encryption_keys
       SET encrypted_private_key = ?, key_derivation_salt = ?, updated_at = ?
-      WHERE user_id = ?
-    `).run(encryptedPrivateKey, salt, now, userId);
+      WHERE user_id = ? AND (? IS NULL OR public_key = ?) AND (? IS NULL OR key_derivation_salt = ?)
+    `).run(encryptedPrivateKey, salt, now, userId, publicKey, publicKey, expectedSalt, expectedSalt);
 
+    if (result.changes === 0 && (publicKey !== null || expectedSalt !== null)) {
+      const row = this.db.prepare('SELECT public_key FROM user_encryption_keys WHERE user_id = ?').get(userId);
+      if (!row) throw new Error('No encryption keys found for user');
+      // No longer the account's pair, or the same pair under a newer lock.
+      return { refused: publicKey !== null && row.public_key !== publicKey ? 'KEYS_CHANGED' : 'LOCK_CHANGED' };
+    }
     if (result.changes === 0) {
       throw new Error('No encryption keys found for user');
     }
@@ -14016,6 +14082,8 @@ export class DatabaseSQLite {
             ON CONFLICT(user_id) DO UPDATE SET identity_key = excluded.identity_key, wrapped_identity = excluded.wrapped_identity,
               identity_salt = excluded.identity_salt, created_at = excluded.created_at, updated_at = NULL
           `).run(userId, identity.identityKey, identity.wrappedIdentity, identity.identitySalt, now);
+          // The recovery key and fingerprint owed since sign-up are here now.
+          this.db.prepare('UPDATE user_encryption_keys SET enrollment_pending = 0 WHERE user_id = ?').run(userId);
         }
         if (recovery) {
           this.db.prepare(`

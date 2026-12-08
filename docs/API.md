@@ -383,6 +383,13 @@ token that did not work).
 | Guest cancel link | sent with each event reminder | never: every link a guest was sent works until the RSVP goes |
 | Session (`/api/auth/renew`, `/api/auth/refresh`) | — | the new token is first used |
 
+**Confirmations name what they confirm (2026-12).** Each waiting replacement has a `revision`.
+- **Where it comes from:** the answer that made it (`revision` beside `pendingConfirm` or `oldKeyActive`), and `pending.revision` in `GET /api/e2ee/recovery` and `GET /api/e2ee/identity`.
+- **How to confirm:** send `{ revision }` with the confirmation. Only that replacement is put in place, together with anything it carries (an E2EE recovery key's identity wrap), in one transaction.
+- **A different or missing `revision`:** 409 and nothing changes. The codes are `RECOVERY_STALE`, `RECOVERY_CODES_STALE`, `KEYPAIR_STALE`, or `retiredOld: false` for a bot. That covers a newer replacement made meanwhile, one already confirmed, and an app that sends none.
+- **A failed write:** 500, with the current credential and the waiting one both kept.
+- **Sign-in with a waiting MFA code, or a bot using its new key:** the code or key itself names its replacement.
+
 #### POST /api/auth/refresh
 
 Refresh the current session by issuing a new JWT token. Requires a valid (non-expired) token and the user's password. Creates a new session; the old one is retired when the new token is first used (v2.146.1), not before. Rate-limited.
@@ -1903,6 +1910,7 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
   - `POST /api/e2ee/keys/replace` `{ publicKey, encryptedPrivateKey, salt, recovery, signingKey, encryptedSigningKey, statement, waveKeys: [{ waveId, keyVersion, encryptedWaveKey, senderPublicKey, format } | { waveId, keyVersion, drop: true }], keyRecords: { encryptedData, nonce, expectedVersion }|null, contacts: …|null }`: new keys under the same identity. `waveKeys` must cover exactly the wave keys the caller holds (`GET /api/e2ee/wave-keys`), else 409 `WAVE_KEYS_CHANGED`; all of it lands in one transaction or none (409 `KEY_RECORDS_STALE`, `CONTACTS_STALE`).
   - Keys signed by an identity can't be overwritten without a statement: `/keys/rotate` and `/keys/rotate/confirm` → 409 `USE_REPLACE_KEYS`.
   - `POST /api/e2ee/keys/register` is for an account without keys, and never replaces any, signed or not: 409 `KEYS_EXIST` (CORTEX-SEC-012). Starting over is `/keys/reset` first, which is the person's own act.
+  - `POST /api/e2ee/keys/update` `{ encryptedPrivateKey, salt, publicKey? }` stores a new lock for the same key pair (a changed password, or getting back in after a reset). With `publicKey`, only if that is still the account's pair: 409 `KEYS_CHANGED` otherwise, nothing stored. With `expectedSalt` (the salt of the lock the client opened), only if that is still the lock: 409 `LOCK_CHANGED` otherwise, nothing stored. Clients should send both.
   - **Clients:** only `GET /api/e2ee/status` answering `200` with `e2eeEnabled: false` means an account has no keys. Any other answer, `503` included, means nothing is known: don't set up, replace or drop anything; ask again.
   - `POST /api/e2ee/recovery/regenerate` (and `/recovery/setup` replacing a key) for someone with an identity need `{ wrappedIdentity, identitySalt, identityProof }`, the proof being the identity's signature over `"cortex-identity-rewrap-v1" ‖ user id ‖ wrappedIdentity ‖ identitySalt`; else 403 `IDENTITY_PROOF_REQUIRED`. `/recovery/confirm` puts the new wrap in place too.
   - `POST /api/e2ee/keys/reset` keeps the identity and its statements. `GET /api/e2ee/keys/me` adds `signingKey` and `encryptedSigningKey` (sealed under a key derived from the encryption keypair); `GET /api/e2ee/status` adds `hasIdentity`.
