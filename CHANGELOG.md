@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **After every unlock** the app asks before opening. If owed, it shows a new recovery key (never the unsaved one). With no answer it shows "Couldn't Check Your Recovery Key" and keeps asking; it never opens.
     - **Before,** the only record was the screen's own memory. A reload while the fingerprint couldn't be read opened the app with no recovery key.
     - **Accounts from before** have nothing recorded, so they keep the optional fingerprint prompt.
+  - **Starting over after a reset keeps the identity.** Such an account owes no sign-up recovery key: the server records nothing, and the screen says "You already have a fingerprint, from before your encryption keys were replaced. The key shown here was not used". It points to Settings, where the fingerprint is kept with its own recovery key.
   - **A fingerprint made in another window or device before the tap** is now said: "The key shown here was not used and opens nothing: discard it", with the stored fingerprint. Before, the screen closed by itself, even after the person had copied the key.
   - **Requests about the recovery key and fingerprint have a time limit:** 15 s, and each read-back attempt 30 s. A request past its limit is cancelled and counts as "unknown", never "failed".
     - **TRY AGAIN** reads what the server holds first, and writes only if it holds nothing.

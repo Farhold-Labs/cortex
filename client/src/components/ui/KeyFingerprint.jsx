@@ -432,7 +432,7 @@ export function SignupRecoveryKey({ onDone, wait }) {
     if (tapped.current || checking.current || !IDENTITY_EXISTS_STATES.includes(state)) return;
     checking.current = true;
     readBackIdentity(e2ee, key, wait, [0])
-      .then(r => { if (!tapped.current && (r.kind === 'mine' || r.kind === 'other')) setResult(r); })
+      .then(r => { if (!tapped.current && ['mine', 'other', 'before'].includes(r.kind)) setResult(r); })
       .finally(() => { checking.current = false; });
   }, [state]); // eslint-disable-line react-hooks/exhaustive-deps
   const saved = async () => {
@@ -441,7 +441,7 @@ export function SignupRecoveryKey({ onDone, wait }) {
     // Trying again: what does the server hold now? Only "nothing" writes.
     if (retry) {
       const first = await readBackIdentity(e2ee, key, wait, [0]).catch(() => ({ kind: 'unknown' }));
-      if (first.kind === 'mine' || first.kind === 'other') { setResult(first); setBusy(false); return; }
+      if (['mine', 'other', 'before'].includes(first.kind)) { setResult(first); setBusy(false); return; }
       if (first.kind !== 'none') { setProblem(K.signupUnconfirmed); setBusy(false); return; }
     }
     let writeError = null;
@@ -449,7 +449,7 @@ export function SignupRecoveryKey({ onDone, wait }) {
     catch (err) { writeError = err; }
     try {
       const r = await readBackIdentity(e2ee, key, wait);
-      if (r.kind === 'mine' || r.kind === 'other') setResult(r);
+      if (['mine', 'other', 'before'].includes(r.kind)) setResult(r);
       else if (r.kind === 'none') setProblem(writeError?.message ? `${K.signupNotSaved} ${writeError.message}` : K.signupNotSaved);
       else setProblem(K.signupUnconfirmed);
     } finally { setBusy(false); }
@@ -476,6 +476,7 @@ export function SignupRecoveryKey({ onDone, wait }) {
           <>
             <div style={{ ...mono, color: 'var(--accent-teal)', fontSize: '0.85rem' }}>{K.signupFingerprintTitle.toUpperCase()}</div>
             {result.kind === 'other' && <div role="alert" style={warn('--accent-amber')}>{K.signupMadeElsewhere}</div>}
+            {result.kind === 'before' && <div role="alert" style={warn('--accent-amber')}>{K.signupHadFingerprint}</div>}
             <div data-signup-fingerprint><FingerprintText fingerprint={result.fingerprint} size="1rem" /></div>
             <div style={hint}>{K.signupFingerprintHint}</div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>

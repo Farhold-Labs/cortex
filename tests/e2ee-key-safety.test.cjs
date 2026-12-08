@@ -43,7 +43,7 @@ function swap(source, from, to, label) {
 // ============ 1. Server ============
 
 // What registration did until v2.179.1.
-const oldRegister = (s) => swap(s, 'const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true });',
+const oldRegister = (s) => swap(s, 'const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true && !db.getIdentity(req.user.userId) });',
   `if (db.hasUserEncryptionKeys(req.user.userId) && db.getIdentity(req.user.userId)) return res.status(409).json({ code: 'USE_REPLACE_KEYS' });
     const result = db.createUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);`, 'register');
 
@@ -243,11 +243,11 @@ async function existing() {
  * `fault(path, n)` may answer instead of the server: a response spec, 'network',
  * or undefined. `oldServer`: registration overwrites.
  */
-async function open(t, { keys = null, pending = null, fault = () => undefined, oldServer = false, oldRule = false, user = {}, refresh = null, storage = {}, enrollmentPending = false, timeoutMs = null } = {}) {
+async function open(t, { keys = null, pending = null, fault = () => undefined, oldServer = false, oldRule = false, user = {}, refresh = null, storage = {}, enrollmentPending = false, timeoutMs = null, seed = {} } = {}) {
   const code = await bundle({ oldRule });
   const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: 'https://cortex.test/', runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
-  const server = { keys, calls: [], seen: {}, registers: 0, refreshes: 0, live: tokenFor('wash', 1), fault, enrollmentPending };
+  const server = { keys, calls: [], seen: {}, registers: 0, refreshes: 0, live: tokenFor('wash', 1), fault, enrollmentPending, ...seed };
   const json = (status, body, text) => ({ ok: status >= 200 && status < 300, status, headers: new window.Headers(), clone() { return this; }, json: async () => { if (text) throw new SyntaxError('not JSON'); return body; } });
   window.fetch = async (url, opts = {}) => {
     const p = String(url).replace('https://cortex.test/api', '').split('?')[0];
@@ -269,7 +269,7 @@ async function open(t, { keys = null, pending = null, fault = () => undefined, o
       if (server.keys && !oldServer) return json(409, { error: 'This account already has encryption keys, and they were not changed. Reload the app, then unlock.', code: 'KEYS_EXIST' });
       const b = JSON.parse(opts.body);
       server.keys = { publicKey: b.publicKey, encryptedPrivateKey: b.encryptedPrivateKey, keyDerivationSalt: b.salt, keyVersion: (server.keys?.keyVersion || 0) + 1 };
-      server.enrollmentPending = b.enrollmentPending === true;
+      server.enrollmentPending = b.enrollmentPending === true && !server.identity;
       if (f === 'store-then-lose') throw new window.TypeError('Failed to fetch');
       return json(200, { success: true, keyVersion: server.keys.keyVersion });
     }
@@ -780,6 +780,24 @@ test('sign-up: a save whose answer never comes is read back, not taken as failed
   await g.until(/YOUR FINGERPRINT/, 30000);
   await assertStoredIsShown(g, key);
   assert.equal(g.server.identityWrites, 1);
+});
+
+test('starting over with a fingerprint from before: nothing owed, and the screen says this key was not used', { timeout: 60000 }, async (t) => {
+  const c = await import('../client/crypto.js');
+  const old = await existing();
+  // The identity from before the reset, naming the keys from before; no keys now.
+  const id = await c.generateSigningKeypair(); const identityKey = await c.exportPublicKey(id.publicKey);
+  const signing = await c.generateSigningKeypair(); const signingKey = await c.exportPublicKey(signing.publicKey); const issuedAt = new Date().toISOString();
+  const g = await open(t, { pending: PASSWORD, seed: {
+    identity: { identityKey, ...(await c.wrapIdentity(id.privateKey, c.generateRecoveryKey())), createdAt: issuedAt },
+    statement: { seq: 1, issuedAt, encryptionKey: old.publicKey, signingKey, signature: await c.signKeyStatement(id.privateKey, { userId: 'wash', seq: 1, encryptionKey: old.publicKey, signingKey, issuedAt }) },
+  } });
+  await g.until(/You already have a fingerprint, from before/, 30000);
+  assert.equal(g.server.enrollmentPending, false, 'an account with an identity owes no sign-up recovery key');
+  assert.equal(FP(g.window), await c.identityFingerprint(identityKey));
+  assert.ok(!g.server.identityWrites);
+  await g.press(/^CONTINUE$/);
+  await g.until(APP);
 });
 
 test('sign-up: COPY puts the key on the clipboard, DOWNLOAD saves it in a file made in the browser; neither sends it', { timeout: 60000 }, async (t) => {

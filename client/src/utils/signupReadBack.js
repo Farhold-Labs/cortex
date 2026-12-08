@@ -19,7 +19,7 @@ function withDeadline(promise, ms) {
   return Promise.race([promise, new Promise(r => { timer = setTimeout(() => r(UNANSWERED), ms); })]).finally(() => clearTimeout(timer));
 }
 
-/** What the server holds, read back after a save: 'mine' | 'other' | 'none' | 'unknown'. */
+/** What the server holds, read back after a save: 'mine' | 'other' | 'before' | 'none' | 'unknown'. */
 export async function readBackIdentity(e2ee, key, wait = (ms) => new Promise(r => setTimeout(r, ms)), tries = READ_TRIES) {
   for (const ms of tries) {
     if (ms) await wait(ms);
@@ -38,7 +38,9 @@ async function attempt(e2ee, key) {
   let opens;
   try { await e2ee.checkIdentityKey(key); opens = true; }
   catch (err) { if (/doesn't open/.test(err.message || '')) opens = false; else return UNANSWERED; }
-  if (!opens) return { kind: 'other', fingerprint: v.fingerprint };
+  // Not this key's. Made just now elsewhere ('ok': it names these keys), or
+  // from before these keys were made (starting over after a reset).
+  if (!opens) return { kind: v.state === 'ok' ? 'other' : 'before', fingerprint: v.fingerprint };
   // Stored in the same transaction as the identity; checked all the same.
   if (!(await e2ee.checkRecoveryKey(key).catch(() => false))) return UNANSWERED;
   return { kind: 'mine', fingerprint: v.fingerprint };

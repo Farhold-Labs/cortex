@@ -7938,7 +7938,9 @@ app.post('/api/e2ee/keys/register', authenticateToken, (req, res) => {
     // `enrollmentPending`: sign-up makes the recovery key and fingerprint
     // next; until they are stored the app must ask for them, wherever and
     // whenever it is next opened (2026-12).
-    const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true });
+    // Not for an account that already has an identity (it started over after
+    // a reset): that one is kept with its recovery key, from Settings.
+    const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true && !db.getIdentity(req.user.userId) });
     if (!result) {
       return res.status(409).json({
         error: 'This account already has encryption keys, and they were not changed. Reload the app, then unlock with your password or recovery key.',

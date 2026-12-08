@@ -324,4 +324,9 @@ test('sign-up\'s owed recovery key is recorded with the keys and cleared only wi
   // Storing the identity (with its recovery key) is what clears it.
   const q = await person(c, s, 'enrolls', { beforeIdentity: (id) => s.sql('UPDATE user_encryption_keys SET enrollment_pending = 1 WHERE user_id = ?', id) });
   assert.equal((await s.api('GET', '/api/e2ee/keys/me', { token: q.token })).body.enrollmentPending, false);
+  // Starting over after a reset keeps the identity: nothing is owed then.
+  assert.equal((await s.api('POST', '/api/e2ee/keys/reset', { token: q.token })).status, 200);
+  const again = await c.setupUserE2EE(PASSWORD);
+  assert.equal((await s.api('POST', '/api/e2ee/keys/register', { token: q.token, body: { publicKey: again.publicKey, encryptedPrivateKey: again.encryptedPrivateKey, salt: again.salt, enrollmentPending: true } })).status, 200);
+  assert.equal((await s.api('GET', '/api/e2ee/keys/me', { token: q.token })).body.enrollmentPending, false);
 });
