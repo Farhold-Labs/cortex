@@ -7256,6 +7256,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
       console.error('[Auth] Clean-up after password reset failed:', err.message);
     }
     console.log(`Password reset completed for user ${done.userId}`);
+    notifyPasswordChanged(done.userId, 'reset');
 
     res.json({ success: true, message: 'Password has been reset successfully' });
   } catch (err) {
@@ -9290,6 +9291,7 @@ app.post('/api/profile/password', authenticateToken, passwordChangeLimiter, asyn
     try {
       if (db.logActivity) db.logActivity(userId, 'password_change', 'user', userId, { ...getRequestMeta(req), sessionsEnded: ended.sessions, refreshTokensEnded: ended.refreshTokens });
     } catch (err) { console.error('[Auth] Activity log after password change failed:', err.message); }
+    notifyPasswordChanged(userId, 'changed');
 
     res.json({ success: true, otherSessionsEnded: ended.sessions });
   } catch (err) {
@@ -18472,6 +18474,8 @@ app.post('/api/admin/users/:id/reset-password', authenticateToken, async (req, r
     }
 
     console.log(`Admin ${admin.handle} reset password for user ${targetUser.handle}`);
+    // The temporary-password email already tells them; otherwise this does.
+    if (!emailSent) notifyPasswordChanged(targetUserId, 'staff');
 
     res.json({
       success: true,
@@ -33472,6 +33476,30 @@ function extractMentions(content) {
  * under several allowed names links back to the one used; anything else gets
  * the configured address. Never an origin the request alone vouches for.
  */
+/**
+ * Tell the person their password was changed (CORTEX-SEC-015, owner decision
+ * D1). Called only after the change committed. Never awaited by the answer and
+ * never throws: a failure to send is logged (no address, no credential) and the
+ * change stands.
+ * @param {'changed'|'reset'|'staff'} kind
+ */
+function notifyPasswordChanged(userId, kind) {
+  setImmediate(async () => {
+    try {
+      const emailService = getEmailService();
+      if (!emailService.isConfigured()) return;
+      const user = db.findUserById(userId);
+      const to = db.getDecryptedEmail ? db.getDecryptedEmail(userId) : user?.email;
+      if (!to || to.startsWith('[protected:')) return;
+      const when = new Date().toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }) + ' UTC';
+      const r = await emailService.sendPasswordChangedEmail(to, { kind, when });
+      if (!r?.success) console.warn(`[Auth] Password-changed notice not sent (${kind}) for user ${userId}`);
+    } catch (err) {
+      console.warn(`[Auth] Password-changed notice failed (${kind}) for user ${userId}: ${err.message}`);
+    }
+  });
+}
+
 function emailLinkOrigin(req) {
   const origin = req?.headers?.origin;
   const allowed = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [];

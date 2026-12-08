@@ -74,6 +74,18 @@ const APPENDED = `
     };
   }
 })();
+// Mail is written to a file (D1 tests); with a 'mailfail' file present, sending throws.
+;(() => {
+  const dir = process.env.TEST_FAULT_DIR;
+  const mail = getEmailService();
+  mail.configured = true;
+  mail.transporter = mail.transporter || {}; // never used: sendEmail is replaced
+  mail.sendEmail = async ({ to, subject, html, text }) => {
+    if (fs.existsSync(path.join(dir, 'mailfail'))) throw new Error('injected mail failure');
+    fs.appendFileSync(path.join(dir, 'outbox'), JSON.stringify({ to, subject, html, text }) + '\\n');
+    return { success: true };
+  };
+})();
 try {
   const probe = (origin) => emailLinkOrigin({ headers: origin ? { origin } : {} });
   console.log('LINK_ORIGINS=' + JSON.stringify({ foreign: probe('https://evil.example'), missing: probe(null), allowed: probe('http://second.example') }));
@@ -175,7 +187,9 @@ async function startServer(t, strip = []) {
     sql('SELECT token_hash, used_at FROM password_reset_tokens WHERE user_id = ? ORDER BY id', id),
     sql('SELECT id FROM mfa_challenges WHERE user_id = ? ORDER BY id', id),
   ]);
-  return { api, signIn, login, sql, fault, reached, connect, link, withMfa, snapshot, linkOrigins };
+  const outbox = () => { const f = path.join(faults, 'outbox'); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []; };
+  const notices = async (to) => { await new Promise(r => setTimeout(r, 300)); return outbox().filter(m => m.subject === 'Your password was changed' && (!to || m.to === to)); };
+  return { api, signIn, login, sql, fault, reached, connect, link, withMfa, snapshot, linkOrigins, outbox, notices };
 }
 
 const change = (s, d, currentPassword = PASSWORD, newPassword = NEW) => s.api('POST', '/api/profile/password', { token: d.token, body: { currentPassword, newPassword } });
@@ -461,4 +475,53 @@ test('nothing secret reaches the log or the answer', T, async (t) => {
       assert.doesNotMatch(line, /[(,{:]\s*(newPassword|currentPassword|newHash|provenHash|tokenHash|token|passwordHash)\s*[,)}]/, line.trim());
     }
   }
+});
+
+// Owner decision D1 (2026-12-08): the person is told by email after a change
+// that committed, and only then; a failure to send never undoes it; the email
+// carries no credential and no link.
+test('D1: a committed change, reset or staff reset is followed by one notice, without credentials or links', T, async (t) => {
+  const s = await startServer(t);
+  const me = await s.login('user');
+  assert.equal((await change(s, me)).status, 200);
+  const changed = await s.notices('user@example.test');
+  assert.equal(changed.length, 1);
+  assert.match(changed[0].text, /changed from your account settings/);
+  assert.equal((await resetWith(s, s.link('user'), NEWER)).status, 200);
+  const reset = await s.notices('user@example.test');
+  assert.equal(reset.length, 2);
+  assert.match(reset[1].text, /reset using a link/);
+  const admin = await s.login('admin');
+  const proof = (await s.api('POST', '/api/auth/step-up', { token: admin.token, body: { password: PASSWORD } })).body?.stepUpToken;
+  assert.equal((await s.api('POST', '/api/admin/users/user2/reset-password', { token: admin.token, stepUp: proof, body: { temporaryPassword: 'Temporary456' } })).status, 200);
+  const staff = await s.notices('user2@example.test');
+  assert.equal(staff.length, 1);
+  assert.match(staff[0].text, /An administrator reset your password/);
+  // Emailed the temporary password instead: that email is the notice, no second one.
+  await s.api('POST', '/api/admin/users/user2/reset-password', { token: admin.token, stepUp: proof, body: { temporaryPassword: 'Temporary789', sendEmail: true } });
+  assert.equal((await s.notices('user2@example.test')).length, 1);
+  for (const m of [...changed, ...reset, ...staff]) {
+    const all = m.html + '\n' + m.text;
+    for (const secret of [PASSWORD, NEW, NEWER, 'Temporary456']) assert.equal(all.includes(secret), false, 'a password in the notice');
+    assert.doesNotMatch(all, /https?:\/\/|href=|token=|\$2[aby]\$/, 'a link, token or hash in the notice');
+  }
+});
+
+test('D1: no notice for a change that failed or was refused; a failure to send leaves the change in place', T, async (t) => {
+  const s = await startServer(t);
+  const me = await s.login('user');
+  s.fault('revokeAllRefreshTokensForUser');
+  assert.equal((await change(s, me)).status, 503);
+  s.fault('revokeAllRefreshTokensForUser', false);
+  assert.equal((await change(s, me, 'Wrongpass999', NEW)).status, 400);
+  assert.equal((await resetWith(s, 'f'.repeat(128), NEW)).status, 400);
+  assert.equal((await s.notices()).length, 0, 'a notice for nothing');
+  // The mail system fails: the change stands, and says so.
+  s.fault('mailfail');
+  const r = await change(s, me);
+  assert.equal(r.status, 200);
+  await new Promise(ok => setTimeout(ok, 300));
+  s.fault('mailfail', false);
+  assert.equal((await s.signIn('user', NEW)).status, 200);
+  assert.equal((await s.signIn('user')).status, 401);
 });

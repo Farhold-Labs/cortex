@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **The sign-up password rules** now apply to a change and to an emailed reset. A refused password doesn't use up the link.
   - **Wrong current passwords** are limited per account: 10 in 15 minutes. Being limited signs no one out.
   - **"Must change password"** clears only with a real change. `/api/auth/clear-password-change` now answers 410.
+  - **You're emailed when your password changes:** your own change, an emailed reset, or a staff reset whose temporary password wasn't itself emailed.
+    - It is sent only after the change committed, so nothing is sent for a change that failed or was refused.
+    - A failure to send doesn't undo the change.
+    - It carries no password, token or link. It tells you to open Cortex yourself if it wasn't you.
   - **Links in reset and new-device emails** use the server's configured address. The request's `Origin` is used only when it is in `ALLOWED_ORIGINS`.
   - **Verified:** `tests/password-change-revocation.test.cjs`, 13 tests on a disposable server.
     - A failure injected at each statement of both transactions.

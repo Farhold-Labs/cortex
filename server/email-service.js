@@ -459,6 +459,35 @@ class EmailService {
     return this.sendEmail({ to: email, subject, html });
   }
 
+  /**
+   * Your password was changed (CORTEX-SEC-015, owner decision D1). Sent only
+   * after the change is stored. It carries no link and no credential: it is
+   * the notice that tells an owner someone else did it, and a link in it would
+   * teach people to click links in password emails.
+   * @param {'changed'|'reset'|'staff'} kind
+   */
+  async sendPasswordChangedEmail(email, { kind, when }) {
+    const subject = 'Your password was changed';
+    const what = kind === 'reset'
+      ? 'Your password was reset using a link sent to this address.'
+      : kind === 'staff'
+        ? 'An administrator reset your password.'
+        : 'Your password was changed from your account settings.';
+    const ended = kind === 'changed'
+      ? 'Every other signed-in session was ended; the one that made the change stays signed in.'
+      : 'Every signed-in session was ended.';
+    const html = this._baseLayout(`
+      ${this._heading('Password changed')}
+      <p style="margin:0 0 8px;">${this.escapeHtml(what)}</p>
+      ${this._rows([['When', this.escapeHtml(when)]])}
+      <p style="margin:0 0 6px;">${this.escapeHtml(ended)}</p>
+      <p style="margin:0 0 6px;">If this was you, there is nothing to do.</p>
+      <p style="margin:0;"><strong>If it was not,</strong> open Cortex yourself (not from a link in an email), use Forgot password on the sign-in page to set a new one, and tell an administrator.</p>`,
+      { footer: 'This is an automated security email. It contains no link on purpose.' });
+    const text = `${what}\nWhen: ${when}\n${ended}\nIf this was you, there is nothing to do.\nIf it was not, open Cortex yourself (not from a link in an email), use Forgot password on the sign-in page to set a new one, and tell an administrator.`;
+    return this.sendEmail({ to: email, subject, html, text });
+  }
+
   async sendNewDeviceEmail(email, deviceLabel, ipAddress, when, manageUrl) {
     const subject = 'New sign-in to your account';
     const html = this._baseLayout(`
