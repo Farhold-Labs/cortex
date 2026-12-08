@@ -51,3 +51,13 @@ test('reordering Communities redraws the rows and the rail, and keeps them in th
   assert.doesNotMatch(fn, /communities = \[\]/, 'no default that wipes the saved Communities');
   assert.match(fn, /request\.result\?\.communities/, 'a channels-only write keeps the saved Communities');
 });
+
+// v2.179.4: the header no longer folds the list. With one header, a stray tap
+// on WAVES hid the whole list and people took it for the list disappearing.
+test('the list header does not fold the list away', () => {
+  assert.doesNotMatch(src, /sectionCollapsed|toggleSection|onToggleCollapse/, 'no fold state or toggle');
+  assert.doesNotMatch(home, /collapsed=\{/, 'the header gets no collapsed prop');
+  assert.ok(home.indexOf('<div ref={listScrollRef}') > home.indexOf('<ListSectionHeader'), 'the list follows the header');
+  assert.doesNotMatch(home.slice(home.indexOf('<ListSectionHeader'), home.indexOf('<div ref={listScrollRef}')), /&& \(/, 'nothing conditional between the header and the list');
+  assert.match(src, /localStorage\.removeItem\('farhold_list_sections'\)/, 'a list folded before is shown');
+});
