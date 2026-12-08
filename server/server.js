@@ -376,7 +376,7 @@ async function sendNewDeviceEmail(user, deviceLabel, ipAddress, req) {
   // through this accessor, and may legitimately be unavailable.
   const to = db.getDecryptedEmail ? db.getDecryptedEmail(user.id) : user.email;
   if (!to || to.startsWith('[protected:')) return;
-  const origin = req?.headers?.origin || process.env.CLIENT_URL || 'https://cortex.farhold.com';
+  const origin = emailLinkOrigin(req);
   await emailService.sendNewDeviceEmail(
     to,
     deviceLabel,
@@ -7154,9 +7154,10 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => 
     // Store hashed token in database
     db.createPasswordResetToken(user.id, tokenHash, 60); // 60 minutes expiry
 
-    // Build reset URL - use client origin or configured base URL
-    const origin = req.headers.origin || process.env.CLIENT_URL || `http://localhost:${process.env.CLIENT_PORT || 3000}`;
-    const resetUrl = `${origin}/reset-password?token=${token}`;
+    // Built from configuration, never from the request (CORTEX-SEC-015 R11):
+    // anyone can ask for someone else's reset with Origin pointing at their
+    // own site, and the real link would be mailed there.
+    const resetUrl = `${emailLinkOrigin(req)}/reset-password?token=${token}`;
 
     // Send email using decrypted address
     const result = await emailService.sendPasswordResetEmail(decryptedEmail, token, resetUrl);
@@ -7208,78 +7209,67 @@ app.post('/api/auth/reset-password', async (req, res) => {
       return res.status(400).json({ error: 'Passwords do not match' });
     }
 
-    // Validate password requirements
-    if (newPassword.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters' });
-    }
-    if (!/[A-Z]/.test(newPassword)) {
-      return res.status(400).json({ error: 'Password must contain at least one uppercase letter' });
-    }
-    if (!/[a-z]/.test(newPassword)) {
-      return res.status(400).json({ error: 'Password must contain at least one lowercase letter' });
-    }
-    if (!/[0-9]/.test(newPassword)) {
-      return res.status(400).json({ error: 'Password must contain at least one number' });
-    }
+    // The same rules as signing up (CORTEX-SEC-015 R13), before the link is
+    // looked at, so a refused password doesn't use it up.
+    const rules = validatePassword(newPassword);
+    if (rules.length) return res.status(400).json({ error: rules[0], errors: rules });
+    if (!db.resetPasswordWithLink) return res.status(501).json({ error: 'This storage cannot reset passwords.' });
 
+    // A wrong or used link is refused before the slow hash (R10).
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     const tokenResult = db.verifyPasswordResetToken(tokenHash);
-
     if (!tokenResult.valid) {
       return res.status(400).json({ error: tokenResult.error || 'Invalid or expired token' });
     }
+    const newHash = await bcrypt.hash(newPassword, 12);
 
-    // Set new password
-    const setResult = await db.setPassword(tokenResult.userId, newPassword, false);
-    if (!setResult.success) {
-      return res.status(500).json({ error: setResult.error || 'Failed to reset password' });
-    }
-
-    // Mark token as used
-    db.markPasswordResetTokenUsed(tokenHash);
-
-    // v2.150.1 [SECURITY]: a reset ends every session, as a change does
-    // (v2.75.0). It never did, so someone resetting a password because they
-    // thought their account was taken left the intruder signed in, and a
-    // browser still holding the encryption key from before carried on with it.
+    // One transaction (CORTEX-SEC-015): the link is used up only if it still
+    // works now, with the new password and the end of every login, reset link
+    // and half-finished MFA sign-in. v2.150.1 made a reset end the sessions at
+    // all; until this it did so afterwards, and a failure there was only
+    // logged under a "reset successfully".
+    let done;
     try {
-      if (db.revokeAllUserSessions) db.revokeAllUserSessions(tokenResult.userId);
-      if (db.revokeAllRefreshTokensForUser) db.revokeAllRefreshTokensForUser(tokenResult.userId, 'password-reset');
-      disconnectRevokedSessions(tokenResult.userId, 'Password reset');
+      done = db.resetPasswordWithLink(tokenHash, newHash);
     } catch (err) {
-      console.error('[Auth] Session revocation after password reset failed:', err.message);
+      console.error('[Auth] Password reset could not be recorded with its revocation:', err.message);
+      return res.status(503).json({
+        success: false, code: 'PASSWORD_RESET_INCOMPLETE',
+        error: 'Your password could not be reset. Nothing was changed; your link still works, please try again.',
+      });
     }
+    if (done.refused) return res.status(400).json({ error: 'Invalid or expired reset token' });
 
-    // Clear any account lockouts for this user
-    const user = db.findUserById(tokenResult.userId);
-    if (user) {
-      db.clearFailedLogins(user.handle);
-      if (user.email) db.clearFailedLogins(user.email);
+    // Only once that is durable: every socket of the account.
+    try { disconnectUser(done.userId, 'Password reset'); } catch (err) {
+      console.error('[Auth] Closing sockets after password reset failed:', err.message);
     }
-
-    console.log(`Password reset completed for user ${tokenResult.userId}`);
-
-    // Log password reset
-    if (db.logActivity) db.logActivity(tokenResult.userId, 'password_reset_complete', 'user', tokenResult.userId, getRequestMeta(req));
+    try {
+      const user = db.findUserById(done.userId);
+      if (user) {
+        db.clearFailedLogins(user.handle);
+        const email = db.getDecryptedEmail ? db.getDecryptedEmail(done.userId) : user.email;
+        if (email && !email.startsWith('[protected:')) db.clearFailedLogins(email);
+      }
+      if (db.logActivity) db.logActivity(done.userId, 'password_reset_complete', 'user', done.userId, { ...getRequestMeta(req), sessionsEnded: done.sessions, refreshTokensEnded: done.refreshTokens });
+    } catch (err) {
+      console.error('[Auth] Clean-up after password reset failed:', err.message);
+    }
+    console.log(`Password reset completed for user ${done.userId}`);
 
     res.json({ success: true, message: 'Password has been reset successfully' });
   } catch (err) {
-    console.error('Password reset error:', err);
-    res.status(500).json({ error: 'Failed to reset password' });
+    // Reached only before the transaction: nothing was changed.
+    console.error('Password reset error:', err.message);
+    res.status(500).json({ error: 'Failed to reset password. Nothing was changed.' });
   }
 });
 
-// Clear password change requirement after changing password (authenticated)
+// Clearing "must change" without changing the password (CORTEX-SEC-015 R14).
+// The app never used it; only a real change clears the mark now. Answered so
+// an old page gets a clear refusal rather than a missing route.
 app.post('/api/auth/clear-password-change', authenticateToken, (req, res) => {
-  try {
-    if (db.clearPasswordChangeRequirement) {
-      db.clearPasswordChangeRequirement(req.user.userId);
-    }
-    res.json({ success: true });
-  } catch (err) {
-    console.error('Clear password change requirement error:', err);
-    res.status(500).json({ error: 'Failed to clear password change requirement' });
-  }
+  res.status(410).json({ error: 'Change your password to clear this.', code: 'GONE' });
 });
 
 // ============ MFA Routes ============
@@ -9233,31 +9223,80 @@ app.get('/api/media/:filename', authenticateToken, async (req, res) => {
   }
 });
 
-app.post('/api/profile/password', authenticateToken, async (req, res) => {
-  const { currentPassword, newPassword } = req.body;
-  const result = await db.changePassword(req.user.userId, currentPassword, newPassword);
-  if (!result.success) return res.status(400).json({ error: result.error });
+// Wrong current passwords, per account (CORTEX-SEC-015 R9): someone holding a
+// stolen login must not be able to guess the password through this route at
+// the general API rate. Only failures count; being limited signs no one out
+// and never touches an emailed reset.
+const passwordChangeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => 'pwchange:' + req.user.userId,
+  message: { error: 'Too many attempts. Please try again in 15 minutes.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
-  // Changing the password ends every other signed-in session (v2.75.0). With
-  // sessions now lasting months, this is the one lever a user has to evict
-  // someone who already got in — it has to actually evict them.
-  let endedSessions = 0;
+// Changing the password ends every other signed-in session (v2.75.0). With
+// sessions lasting months, this is the one lever a person has to evict someone
+// who already got in, so it has to evict them, always (CORTEX-SEC-015): the
+// new password and the end of the other logins are one transaction, and if
+// that can't be done nothing changes and the answer says so.
+app.post('/api/profile/password', authenticateToken, passwordChangeLimiter, async (req, res) => {
   try {
-    if (db.revokeAllUserSessions) endedSessions = db.revokeAllUserSessions(req.user.userId, req.sessionId) || 0;
-    if (db.revokeAllRefreshTokensForUser) {
-      db.revokeAllRefreshTokensForUser(req.user.userId, 'password-changed', currentFamilyId(req));
+    const { currentPassword, newPassword } = req.body || {};
+    const userId = req.user.userId;
+    if (typeof currentPassword !== 'string' || !currentPassword) return res.status(400).json({ error: 'Current password is required' });
+    const rules = validatePassword(newPassword);
+    if (rules.length) return res.status(400).json({ error: rules[0], errors: rules });
+    if (!db.changeOwnPassword) return res.status(501).json({ error: 'This storage cannot change passwords.' });
+
+    const user = db.findUserById(userId);
+    if (!user) return res.status(401).json({ error: 'Session ended' });
+    const provenHash = user.passwordHash;
+    if (!(await bcrypt.compare(currentPassword, provenHash))) {
+      return res.status(400).json({ error: 'Current password is incorrect' });
     }
-    // And their realtime feeds. Evicting someone from the API while leaving
-    // their socket streaming your messages is not eviction (v2.105.2).
-    disconnectRevokedSessions(req.user.userId, 'Password changed');
+    const newHash = await bcrypt.hash(newPassword, 12);
+
+    let ended;
+    try {
+      ended = db.changeOwnPassword(userId, { provenHash, newHash, sessionId: req.sessionId || null, familyId: currentFamilyId(req) });
+    } catch (err) {
+      console.error('[Auth] Password change could not be recorded with its revocation:', err.message);
+      return res.status(503).json({
+        success: false, code: 'PASSWORD_CHANGE_INCOMPLETE',
+        error: 'Your password could not be changed. Nothing was changed; please try again.',
+      });
+    }
+    // The hash, this login or the account changed while it was hashing.
+    // Nothing was changed; each is answered the way the app already reads it.
+    if (ended.refused === 'SESSION_ENDED') {
+      return res.status(401).json({ success: false, code: 'SESSION_REVOKED', error: 'This session was ended. Nothing was changed.' });
+    }
+    if (ended.refused === 'ACCOUNT_INACTIVE') {
+      const status = db.getUserAccountStatus?.(userId)?.accountStatus;
+      return res.status(403).json({ success: false, code: status === 'banned' ? 'ACCOUNT_BANNED' : 'ACCOUNT_DISABLED', error: `Account ${status || 'disabled'}. Nothing was changed.` });
+    }
+    if (ended.refused) {
+      return res.status(409).json({ success: false, code: 'PASSWORD_CHANGED_MEANWHILE', error: 'Your password was changed meanwhile. Nothing was changed.' });
+    }
+
+    // Only once that is durable: their realtime feeds. Evicting someone from
+    // the API while leaving their socket streaming is not eviction (v2.105.2).
+    try { disconnectRevokedSessions(userId, 'Password changed'); } catch (err) {
+      console.error('[Auth] Closing sockets after password change failed:', err.message);
+    }
+    try {
+      if (db.logActivity) db.logActivity(userId, 'password_change', 'user', userId, { ...getRequestMeta(req), sessionsEnded: ended.sessions, refreshTokensEnded: ended.refreshTokens });
+    } catch (err) { console.error('[Auth] Activity log after password change failed:', err.message); }
+
+    res.json({ success: true, otherSessionsEnded: ended.sessions });
   } catch (err) {
-    console.error('[Auth] Session revocation after password change failed:', err.message);
+    // Reached only before the transaction: nothing was changed.
+    console.error('[Auth] Password change error:', err.message);
+    res.status(500).json({ error: 'Failed to change password. Nothing was changed.' });
   }
-
-  // Log activity
-  if (db.logActivity) db.logActivity(req.user.userId, 'password_change', 'user', req.user.userId, getRequestMeta(req));
-
-  res.json({ success: true, otherSessionsEnded: endedSessions });
 });
 
 app.post('/api/profile/handle-request', authenticateToken, (req, res) => {
@@ -33425,6 +33464,19 @@ function extractMentions(content) {
     mentions.push(match[1].toLowerCase());
   }
   return [...new Set(mentions)]; // Remove duplicates
+}
+
+/**
+ * The site a link in an email points to (CORTEX-SEC-015 R11). The request's
+ * Origin is used only when it is one of ALLOWED_ORIGINS, so a server reached
+ * under several allowed names links back to the one used; anything else gets
+ * the configured address. Never an origin the request alone vouches for.
+ */
+function emailLinkOrigin(req) {
+  const origin = req?.headers?.origin;
+  const allowed = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [];
+  if (typeof origin === 'string' && allowed.includes(origin)) return origin;
+  return getAppBaseUrl();
 }
 
 // Compute absolute app URL for email links
