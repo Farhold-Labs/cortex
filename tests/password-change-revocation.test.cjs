@@ -127,10 +127,10 @@ async function startServer(t, strip = []) {
   }
   const port = output.match(/PW_PORT=(\d+)/)[1];
   const linkOrigins = JSON.parse(output.match(/LINK_ORIGINS=(.*)/)?.[1] || 'null');
-  const api = async (method, p, { token, body } = {}) => {
+  const api = async (method, p, { token, body, stepUp } = {}) => {
     const res = await fetch(`http://127.0.0.1:${port}${p}`, {
       method,
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(stepUp ? { 'X-Step-Up-Token': stepUp } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(30000),
     });
@@ -332,7 +332,11 @@ test('Force Logout, a ban or a staff reset landing during the hash: the change i
   const cases = {
     'Force Logout': () => s.api('POST', '/api/admin/users/user/force-logout', { token: admin.token }),
     'a ban': () => s.api('POST', '/api/admin/users/user/ban', { token: admin.token, body: { reason: 'test' } }),
-    'a staff reset': () => s.api('POST', '/api/admin/users/user/reset-password', { token: admin.token, body: { temporaryPassword: 'Temporary456' } }),
+    // With a step-up proof: staff re-authentication requires one (ignored where it doesn't).
+    'a staff reset': async () => {
+      const proof = (await s.api('POST', '/api/auth/step-up', { token: admin.token, body: { password: PASSWORD } })).body?.stepUpToken;
+      return s.api('POST', '/api/admin/users/user/reset-password', { token: admin.token, stepUp: proof, body: { temporaryPassword: 'Temporary456' } });
+    },
   };
   for (const [label, act] of Object.entries(cases)) {
     let acted;
