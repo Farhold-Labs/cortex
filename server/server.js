@@ -18381,7 +18381,10 @@ app.get('/api/admin/users/search', authenticateToken, (req, res) => {
 // The new password and the end of every login are one transaction: whoever was
 // signed in with the old password is signed out, and a reset that can't do
 // that changes nothing and says so.
-app.post('/api/admin/users/:id/reset-password', authenticateToken, async (req, res) => {
+//
+// Like a role change, it asks staff to prove they are there (requireStepUp):
+// both hand over control of someone's account, and a session lasts months.
+app.post('/api/admin/users/:id/reset-password', authenticateToken, requireStepUp, async (req, res) => {
   try {
     const admin = db.findUserById(req.user.userId);
     if (!requireRole(admin, ROLES.MODERATOR, res)) return;
@@ -18573,8 +18576,9 @@ app.post('/api/admin/users/:id/force-logout', authenticateToken, (req, res) => {
   }
 });
 
-// Disable MFA for a user (moderator+ - emergency lockout recovery)
-app.post('/api/admin/users/:id/disable-mfa', authenticateToken, (req, res) => {
+// Disable MFA for a user (moderator+ - emergency lockout recovery). Asks for
+// the staff member's password again, as a role change does.
+app.post('/api/admin/users/:id/disable-mfa', authenticateToken, requireStepUp, (req, res) => {
   try {
     const admin = db.findUserById(req.user.userId);
     if (!requireRole(admin, ROLES.MODERATOR, res)) return;
