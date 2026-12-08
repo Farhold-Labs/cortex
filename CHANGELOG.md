@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **[SECURITY] Changing or resetting your password ends your other logins every time, or changes nothing (CORTEX-SEC-015).**
+  - **One transaction:** the new password and the end of the other logins are written together. That covers their refresh tokens, including refresh swaps still waiting, every reset link, and sign-ins still waiting for their MFA code.
+  - **Before,** the password was stored first and the logins were ended afterwards. A failure there was only logged, under a success.
+  - **Now a failure is 503,** with "nothing was changed". The old password, and an emailed link, still work.
+  - **Your own change** keeps the login that made it. Inside the transaction it checks again that the password you proved is still the account's, that this login wasn't ended meanwhile (Force Logout, ban, a staff reset or another change) and that the account is active. Otherwise nothing changes.
+  - **An emailed reset** ends every login. Its link is used up inside the transaction, so one link can't reset twice.
+  - **Sockets** close after the commit.
+  - **The sign-up password rules** now apply to a change and to an emailed reset. A refused password doesn't use up the link.
+  - **Wrong current passwords** are limited per account: 10 in 15 minutes. Being limited signs no one out.
+  - **"Must change password"** clears only with a real change. `/api/auth/clear-password-change` now answers 410.
+  - **You're emailed when your password changes:** your own change, an emailed reset, or a staff reset whose temporary password wasn't itself emailed.
+    - It is sent only after the change committed, so nothing is sent for a change that failed or was refused.
+    - A failure to send doesn't undo the change.
+    - It carries no password, token or link. It tells you to open Cortex yourself if it wasn't you.
+  - **Links in reset and new-device emails** use the server's configured address. The request's `Origin` is used only when it is in `ALLOWED_ORIGINS`.
+  - **Verified:** `tests/password-change-revocation.test.cjs`, 13 tests on a disposable server.
+    - A failure injected at each statement of both transactions.
+    - Races held open at the hash: Force Logout, a ban, a staff reset, two changes, a change and a reset, and one link twice.
+    - Another device's access token, pending swap, refresh token, socket and MFA step all refused.
+    - This device continues through its next refresh.
+    - The same file against the previous server fails 12 of 13.
+
 ## [2.180.0] - unreleased
 
 ### Changed
