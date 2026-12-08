@@ -241,11 +241,17 @@ test('MFA recovery codes: a confirmation names its codes; a stale one keeps the 
   const p = await person(c, s, 'mfacodes');
   const secret = authenticator.generateSecret();
   s.sql(`INSERT INTO user_mfa (user_id, totp_secret, totp_enabled, email_mfa_enabled, recovery_codes, created_at, updated_at) VALUES (?, ?, 1, 0, '["old"]', ?, ?)`, p.id, secret, new Date().toISOString(), new Date().toISOString());
-  const regen = () => s.api('POST', '/api/auth/mfa/recovery/regenerate', { token: p.token, body: { password: PASSWORD, mfaMethod: 'totp', mfaCode: authenticator.generate(secret) } });
+  // A code made just before a 30-second boundary is checked just after it and
+  // refused; a fresh code is made for each try.
+  const regen = async () => {
+    for (let i = 0; ; i++) {
+      const r = await s.api('POST', '/api/auth/mfa/recovery/regenerate', { token: p.token, body: { password: PASSWORD, mfaMethod: 'totp', mfaCode: authenticator.generate(secret) } });
+      if (r.status === 200 || i === 3 || r.body?.error !== 'Invalid TOTP code') return r;
+      await new Promise(ok => setTimeout(ok, 1500));
+    }
+  };
   const first = await regen();
   assert.equal(first.status, 200, JSON.stringify(first.body));
-  // TOTP codes are single-use per window on some setups: wait for the next one.
-  await new Promise(r => setTimeout(r, 100));
   const second = await regen();
   assert.equal(second.status, 200, JSON.stringify(second.body));
   const before = s.sql('SELECT recovery_codes FROM user_mfa WHERE user_id = ?', p.id)[0].recovery_codes;
