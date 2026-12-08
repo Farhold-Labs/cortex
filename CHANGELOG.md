@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Getting back into encrypted messages after a password reset.** The keys stay locked by the password from before, and signing in with the new one led to a screen whose only offer was to reset them, which loses the messages they open. Now:
+  - **The previous password or the recovery key opens them,** with everything as it was: the same keys, fingerprint and history.
+  - **They are then locked with the current password,** so a new device needs only that one. When the app doesn't have it at hand it asks, and the server checks it, so a typo can't become the lock.
+  - **Not now** opens the app with encrypted messages locked, and asks again next time.
+  - **Starting over** comes last, says what it costs and needs a tick and a second press.
+  - **A recovery key from an earlier set of keys** is recognised and left unused. Before, the app would have gone on with keys that aren't the account's.
+  - **A new lock is stored only for the key pair it was made for** (`/api/e2ee/keys/update` takes `publicKey`).
+  - **It replaces only the lock it was opened from** (`expectedSalt`; 409 `LOCK_CHANGED` otherwise). So of two devices locking the same pair at once, for example two passphrases chosen for an account from another server, one is told and doesn't think its lock stands.
+  - **A refused or lost answer is read back,** and the screen says only what it found:
+    - the lock stored, and in;
+    - the old lock still standing;
+    - locked elsewhere with something else;
+    - couldn't confirm.
+    "They still open with what you used a moment ago" is said only when that was read.
+  - **Getting back in with a recovery key that is still waiting** sends the receipt with the revision of the wrap it opened. A renewal made meanwhile is not put in place.
+  - **This was written as batch B1 (`21ae8ea`) and not accepted then.** The independent review found the receipt flaw, two locks at once, and the lost-answer claim. The corrections above and the recovery-key receipt answer them.
+
+  **Verified:** `tests/e2ee-account-recovery.test.cjs`, 23 tests, runs the real app gate against a real server through emailed and staff resets.
+  - A message from before the reset is read again, and the new password alone opens it on a new device.
+  - Wrong input, missing answers and races leave the stored keys exactly as they were.
+  - **New tests:**
+    - a renewal landing between opening the waiting key and its receipt;
+    - two locks at once;
+    - an answer lost after the lock was stored, with and without a read-back;
+    - another account's recovery key, and a request naming another account.
+  - **Counterfactuals:**
+    - with "whichever waits" put back, the working recovery key is lost;
+    - with B1's lock handling put back, both locks are stored, and the screen claims the old lock still works after it was replaced.
+
 ### Security
 - **[SECURITY] Confirming a new recovery key confirms that key, not whichever one is waiting.**
   - **The defect (since v2.146.1):** a new recovery key waits until you confirm you saved it, or recover with it. The confirmation didn't say which key it was for. Make a new key on one device, and another on a second device or tab, then confirm the first: the second was put in place, though nobody had confirmed saving it. The old key stopped working too. Since v2.150.0 that key also carries your fingerprint.

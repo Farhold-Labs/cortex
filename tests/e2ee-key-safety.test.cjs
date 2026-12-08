@@ -327,7 +327,7 @@ async function open(t, { keys = null, pending = null, fault = () => undefined, o
 
 // Since v2.179.3 sign-up shows the new recovery key before the app (SignupRecoveryKey).
 const SIGNUP = /SAVE YOUR RECOVERY KEY/;
-const APP = /THE APP/, UNLOCK = /Unlock Encryption/, SETUP = /Enable End-to-End Encryption/, PROBLEM = /Couldn't Check Your Encryption/, RESET = /Reset Encryption Keys/;
+const APP = /THE APP/, UNLOCK = /Unlock Encryption/, SETUP = /Enable End-to-End Encryption/, PROBLEM = /Couldn't Check Your Encryption/, RESET = /Use My Previous Password|Start Over/;
 
 const BAD = {
   '503 (session check unavailable)': { status: 503, body: { code: 'SESSION_CHECK_UNAVAILABLE' } },

@@ -8177,10 +8177,16 @@ app.post('/api/e2ee/keys/rotate', authenticateToken, (req, res) => {
 // This keeps the same public key but re-encrypts the private key with a new password
 app.post('/api/e2ee/keys/update', authenticateToken, (req, res) => {
   try {
-    const { encryptedPrivateKey, salt } = req.body;
+    const { encryptedPrivateKey, salt, publicKey, expectedSalt } = req.body;
 
     if (!encryptedPrivateKey || !salt) {
       return res.status(400).json({ error: 'Missing required fields' });
+    }
+    if (publicKey !== undefined && typeof publicKey !== 'string') {
+      return res.status(400).json({ error: 'Invalid public key' });
+    }
+    if (expectedSalt !== undefined && typeof expectedSalt !== 'string') {
+      return res.status(400).json({ error: 'Invalid expected salt' });
     }
 
     // Check if user has keys
@@ -8188,8 +8194,21 @@ app.post('/api/e2ee/keys/update', authenticateToken, (req, res) => {
       return res.status(400).json({ error: 'No encryption keys found. Use /api/e2ee/keys/register first.' });
     }
 
-    // Update only the encrypted private key and salt (not the public key)
-    db.updateEncryptedPrivateKey(req.user.userId, encryptedPrivateKey, salt);
+    // Update only the encrypted private key and salt (not the public key). The
+    // app says which pair it has locked: one that was replaced meanwhile on
+    // another device must not be stored over the current one, which nothing
+    // could then open. Apps before v2.179.2 don't say.
+    //
+    // `expectedSalt` (2026-12): the lock it opened. Stored only if that is
+    // still the lock, so of two devices locking the same pair at once one is
+    // told, rather than silently superseded (Codex, review of 21ae8ea).
+    const stored = db.updateEncryptedPrivateKey(req.user.userId, encryptedPrivateKey, salt, publicKey ?? null, expectedSalt ?? null);
+    if (stored?.refused === 'KEYS_CHANGED') {
+      return res.status(409).json({ error: 'Your encryption keys were changed on another device. Nothing was stored; reload the app.', code: 'KEYS_CHANGED' });
+    }
+    if (stored?.refused === 'LOCK_CHANGED') {
+      return res.status(409).json({ error: 'Your encryption keys were locked again on another device meanwhile. Nothing was stored here.', code: 'LOCK_CHANGED' });
+    }
 
     // Log the update
     if (db.logActivity) {

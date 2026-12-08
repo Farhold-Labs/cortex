@@ -13524,15 +13524,27 @@ export class DatabaseSQLite {
 
   // Update encrypted private key (for password changes)
   // Keeps the same public key but updates the encrypted private key and salt
-  updateEncryptedPrivateKey(userId, encryptedPrivateKey, salt) {
+  // `publicKey`: the pair the caller holds. With it the lock is stored only if
+  // that is still the account's pair, in the one statement.
+  // `expectedSalt` (2026-12): the salt of the lock the caller opened. With it
+  // the new lock replaces only that one, in the same statement, so two
+  // devices locking the same pair at once can't both think theirs stands.
+  // @returns {{ success: true } | { refused: 'KEYS_CHANGED' | 'LOCK_CHANGED' }}
+  updateEncryptedPrivateKey(userId, encryptedPrivateKey, salt, publicKey = null, expectedSalt = null) {
     const now = new Date().toISOString();
 
     const result = this.db.prepare(`
       UPDATE user_encryption_keys
       SET encrypted_private_key = ?, key_derivation_salt = ?, updated_at = ?
-      WHERE user_id = ?
-    `).run(encryptedPrivateKey, salt, now, userId);
+      WHERE user_id = ? AND (? IS NULL OR public_key = ?) AND (? IS NULL OR key_derivation_salt = ?)
+    `).run(encryptedPrivateKey, salt, now, userId, publicKey, publicKey, expectedSalt, expectedSalt);
 
+    if (result.changes === 0 && (publicKey !== null || expectedSalt !== null)) {
+      const row = this.db.prepare('SELECT public_key FROM user_encryption_keys WHERE user_id = ?').get(userId);
+      if (!row) throw new Error('No encryption keys found for user');
+      // No longer the account's pair, or the same pair under a newer lock.
+      return { refused: publicKey !== null && row.public_key !== publicKey ? 'KEYS_CHANGED' : 'LOCK_CHANGED' };
+    }
     if (result.changes === 0) {
       throw new Error('No encryption keys found for user');
     }
