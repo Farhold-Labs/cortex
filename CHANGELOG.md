@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.179.4] - unreleased
+
+### Changed
+- **The WAVES header no longer folds the list away.** Tapping the title (or its ▾) used to hide the whole list, leaving only the header. That made sense when the list had two sections (COMMUNITIES and WAVES, until v2.126.0). With one header, it only meant a stray tap emptied the panel, and people took it for the list disappearing. The title is now just a title; + and ⋮ are unchanged.
+  - Anyone who had folded it sees the list again: the stale `farhold_list_sections` entry is removed from the browser.
+  - The desktop ◀ / Ctrl+B, which shrinks the list to the rail, is a separate control and is unchanged.
+
+  Verified: `tests/single-pane.test.cjs` pins that the header has no fold and that the list always follows it; with the old `WaveList.jsx` put back, it fails.
+
 ## [2.179.3] - unreleased
 
 New accounts are no longer asked for a recovery key they were never given. No migration, no server change.

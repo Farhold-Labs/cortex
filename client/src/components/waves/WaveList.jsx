@@ -955,7 +955,7 @@ const HeaderMenu = ({ glyph, title, items, isMobile, buttonStyle }) => {
  * makes that readable at a glance; a menu whose first item is "New…" trains
  * people to open it for everything.
  */
-const ListSectionHeader = ({ title, titleColor, onCreate, createMenu = null, createTitle, menu, menuTitle, isMobile, collapsed, onToggleCollapse, unreadCount = 0, onDone = null }) => {
+const ListSectionHeader = ({ title, titleColor, onCreate, createMenu = null, createTitle, menu, menuTitle, isMobile, unreadCount = 0, onDone = null }) => {
   const iconButton = (active) => ({
     padding: isMobile ? '8px 10px' : '4px 7px',
     background: active ? 'var(--bg-hover)' : 'transparent',
@@ -971,24 +971,18 @@ const ListSectionHeader = ({ title, titleColor, onCreate, createMenu = null, cre
       borderBottom: '1px solid var(--border-subtle)',
       display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px',
     }}>
-      {/* The title is the toggle, matching every other collapsible group in
-          this list. The buttons beside it stop propagation, so acting on a
-          section never also folds it. */}
+      {/* The title is only a title (v2.179.4). It used to fold the list, which
+          made sense with two sections; with one header a stray tap emptied
+          the whole panel and people took it for the list disappearing. */}
       <div
-        onClick={onToggleCollapse}
         style={{
           display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0,
-          cursor: onToggleCollapse ? 'pointer' : 'default', userSelect: 'none', flex: 1,
+          userSelect: 'none', flex: 1,
         }}
       >
         <GlowText color={titleColor || 'var(--accent-amber)'} size={isMobile ? '1rem' : '0.9rem'}>{title}</GlowText>
-        {onToggleCollapse && (
-          <span style={{ color: 'var(--text-muted)', fontSize: '0.7rem', fontFamily: 'monospace' }}>
-            {collapsed ? '▸' : '▾'}
-          </span>
-        )}
-        {/* Always shown since v2.121.0, open or folded: the total is the quickest
-            way to see that something in the section wants reading. */}
+        {/* Since v2.121.0: the total is the quickest way to see that something
+            in the list wants reading. */}
         {unreadCount > 0 && (
           <span title={`${unreadCount} unread`} style={{
             minWidth: '18px', height: '18px', padding: '0 5px',
@@ -1073,25 +1067,10 @@ const WaveList = ({ waveInvitations = [], onAcceptInvitation, onDeclineInvitatio
   // categorised list keeps its copy inside WaveCategoryList.
   const [rowMenuOpen, setRowMenuOpen] = React.useState(null);
 
-  /**
-   * Whether the two top-level sections are folded away, per viewer.
-   *
-   * Same reasoning as the community and channel groups: which sections
-   * somebody folds is local to the browser they are sitting at, and a failure
-   * to read it back should cost nothing — so every access is wrapped, and an
-   * unreadable store simply means everything is open.
-   */
-  const [sectionCollapsed, setSectionCollapsed] = React.useState(() => {
-    try { return JSON.parse(localStorage.getItem('farhold_list_sections') || '{}'); }
-    catch { return {}; }
-  });
-  const toggleSection = (key) => {
-    setSectionCollapsed(prev => {
-      const next = { ...prev, [key]: !prev[key] };
-      try { localStorage.setItem('farhold_list_sections', JSON.stringify(next)); } catch { /* private mode */ }
-      return next;
-    });
-  };
+  // The list can no longer be folded (v2.179.4). Anyone who had folded it
+  // keeps a stale 'farhold_list_sections' entry; it is read by nothing and
+  // removed here, so the list simply shows.
+  React.useEffect(() => { try { localStorage.removeItem('farhold_list_sections'); } catch { /* private mode */ } }, []);
 
   const shownCommunities = communitiesEnabled ? communities : [];
 
@@ -1138,8 +1117,6 @@ const WaveList = ({ waveInvitations = [], onAcceptInvitation, onDeclineInvitatio
   const reorderItem = () => canReorder && (onReorderWaves || onReorderCommunities)
     ? [{ label: '↕ Reorder', onClick: () => {
         setReorderMode('home');
-        // Nothing to arrange in a folded list.
-        if (sectionCollapsed.waves) toggleSection('waves');
       } }]
     : [];
 
@@ -1252,8 +1229,6 @@ const WaveList = ({ waveInvitations = [], onAcceptInvitation, onDeclineInvitatio
       title={ghostMode ? GHOST_PROTOCOL.modeActive : `${T.WAVES}`}
       titleColor={ghostMode ? 'var(--accent-orange)' : 'var(--accent-amber)'}
       isMobile={isMobile}
-      collapsed={!!sectionCollapsed.waves}
-      onToggleCollapse={() => toggleSection('waves')}
       unreadCount={sectionUnread}
       onDone={reorderMode === 'home' ? () => setReorderMode(null) : null}
       onCreate={createMenu ? undefined : onNewWave}
@@ -1271,7 +1246,6 @@ const WaveList = ({ waveInvitations = [], onAcceptInvitation, onDeclineInvitatio
       ].filter(item => item.onClick)}
     />
 
-    {!sectionCollapsed.waves && (
     <div ref={listScrollRef} style={{ flex: 1, overflowY: 'auto' }}>
     {waveInvitations.length > 0 && !ghostMode && !showArchived && (
       <WaveInvitations
@@ -1458,7 +1432,6 @@ const WaveList = ({ waveInvitations = [], onAcceptInvitation, onDeclineInvitatio
       </div>
     )}
     </div>
-    )}
   </div>
   );
 };
