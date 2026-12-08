@@ -526,7 +526,8 @@ const CommunitySettingsPanel = ({ community, capabilities, myRoles = [], fetchAP
   const row = { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' };
   const sub = { marginTop: '0.9rem', paddingTop: '0.6rem', borderTop: '1px solid var(--border-subtle)' };
   const section = (key, title, badge) => ({
-    title, badge, isMobile, dense: true,
+    // Settings-sized since v2.180.0, when this became a page.
+    title, badge, isMobile,
     isOpen: open === key, onToggle: () => toggle(key),
   });
 
