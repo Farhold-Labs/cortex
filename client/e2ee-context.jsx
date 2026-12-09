@@ -103,6 +103,8 @@ export function E2EEProvider({ children, token, API_URL }) {
   // The salt of the stored lock this device itself opened or made, when known
   // (not after a restore from the session cache). See reencryptWithPassword.
   const lockSaltRef = useRef(null);
+  // Lock writes sent and never answered, which might still commit: { expectedSalt, salt }.
+  const unsettledLocksRef = useRef([]);
   const gmKeysRef = useRef(new Map()); // the GM key per table (v2.162.0)
   // In-flight key work, shared (v2.117.2). Opening an encrypted wave decrypts
   // its 50 pings in parallel, and with a cold cache each one fetched and
@@ -644,8 +646,22 @@ export function E2EEProvider({ children, token, API_URL }) {
    * its way and commit after the read. Only a refusal from the server itself
    * says it didn't and won't (Codex B1). A different lock read back does: the
    * write names the lock it replaces, so it can no longer commit.
+   *
+   * A refusal settles only its own request (Codex B1, round 2). Every write
+   * left without an answer is remembered with the lock it names
+   * (`unsettledLocksRef`), and while one naming the lock read back might still
+   * commit, a later refusal is still "couldn't confirm". One is settled when
+   * the stored lock is no longer the one it names (then it can't commit) or
+   * is its own (it did).
    */
   const lockKeys = useCallback(async (opened, password) => {
+    const unsettled = unsettledLocksRef.current;
+    const settleAgainst = (storedSalt) => {
+      for (let i = unsettled.length - 1; i >= 0; i--) {
+        const w = unsettled[i];
+        if (w.salt === storedSalt || (w.expectedSalt && w.expectedSalt !== storedSalt)) unsettled.splice(i, 1);
+      }
+    };
     const { encryptedPrivateKey, salt } = await crypto.reencryptPrivateKey(opened.privateKey, password);
     // Before it replaces the only lock there is: it opens, and opens the same pair.
     const check = await crypto.unlockPrivateKey(password, encryptedPrivateKey, salt);
@@ -660,12 +676,13 @@ export function E2EEProvider({ children, token, API_URL }) {
       body = await res.json().catch(() => null);
     } catch { /* no answer: read back below */ }
     // Stored only when the server says so; a page from something in between isn't that.
-    if (res?.ok && body?.success === true) { lockSaltRef.current = salt; return; }
+    if (res?.ok && body?.success === true) { lockSaltRef.current = salt; settleAgainst(salt); return; }
     if (body?.code === 'KEYS_CHANGED') throw fail('KEYS_CHANGED', body.error);
     // The server's own refusal (a 4xx with its JSON error): this write was
     // not stored and never will be. Anything else may yet commit.
     const refused = !!res && res.status >= 400 && res.status < 500 && res.status !== 408
       && body !== null && typeof body === 'object' && typeof body.error === 'string';
+    if (!refused) unsettled.push({ expectedSalt: opened.lockSalt || null, salt });
 
     let now = null;
     try {
@@ -676,13 +693,15 @@ export function E2EEProvider({ children, token, API_URL }) {
       throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it: the connection may have dropped. Try again.");
     }
     if (now.publicKey !== opened.publicKeyBase64) throw fail('KEYS_CHANGED', 'Your encryption keys were changed on another device. Nothing was stored; reload the app.');
+    settleAgainst(now.keyDerivationSalt);
     if (now.keyDerivationSalt === salt) { lockSaltRef.current = salt; return; } // ours, its answer lost
     // Locked meanwhile, perhaps on another device, with this same password.
     const opensWithThis = await crypto.unlockPrivateKey(password, now.encryptedPrivateKey, now.keyDerivationSalt)
       .then(k => crypto.publicKeyOf(k)).catch(() => null);
     if (opensWithThis === opened.publicKeyBase64) { lockSaltRef.current = now.keyDerivationSalt; return; }
     if (opened.lockSalt && now.keyDerivationSalt === opened.lockSalt) {
-      if (!refused) throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it: the request may still be on its way. Try again.");
+      // This request's refusal says nothing of an earlier one still on its way.
+      if (!refused || unsettled.some(w => w.expectedSalt === opened.lockSalt || !w.expectedSalt)) throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it: the request may still be on its way. Try again.");
       throw fail('LOCK_NOT_STORED', body?.error || "Your keys couldn't be locked with it just now. Nothing was stored.");
     }
     // Without a named lock the write could replace any lock, so a different one
@@ -753,7 +772,9 @@ export function E2EEProvider({ children, token, API_URL }) {
       }
       const ours = keys.keyDerivationSalt === lockSaltRef.current || (currentPassword && await opensWith(currentPassword));
       if (!ours) {
-        throw Object.assign(new Error('Your encryption keys were locked again on another device meanwhile, with a different password or passphrase. Nothing was stored here.'), { code: 'LOCK_CHANGED', currentSalt: keys.keyDerivationSalt });
+        // Not necessarily another device: it may be an older passphrase this
+        // device can't check (keys restored from its cache). Say only what is known.
+        throw Object.assign(new Error("Your encryption keys are locked with a password or passphrase this device couldn't check, so they were left as they are and still open with it."), { code: 'LOCK_UNVERIFIED', currentSalt: keys.keyDerivationSalt });
       }
       await lockKeys({ privateKey, publicKeyBase64, lockSalt: keys.keyDerivationSalt }, newPassword);
 
@@ -2314,6 +2335,7 @@ export function E2EEProvider({ children, token, API_URL }) {
   const clearE2EE = useCallback(() => {
     historyAskedRef.current.clear();
     lockSaltRef.current = null;
+    unsettledLocksRef.current = [];
     setPrivateKey(null);
     setPublicKey(null);
     setPublicKeyBase64(null);
