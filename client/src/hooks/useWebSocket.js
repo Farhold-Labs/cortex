@@ -1,5 +1,6 @@
 import { useRef, useState, useEffect, useCallback } from 'react';
 import { WS_URL } from '../config/constants.js';
+import { reportRevocationClaim, setSocketAuthenticated } from '../utils/sessionWatch.js';
 
 // Heartbeat (v2.87.1).
 //
@@ -72,6 +73,7 @@ export function useWebSocket(token, onMessage) {
       console.warn(`🔌 [WS] ${reason} — dropping socket and reconnecting`);
       clearHeartbeat();
       setConnected(false);
+      setSocketAuthenticated(false);
       ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
       try { ws.close(); } catch { /* already gone */ }
       wsRef.current = null;
@@ -122,12 +124,17 @@ export function useWebSocket(token, onMessage) {
 
           if (data.type === 'auth_success') {
             setConnected(true);
+            setSocketAuthenticated(true);
             if (data.serverVersion) setServerVersion(data.serverVersion);
             console.log('✅ WebSocket authenticated');
             onMessageRef.current?.(data); // Forward so app can read server feature flags
           } else if (data.type === 'auth_error') {
             setConnected(false);
+            setSocketAuthenticated(false);
             console.error('❌ WebSocket auth failed');
+            // The server says this session ended, or refused it: a claim, which
+            // the sign-in is then checked against (2026-12).
+            reportRevocationClaim(data.code || 'auth_error');
           } else if (data.type === 'pong') {
             // The socket is demonstrably alive. Clearing the deadline is the
             // whole point of the heartbeat — an unanswered ping is now the
@@ -142,9 +149,15 @@ export function useWebSocket(token, onMessage) {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         console.log('🔌 WebSocket disconnected');
         setConnected(false);
+        setSocketAuthenticated(false);
+        // 1008: closed by the server as a policy matter, which is how it ends
+        // a revoked session's socket. Checked, not believed (2026-12).
+        // (The same code also closes a socket refused for its rate; that claim
+        // is only checked, and its check answers that the session stands.)
+        if (event?.code === 1008 && !intentionallyClosed) reportRevocationClaim(/rate limit/i.test(event.reason || '') ? null : 'close-1008');
         clearHeartbeat();
         if (wsRef.current === ws) wsRef.current = null;
 
@@ -185,6 +198,7 @@ export function useWebSocket(token, onMessage) {
 
     return () => {
       intentionallyClosed = true;
+      setSocketAuthenticated(false);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('online', checkAlive);
       window.removeEventListener('focus', checkAlive);
