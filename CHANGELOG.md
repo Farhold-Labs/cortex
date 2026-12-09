@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[SECURITY] Sign-up's recovery key can't be skipped by a reload, a second window or a request that never answers (inspection of v2.180.0).** All three were confirmed against v2.180.0.
   - **Owed is recorded by the server.** Sign-up registers its keys with `enrollmentPending: true`, in the same request. The flag (`user_encryption_keys.enrollment_pending`, added at start-up, default 0) clears in the same transaction that stores the fingerprint and its recovery key. `/api/e2ee/status` and `/api/e2ee/keys/me` report it.
     - **After every unlock** the app asks before opening. If owed, it shows a new recovery key (never the unsaved one). With no answer it shows "Couldn't Check Your Recovery Key" and keeps asking; it never opens.
+    - **Only a Boolean is an answer.** A flag that is present but malformed counts as no answer. A server from before the flag sends no such field, and only that is read as nothing owed.
     - **Before,** the only record was the screen's own memory. A reload while the fingerprint couldn't be read opened the app with no recovery key.
     - **Accounts from before** have nothing recorded, so they keep the optional fingerprint prompt.
   - **Starting over after a reset keeps the identity.** Such an account owes no sign-up recovery key: the server records nothing, and the screen says "You already have a fingerprint, from before your encryption keys were replaced. The key shown here was not used". It points to Settings, where the fingerprint is kept with its own recovery key.
@@ -43,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Verified:** `tests/e2ee-key-safety.test.cjs`, with the real gate and real encryption under jsdom.
     - A fingerprint made elsewhere after COPY.
     - A reload during an identity outage.
-    - The check itself unanswerable.
+    - The check itself unanswerable, or answered with a malformed flag (`"unknown"`, `"false"`, 0, 1, null, an object or a list). With the Boolean check removed, the malformed case opens the app.
     - A held read after the save.
     - A save whose answer never comes.
     - An account from before.
