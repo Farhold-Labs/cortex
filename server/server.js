@@ -4897,6 +4897,107 @@ class Database {
     return originalLength - data.queue.length;
   }
 
+  // ---- The outbox (CORTEX-FED-002), for the development-only JSON backend ----
+  _withQueue(fn) {
+    const data = this.loadFile(DATA_FILES.federation, { identity: null, nodes: [], remoteUsers: [], waveFederation: [], remoteDroplets: [], queue: [], inboxLog: [] });
+    data.queue = data.queue || [];
+    const out = fn(data.queue, data);
+    this.saveFile(DATA_FILES.federation, data);
+    return out;
+  }
+  claimFederationMessage(messageId, claimMs) {
+    const now = new Date().toISOString();
+    return this._withQueue((q) => {
+      const m = q.find(x => x.id === messageId);
+      if (!m || !(m.status === 'pending' || (m.status === 'sending' && m.claimedUntil < now))) return null;
+      m.status = 'sending'; m.claimedUntil = new Date(Date.now() + claimMs).toISOString();
+      return { id: m.id, targetNode: m.targetNode, messageType: m.messageType, payload: m.payload, attempts: m.attempts, createdAt: m.createdAt, lastError: m.lastError };
+    });
+  }
+  releaseFederationMessage(messageId, notBefore = null, error = undefined) {
+    this._withQueue((q) => {
+      const m = q.find(x => x.id === messageId && x.status === 'sending');
+      if (!m) return;
+      m.status = 'pending'; m.claimedUntil = null;
+      if (notBefore) m.nextRetryAt = notBefore;
+      if (error !== undefined && error !== null) m.lastError = error;
+    });
+  }
+  retryFederationMessage(messageId, delayMs, error, { countAttempt = true } = {}) {
+    this._withQueue((q) => {
+      const m = q.find(x => x.id === messageId && x.status === 'sending');
+      if (!m) return;
+      m.status = 'pending'; m.claimedUntil = null; m.lastError = error;
+      m.nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+      if (countAttempt) m.attempts += 1;
+    });
+  }
+  finishFederationMessage(messageId, status, error = null) {
+    const now = new Date().toISOString();
+    this._withQueue((q) => {
+      const m = q.find(x => x.id === messageId && (x.status === 'pending' || x.status === 'sending'));
+      if (!m) return;
+      m.status = status; m.claimedUntil = null; m.finishedAt = now;
+      if (status === 'delivered') m.deliveredAt = now;
+      if (error) m.lastError = error;
+    });
+  }
+  getDueFederationMessages(limit = 50) {
+    const now = new Date().toISOString();
+    const active = new Set(this.getFederationNodes().filter(n => n.status === 'active').map(n => n.nodeName));
+    return this._withQueue(q => q
+      .filter(m => active.has(m.targetNode) && ((m.status === 'pending' && (!m.nextRetryAt || m.nextRetryAt <= now)) || (m.status === 'sending' && m.claimedUntil < now)))
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1)).slice(0, limit).map(m => m.id));
+  }
+  sweepFederationQueue(windowMs) {
+    const now = new Date();
+    const at = now.toISOString();
+    const cutoff = new Date(now.getTime() - windowMs).toISOString();
+    const nodes = new Map(this.getFederationNodes().map(n => [n.nodeName, n.status]));
+    const tally = { removed: 0, blocked: 0, expired: 0 };
+    this._withQueue((q) => {
+      for (const m of q) {
+        if (m.status !== 'pending' && m.status !== 'sending') continue;
+        const st = nodes.get(m.targetNode);
+        const close = (status, why, k) => { m.status = status; m.claimedUntil = null; m.finishedAt = at; m.lastError = why; tally[k]++; };
+        if (!st) close('cancelled', 'the ally was removed', 'removed');
+        else if (st === 'blocked') close('cancelled', 'the ally was blocked', 'blocked');
+        else if (m.createdAt < cutoff && !(m.status === 'sending' && m.claimedUntil >= at)) close('expired', `${m.lastError || 'not delivered'} (gave up after the retry window)`, 'expired');
+      }
+    });
+    return tally;
+  }
+  cancelFederationMessagesFor(nodeName, reason) {
+    const at = new Date().toISOString();
+    return this._withQueue((q) => {
+      let n = 0;
+      for (const m of q) if (m.targetNode === nodeName && (m.status === 'pending' || m.status === 'sending')) { m.status = 'cancelled'; m.finishedAt = at; m.lastError = reason; n++; }
+      return n;
+    });
+  }
+  federationQueueReport({ limit = 50 } = {}) {
+    return this._withQueue((q) => {
+      const counts = {};
+      for (const m of q) { const k = `${m.targetNode}|${m.status}`; counts[k] = (counts[k] || 0) + 1; }
+      return {
+        outgoing: Object.entries(counts).map(([k, n]) => ({ node: k.split('|')[0], status: k.split('|')[1], n })),
+        outgoingProblems: q.filter(m => ['rejected', 'expired', 'cancelled', 'failed'].includes(m.status)).slice(-limit).reverse()
+          .map(m => ({ id: m.id, targetNode: m.targetNode, messageType: m.messageType, status: m.status, attempts: m.attempts, lastError: m.lastError, createdAt: m.createdAt, finishedAt: m.finishedAt || null })),
+        incoming: [], incomingProblems: [],
+      };
+    });
+  }
+  requeueFederationMessage(messageId) {
+    const now = new Date().toISOString();
+    const active = new Set(this.getFederationNodes().filter(n => n.status === 'active').map(n => n.nodeName));
+    return this._withQueue((q) => {
+      const m = q.find(x => x.id === messageId && ['expired', 'failed', 'cancelled'].includes(x.status) && active.has(x.targetNode));
+      if (!m) return null;
+      Object.assign(m, { status: 'pending', nextRetryAt: now, createdAt: now, claimedUntil: null, finishedAt: null, attempts: 0 });
+      return m.targetNode;
+    });
+  }
+
   // ============ Federation - Inbox Log Methods (for idempotency) ============
 
   hasReceivedFederationMessage(messageId) {
@@ -8814,11 +8915,11 @@ function announceKeyChange(userId, nodes = e2eeSharingNodesFor(userId)) {
   if (!FEDERATION_ENABLED) return;
   for (const nodeName of nodes) {
     const node = db.getFederationNodeByName(nodeName);
-    if (!node || node.status !== 'active' || (node.protocolVersion || 1) < 3) continue;
-    const envelope = createFederationEnvelope(`e2ee_key_changed-${userId}-${Date.now()}`, 'e2ee_key_changed', { userId });
-    sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', envelope)
-      .then(r => { if (!r.ok) console.warn(`[e2ee] key change to ${nodeName}: ${r.status}`); })
-      .catch(err => console.warn(`[e2ee] key change to ${nodeName}: ${err.message}`));
+    if (!federationMayQueue(node) || (node.protocolVersion || 1) < 3) continue;
+    const envelope = createFederationEnvelope(`e2ee_key_changed-${userId}-${uuidv4()}`, 'e2ee_key_changed', { userId });
+    // Through the outbox (CORTEX-FED-002): until 2026-12 a lost announcement
+    // was simply lost, and the ally used the old key for up to a day.
+    sendFederation(nodeName, 'e2ee_key_changed', envelope);
   }
 }
 
@@ -13774,8 +13875,8 @@ app.post('/api/admin/alerts', authenticateToken, async (req, res) => {
 
     for (const sub of subscribers) {
       const node = db.getFederationNodeByName(sub.subscriberNode);
-      if (node?.status === 'active') {
-        const messageId = `alert-broadcast-${alert.id}-${Date.now()}`;
+      if (federationMayQueue(node)) {
+        const messageId = `alert-broadcast-${alert.id}-${uuidv4()}`;
         const payload = createFederationEnvelope(messageId, 'alert_broadcast', {
           alertId: alert.id,
           title: alert.title,
@@ -13787,18 +13888,9 @@ app.post('/api/admin/alerts', authenticateToken, async (req, res) => {
           originNode: db.getServerIdentity()?.nodeName
         });
 
-        try {
-          await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', payload);
-          console.log(`✅ Alert broadcast to ${sub.subscriberNode}`);
-        } catch (err) {
-          console.error(`❌ Failed to broadcast alert to ${sub.subscriberNode}:`, err.message);
-          // Queue for retry
-          db.queueFederationMessage({
-            targetNode: sub.subscriberNode,
-            messageType: 'alert_broadcast',
-            payload
-          });
-        }
+        // Through the outbox (CORTEX-FED-002): a refusal or error answer
+        // used to count as delivered; only a thrown request was queued.
+        sendFederation(sub.subscriberNode, 'alert_broadcast', payload);
       }
     }
   }
@@ -13876,8 +13968,8 @@ app.put('/api/admin/alerts/:id', authenticateToken, async (req, res) => {
     const subscribers = db.getSubscribersForCategory(alert.category);
     for (const sub of subscribers) {
       const node = db.getFederationNodeByName(sub.subscriberNode);
-      if (node?.status === 'active') {
-        const messageId = `alert-update-${alert.id}-${Date.now()}`;
+      if (federationMayQueue(node)) {
+        const messageId = `alert-update-${alert.id}-${uuidv4()}`;
         const payload = createFederationEnvelope(messageId, 'alert_update', {
           alertId: alert.id,
           originNode: db.getServerIdentity()?.nodeName,
@@ -13891,15 +13983,7 @@ app.put('/api/admin/alerts/:id', authenticateToken, async (req, res) => {
           }
         });
 
-        try {
-          await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', payload);
-        } catch (err) {
-          db.queueFederationMessage({
-            targetNode: sub.subscriberNode,
-            messageType: 'alert_update',
-            payload
-          });
-        }
+        sendFederation(sub.subscriberNode, 'alert_update', payload);
       }
     }
   }
@@ -13923,19 +14007,16 @@ app.delete('/api/admin/alerts/:id', authenticateToken, async (req, res) => {
     const subscribers = db.getSubscribersForCategory(alert.category);
     for (const sub of subscribers) {
       const node = db.getFederationNodeByName(sub.subscriberNode);
-      if (node?.status === 'active') {
-        const messageId = `alert-delete-${alert.id}-${Date.now()}`;
+      if (federationMayQueue(node)) {
+        const messageId = `alert-delete-${alert.id}-${uuidv4()}`;
         const payload = createFederationEnvelope(messageId, 'alert_delete', {
           alertId: alert.id,
           originNode: db.getServerIdentity()?.nodeName
         });
 
-        try {
-          await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', payload);
-        } catch (err) {
-          // Don't queue delete messages - if they fail, the alert will expire naturally
-          console.error(`Failed to send alert deletion to ${sub.subscriberNode}:`, err.message);
-        }
+        // Queued like the rest (CORTEX-FED-002): an alert withdrawn early
+        // used to stay up on an ally that missed this, until it expired.
+        sendFederation(sub.subscriberNode, 'alert_delete', payload);
       }
     }
   }
@@ -14018,19 +14099,15 @@ app.post('/api/admin/alert-subscriptions', authenticateToken, async (req, res) =
 
   // Notify the source node that we're subscribing
   if (FEDERATION_ENABLED) {
-    const messageId = `alert-subscribe-${Date.now()}`;
+    const messageId = `alert-subscribe-${uuidv4()}`;
     const payload = createFederationEnvelope(messageId, 'alert_subscribe', {
       subscriberNode: db.getServerIdentity()?.nodeName,
       categories
     });
 
-    try {
-      await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', payload);
-      console.log(`📡 Subscribed to alerts from ${sourceNode}: ${categories.join(', ')}`);
-    } catch (err) {
-      console.error(`Failed to notify ${sourceNode} of subscription:`, err.message);
-      // Continue anyway - subscription is local, notifications are best-effort
-    }
+    // The subscription is ours; telling the ally goes through the outbox, so
+    // it arrives even if the ally is briefly unreachable (CORTEX-FED-002).
+    sendFederation(node.nodeName, 'alert_subscribe', payload);
   }
 
   res.json({ success: true, subscription });
@@ -14088,18 +14165,13 @@ app.delete('/api/admin/alert-subscriptions/:id', authenticateToken, async (req, 
   // Notify the source node that we're unsubscribing
   if (FEDERATION_ENABLED) {
     const node = db.getFederationNodeByName(subscription.sourceNode);
-    if (node?.status === 'active') {
-      const messageId = `alert-unsubscribe-${Date.now()}`;
+    if (federationMayQueue(node)) {
+      const messageId = `alert-unsubscribe-${uuidv4()}`;
       const payload = createFederationEnvelope(messageId, 'alert_unsubscribe', {
         subscriberNode: db.getServerIdentity()?.nodeName
       });
 
-      try {
-        await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', payload);
-        console.log(`📡 Unsubscribed from alerts from ${subscription.sourceNode}`);
-      } catch (err) {
-        console.error(`Failed to notify ${subscription.sourceNode} of unsubscription:`, err.message);
-      }
+      sendFederation(node.nodeName, 'alert_unsubscribe', payload);
     }
   }
 
@@ -15600,12 +15672,11 @@ app.post('/api/bot/ping', authenticateBotToken, botLimiter, (req, res) => {
         });
       } else if (wave.federationState === 'participant' && wave.originNode) {
         const originNode = db.getFederationNodeByName(wave.originNode);
-        if (originNode && originNode.status === 'active') {
-          const messageId = `new_ping-${ping.id}-${Date.now()}`;
+        if (federationMayQueue(originNode)) {
+          const messageId = `new_ping-${ping.id}-${uuidv4()}`;
           const envelope = createFederationEnvelope(messageId, 'new_ping', pingPayload);
-          sendSignedFederationRequest(originNode, 'POST', '/api/federation/inbox', envelope).catch(err => {
-            console.error('Federation bot-ping delivery error:', err.message);
-          });
+          // Through the outbox (CORTEX-FED-002); it was sent once and never retried.
+          sendFederation(originNode.nodeName, 'new_ping', envelope);
         }
       }
     }
@@ -20059,36 +20130,13 @@ async function sendWaveInvite(targetNode, wave, participants, invitedUserHandle,
     memberCount: participantList.length,
   });
 
-  try {
-    // Try to send immediately (optimistic)
-    const response = await sendSignedFederationRequest(targetNode, 'POST', '/api/federation/inbox', payload);
-
-    if (response.ok) {
-      console.log(`✅ Wave invite sent to ${targetNode.nodeName} for @${invitedUserHandle}`);
-      return true;
-    } else {
-      const errorText = await response.text();
-      console.error(`❌ Wave invite to ${targetNode.nodeName} failed: ${response.status} - ${errorText}`);
-      // Queue for retry
-      db.queueFederationMessage({
-        targetNode: targetNode.nodeName,
-        messageType: 'wave_invite',
-        payload,
-      });
-      console.log(`📥 Queued wave_invite for retry to ${targetNode.nodeName}`);
-      return false;
-    }
-  } catch (error) {
-    console.error(`❌ Wave invite to ${targetNode.nodeName} error:`, error.message);
-    // Queue for retry
-    db.queueFederationMessage({
-      targetNode: targetNode.nodeName,
-      messageType: 'wave_invite',
-      payload,
-    });
-    console.log(`📥 Queued wave_invite for retry to ${targetNode.nodeName}`);
-    return false;
-  }
+  // Written to the outbox, then tried (CORTEX-FED-002). True once it arrived;
+  // false if it waits for a retry or was refused.
+  const { result } = sendFederation(targetNode.nodeName, 'wave_invite', payload);
+  const r = await result;
+  if (r.outcome === 'delivered') console.log(`✅ Wave invite sent to ${targetNode.nodeName} for @${invitedUserHandle}`);
+  else console.warn(`[federation] wave invite to ${targetNode.nodeName}: ${r.outcome}${r.error ? ` (${r.error})` : ''}`);
+  return r.outcome === 'delivered';
 }
 
 /**
@@ -20116,15 +20164,10 @@ async function answerRemoteWaveInvitation(originNode, originWaveId, handle, acce
 function tellOriginMemberLeft(copy, handle, remaining) {
   if (!FEDERATION_ENABLED || !copy?.originNode || !handle) return;
   const node = db.getFederationNodeByName(copy.originNode);
-  if (!node || node.status !== 'active') return;
+  if (!federationMayQueue(node)) return;
   const envelope = createFederationEnvelope(`wave-member-left-${uuidv4()}`, 'wave_member_left',
     { originWaveId: copy.originWaveId, handle, remaining });
-  sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', envelope)
-    .then(r => { if (!r.ok) throw new Error(`status ${r.status}`); })
-    .catch(err => {
-      console.warn(`[federation] telling ${node.nodeName} someone left: ${err.message}; queued`);
-      db.queueFederationMessage({ targetNode: node.nodeName, messageType: 'wave_member_left', payload: envelope });
-    });
+  sendFederation(node.nodeName, 'wave_member_left', envelope);
 }
 
 /**
@@ -20139,13 +20182,16 @@ function dropEmptyFederatedCopy(copy) {
   console.log(`🧹 Dropped this server's copy ${copy.id}: nobody here is in it`);
 }
 
-/** Tell someone's server their invitation was withdrawn (v2.137.0). Best effort. */
+/**
+ * Tell someone's server their invitation was withdrawn (v2.137.0). Through
+ * the outbox since 2026-12 (CORTEX-FED-002): it was best effort, and an
+ * invitation withdrawn while their server was unreachable stayed open there.
+ */
 function sendRemoteInvitationWithdrawn(nodeName, originWaveId, handle) {
   const node = db.getFederationNodeByName(nodeName);
-  if (!node || node.status !== 'active') return;
+  if (!federationMayQueue(node)) return;
   const envelope = createFederationEnvelope(`wave-invite-withdrawn-${uuidv4()}`, 'wave_invite_withdrawn', { originWaveId, handle });
-  sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', envelope)
-    .catch(err => console.warn(`[federation] withdrawing at ${nodeName}: ${err.message}`));
+  sendFederation(nodeName, 'wave_invite_withdrawn', envelope);
 }
 
 /**
@@ -20205,45 +20251,20 @@ async function sendPingToFederatedNodes(waveId, messageType, payload) {
   const federationNodes = db.getWaveFederationNodes(waveId);
   if (!federationNodes || federationNodes.length === 0) return;
 
-  const messageId = `${messageType}-${payload.ping?.id || payload.pingId}-${Date.now()}`;
+  const messageId = `${messageType}-${payload.ping?.id || payload.pingId}-${uuidv4()}`;
 
+  // Each is written to the outbox, then tried (CORTEX-FED-002). A suspended
+  // ally's wait for it to be restored; until 2026-12 they were skipped.
+  const sends = [];
   for (const fed of federationNodes) {
     const node = db.getFederationNodeByName(fed.nodeName);
-    if (!node || node.status !== 'active') {
-      console.warn(`⚠️ Skipping ${messageType} to ${fed.nodeName}: node not found or not active`);
+    if (!federationMayQueue(node)) {
+      console.warn(`⚠️ Skipping ${messageType} to ${fed.nodeName}: not an ally that can be sent to`);
       continue;
     }
-
-    const fullPayload = createFederationEnvelope(messageId, messageType, payload);
-
-    try {
-      // Try to send immediately (optimistic)
-      const response = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', fullPayload);
-
-      if (response.ok) {
-        console.log(`✅ ${messageType} sent to ${node.nodeName}`);
-      } else {
-        const errorText = await response.text();
-        console.error(`❌ ${messageType} to ${node.nodeName} failed: ${response.status} - ${errorText}`);
-        // Queue for retry
-        db.queueFederationMessage({
-          targetNode: fed.nodeName,
-          messageType,
-          payload: fullPayload,
-        });
-        console.log(`📥 Queued ${messageType} for retry to ${fed.nodeName}`);
-      }
-    } catch (error) {
-      console.error(`❌ ${messageType} to ${node.nodeName} error:`, error.message);
-      // Queue for retry
-      db.queueFederationMessage({
-        targetNode: fed.nodeName,
-        messageType,
-        payload: fullPayload,
-      });
-      console.log(`📥 Queued ${messageType} for retry to ${fed.nodeName}`);
-    }
+    sends.push(sendFederation(fed.nodeName, messageType, createFederationEnvelope(messageId, messageType, payload)).result);
   }
+  await Promise.all(sends);
 }
 
 // Rate limiter for federation inbox (higher limits for server-to-server)
@@ -20320,6 +20341,41 @@ app.get('/api/admin/federation/status', authenticateToken, (req, res) => {
 });
 
 // Runtime decoy cover traffic toggle (v2.28.0)
+// What is waiting, what arrived and what did not, both ways (CORTEX-FED-001,
+// CORTEX-FED-002). Undelivered and refused messages are kept 30 days so an
+// administrator sees them; payloads are never returned, only their type.
+app.get('/api/admin/federation/queue', authenticateToken, (req, res) => {
+  const user = db.findUserById(req.user.userId);
+  if (!requireRole(user, ROLES.ADMIN, res)) return;
+  try {
+    const report = db.federationQueueReport({ limit: 50 });
+    res.json({ retryWindowDays: FEDERATION_RETRY_WINDOW_MS / 86400000, ...report });
+  } catch (err) {
+    console.error('[federation] queue report failed:', err.message);
+    res.status(503).json({ error: 'The delivery report could not be read.' });
+  }
+});
+
+// Send again a message that expired, failed or was cancelled, to an ally that
+// is active now. A message the ally refused is not offered: sending the same
+// thing again would be refused again.
+app.post('/api/admin/federation/queue/:id/retry', authenticateToken, (req, res) => {
+  const user = db.findUserById(req.user.userId);
+  if (!requireRole(user, ROLES.ADMIN, res)) return;
+  const id = String(req.params.id || '').slice(0, 100);
+  let target = null;
+  try { target = db.requeueFederationMessage(id); } catch (err) {
+    console.error('[federation] requeue failed:', err.message);
+    return res.status(503).json({ error: 'The message could not be queued again.' });
+  }
+  // The administrator asked for it now: try the ally now, whatever earlier
+  // failures had held it for.
+  if (target) federationAllyHolds.delete(target);
+  if (!target) return res.status(409).json({ error: 'Only an expired, failed or cancelled message to an active ally can be sent again.', code: 'NOT_RETRIABLE' });
+  setImmediate(() => deliverFederationRow(id).catch(err => console.error(`[federation] resend ${id}: ${err.message}`)));
+  res.json({ success: true });
+});
+
 app.post('/api/admin/federation/decoy', authenticateToken, (req, res) => {
   const user = db.findUserById(req.user.userId);
   if (!requireRole(user, ROLES.ADMIN, res)) return;
@@ -22167,19 +22223,16 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
             if (fed.nodeName === sourceNode.nodeName) continue;
 
             const node = db.getFederationNodeByName(fed.nodeName);
-            if (!node || node.status !== 'active') continue;
+            if (!federationMayQueue(node)) continue;
 
-            const relayPayload = createFederationEnvelope(`relay-${fedPing.id}-${Date.now()}`, 'new_ping', { ping: fedPing, originWaveId, author });
+            const relayPayload = createFederationEnvelope(`relay-${fedPing.id}-${uuidv4()}`, 'new_ping', { ping: fedPing, originWaveId, author });
 
-            // Sent after the commit (CORTEX-FED-001): a ping whose storing is
-            // rolled back is not relayed, and a retry relays it once.
-            const relay = () => sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', relayPayload)
-              .then(res => {
-                if (res.ok) console.log(`✅ Relayed ping to ${node.nodeName}`);
-                else console.error(`❌ Relay to ${node.nodeName} failed: ${res.status}`);
-              })
-              .catch(err => console.error(`❌ Relay error to ${node.nodeName}:`, err.message));
-            if (!afterInboxCommit(relay)) relay();
+            // Written to the outbox inside this message's transaction, and
+            // sent after the commit (CORTEX-FED-001, CORTEX-FED-002): a ping
+            // whose storing is rolled back is not relayed, one that is stored
+            // is relayed until it arrives, and a retry of this message relays
+            // nothing more. Relays were tried once and dropped until 2026-12.
+            sendFederation(fed.nodeName, 'new_ping', relayPayload);
           }
         }
 
@@ -25546,31 +25599,24 @@ async function broadcastWaveToAlliedNodes(wave, { awaitResults = false } = {}) {
   // v2.136.1: a broadcast goes to every allied server; a wave kept to its
   // people only to the servers its people are on. Settings syncs used to
   // send an invited conversation to every allied server, readable by all.
-  const allActive = db.getFederationNodes().filter(n => n.status === 'active');
+  // Active allies, and suspended ones, whose copy waits for them (CORTEX-FED-002).
+  const allies = db.getFederationNodes().filter(n => federationMayQueue(n));
   const joined = new Set((db.getWaveFederationNodes(wave.id) || []).map(n => n.nodeName || n.node_name || n));
-  const nodes = wave.federationAudience === 'everyone' ? allActive : allActive.filter(n => joined.has(n.nodeName));
+  const nodes = wave.federationAudience === 'everyone' ? allies : allies.filter(n => joined.has(n.nodeName));
   if (!nodes.length) return [];
 
   const payload = buildWaveBroadcastPayload(wave);
-  const send = (node) =>
-    sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', payload)
-      .then(response => {
-        const ok = !!response.ok;
-        if (ok) {
-          // Only record the relationship once the node has actually accepted.
-          // Recording it up front is how wave_federation ended up claiming
-          // deliveries that never happened.
-          db.addWaveFederationNode(wave.id, node.nodeName);
-          console.log(`✅ Wave broadcast sent to ${node.nodeName}`);
-        } else {
-          console.error(`❌ Wave broadcast to ${node.nodeName} failed: ${response.status}`);
-        }
-        return { node: node.nodeName, ok, status: response.status || null, error: null };
-      })
-      .catch(err => {
-        console.error(`❌ Wave broadcast to ${node.nodeName} error:`, err.message);
-        return { node: node.nodeName, ok: false, status: null, error: err.message };
-      });
+  // Through the outbox (CORTEX-FED-002): one that fails is retried, and the
+  // relationship is recorded only once the ally has the wave
+  // (federationDelivered), never up front: recording it first is how
+  // wave_federation once claimed deliveries that never happened.
+  const send = (node) => sendFederation(node.nodeName, 'wave_broadcast', payload).result
+    .then(r => {
+      const ok = r.outcome === 'delivered';
+      if (ok) console.log(`✅ Wave broadcast sent to ${node.nodeName}`);
+      else console.error(`❌ Wave broadcast to ${node.nodeName}: ${r.outcome}${r.error ? ` (${r.error})` : ''}`);
+      return { node: node.nodeName, ok, status: r.status || null, error: ok ? null : (r.error || r.outcome) };
+    });
 
   if (!awaitResults) { nodes.forEach(send); return nodes.map(n => ({ node: n.nodeName, ok: null })); }
   return Promise.all(nodes.map(send));
@@ -28255,18 +28301,13 @@ function copyMissingKeyVersions(waveId, userId) {
 }
 
 function forwardKeyRequest(copy, requester, versions) {
-  if (afterInboxCommit(() => forwardKeyRequest(copy, requester, versions))) return;
   const node = copy.originNode && db.getFederationNodeByName(copy.originNode);
-  if (!node || node.status !== 'active' || !requester) return;
+  if (!federationMayQueue(node) || !requester) return;
   const envelope = createFederationEnvelope(`wave-key-request-${uuidv4()}`, 'wave_key_request', {
     originWaveId: copy.originWaveId, user: { id: requester.id, handle: requester.handle }, versions,
   });
-  sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', envelope)
-    .then(r => { if (!r.ok) throw new Error(`status ${r.status}`); })
-    .catch(err => {
-      console.warn(`[e2ee] key request to ${node.nodeName}: ${err.message}; queued`);
-      db.queueFederationMessage({ targetNode: node.nodeName, messageType: 'wave_key_request', payload: envelope });
-    });
+  // Written with the inbox transaction when inside one, sent after it commits.
+  sendFederation(node.nodeName, 'wave_key_request', envelope);
 }
 
 /** Someone on another server who is one of this wave's people. */
@@ -28325,19 +28366,17 @@ function announceRequestSettled(waveId, requestId) {
 
 /** Send keys to one server for its own people in a wave (grant or rotation). */
 async function sendWaveKeysTo(nodeName, type, payload) {
-  if (afterInboxCommit(() => sendWaveKeysTo(nodeName, type, payload))) return false;
   const node = db.getFederationNodeByName(nodeName);
-  if (!node || node.status !== 'active') return false;
+  if (!federationMayQueue(node)) return false;
   const envelope = createFederationEnvelope(`${type}-${uuidv4()}`, type, payload);
-  try {
-    const r = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', envelope);
-    if (r.ok) return true;
-    throw new Error(`status ${r.status}`);
-  } catch (err) {
-    console.warn(`[e2ee] ${type} to ${nodeName}: ${err.message}; queued`);
-    db.queueFederationMessage({ targetNode: nodeName, messageType: type, payload: envelope });
-    return false;
-  }
+  // Through the outbox (CORTEX-FED-002). Inside an inbox transaction the row
+  // is written with it and sent after the commit; nothing to wait for here.
+  const inTransaction = !!inboxEffects;
+  const { result } = sendFederation(nodeName, type, envelope);
+  if (inTransaction) return false;
+  const r = await result;
+  if (r.outcome !== 'delivered') console.warn(`[e2ee] ${type} to ${nodeName}: ${r.outcome}${r.error ? ` (${r.error})` : ''}`);
+  return r.outcome === 'delivered';
 }
 
 function validWrappedKeys(keys, max = 1000) {
@@ -29630,22 +29669,11 @@ app.post('/api/pings', authenticateToken, (req, res) => {
     } else if (wave.federationState === 'participant' && wave.originNode) {
       // Participant server: send back to origin node
       const originNode = db.getFederationNodeByName(wave.originNode);
-      if (originNode && originNode.status === 'active') {
-        const messageId = `new_ping-${ping.id}-${Date.now()}`;
+      if (federationMayQueue(originNode)) {
+        const messageId = `new_ping-${ping.id}-${uuidv4()}`;
         const fullPayload = createFederationEnvelope(messageId, 'new_ping', pingPayload);
-        sendSignedFederationRequest(originNode, 'POST', '/api/federation/inbox', fullPayload)
-          .then(response => {
-            if (response.ok) {
-              console.log(`✅ new_ping sent to origin ${originNode.nodeName}`);
-            } else {
-              console.error(`❌ new_ping to origin failed: ${response.status}`);
-              db.queueFederationMessage({ targetNode: originNode.nodeName, messageType: 'new_ping', payload: fullPayload });
-            }
-          })
-          .catch(err => {
-            console.error(`❌ new_ping to origin error:`, err.message);
-            db.queueFederationMessage({ targetNode: originNode.nodeName, messageType: 'new_ping', payload: fullPayload });
-          });
+        // Written to the outbox, then sent (CORTEX-FED-002).
+        sendFederation(originNode.nodeName, 'new_ping', fullPayload);
       }
     }
   }
@@ -33518,77 +33546,224 @@ wss.on('close', () => {
 // Process federation queue every 30 seconds (when enabled)
 let federationQueueInterval = null;
 
-async function processFederationQueue() {
-  if (!FEDERATION_ENABLED) return;
+// ============ The federation outbox (CORTEX-FED-002) ============
+//
+// Every message to an ally is written to federation_queue first and then
+// sent, now if the ally is reachable, else by the queue. Until 2026-12 most
+// sends were tried once in memory and queued only if that try threw, so a
+// relay that failed, a message being sent when the process stopped, or one a
+// sender forgot to queue was lost; a non-2xx answer was sometimes taken as
+// delivered; and two overlapping queue runs sent the same row twice.
+//
+// - A row is claimed before it is sent (claimFederationMessage), so it is
+//   sent by one sender at a time. A sender that dies mid-send leaves a claim
+//   that runs out (FEDERATION_CLAIM_MS), and the row is sent again; the
+//   receiver's (sender, id) receipts make that a duplicate, not a second
+//   copy (CORTEX-FED-001).
+// - Answers: 2xx is delivered, unless the ally says it refused the message
+//   for good ({ rejected: true }). 401 means the servers disagree about a key
+//   (v2.147.0): retried without using an attempt, for the window. 408, 409
+//   ("not yet"), 425, 429, 5xx and no answer are temporary. Any other 4xx is
+//   a refusal: recorded and not retried. An authorization failure is never
+//   retried indefinitely: 403 is final, and 401 ends with the window.
+// - Temporary failures back off per row (5, 25, then every 60 minutes) and
+//   per ally: one failure holds the ally's other rows for a while, so an
+//   ally that is down is probed, not flooded.
+// - Retry window: 7 days from when the message was written. A suspended ally
+//   is not sent to; its rows wait, without using attempts, and are sent if it
+//   is restored within the window (owner decision 2026-12-09). Blocking or
+//   removing an ally cancels what waited for it.
+// - Before each send, a message about a wave is checked against the wave as
+//   it is now: an ally no longer in it is not sent it (cancelled).
+// - What did not arrive is kept 30 days and shown to administrators
+//   (GET /api/admin/federation/queue), who can send it again.
 
-  // Get pending messages that are ready for retry
-  const pendingMessages = db.getPendingFederationMessages(10);
-  if (pendingMessages.length === 0) return;
+const FEDERATION_RETRY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const FEDERATION_CLAIM_MS = 60 * 1000;           // longer than a send can take (15 s timeout)
+const FEDERATION_ROW_BACKOFF_CAP_MS = 60 * 60 * 1000;
+const FEDERATION_ALLY_HOLD_MAX_MS = 15 * 60 * 1000;
+const federationAllyHolds = new Map();           // node name -> { until, failures }
 
-  console.log(`📤 Processing ${pendingMessages.length} federation queue messages...`);
+function federationRowBackoffMs(attempts) {
+  return Math.min(Math.pow(5, Math.max(1, attempts)) * 60 * 1000, FEDERATION_ROW_BACKOFF_CAP_MS);
+}
 
-  for (const msg of pendingMessages) {
-    const node = db.getFederationNodeByName(msg.targetNode);
-    if (!node || node.status !== 'active') {
-      console.warn(`⚠️  Skipping message ${msg.id}: node ${msg.targetNode} not found or not active`);
-      db.markFederationMessageFailed(msg.id, 'Target node not found or not active');
-      continue;
+/** What an ally's answer means for the message. */
+function federationAnswerKind(status, body) {
+  if (status >= 200 && status < 300) return body && body.rejected === true ? 'refused' : 'delivered';
+  if (status === 401) return 'key';
+  if (status === 408 || status === 409 || status === 425 || status === 429 || status >= 500) return 'temporary';
+  return 'refused';
+}
+
+// Messages from a wave's own server to the servers in it.
+const FEDERATION_WAVE_SCOPED = new Set([
+  'new_ping', 'ping_edited', 'ping_deleted',
+  'wave_key_rotated', 'wave_key_grant', 'wave_key_request_relay', 'wave_key_request_settled',
+  'wave_encrypted', 'pings_reencrypted', 'wave_servers',
+]);
+
+/** Null if the message may still go; otherwise why not (checked at each send). */
+function federationRowStopReason(row) {
+  const inner = row.payload?.payload || {};
+  if (FEDERATION_WAVE_SCOPED.has(row.messageType) && typeof inner.originWaveId === 'string') {
+    const wave = db.getWave(inner.originWaveId);
+    if (wave && wave.federationState === 'origin') {
+      const joined = (db.getWaveFederationNodes(wave.id) || []).some(n => (n.nodeName || n.node_name || n) === row.targetNode);
+      if (!joined) return 'the ally is no longer in the wave';
+    } else if (!wave && (row.messageType === 'new_ping' || row.messageType === 'ping_edited')) {
+      // Not one of ours. A copy's own message to the wave's server is fine;
+      // anything else is about a wave that no longer exists here.
+      const copy = db.getWaveByOrigin ? db.getWaveByOrigin(row.targetNode, inner.originWaveId) : null;
+      if (!copy) return 'the wave no longer exists here';
     }
-
-    // Handle corrupted queue entries where payload might be a string
-    let payload = msg.payload;
-    if (typeof payload === 'string') {
-      console.warn(`⚠️  Queue message ${msg.id} has string payload, attempting to parse`);
-      try {
-        payload = JSON.parse(payload);
-      } catch (e) {
-        console.error(`❌ Failed to parse queue message ${msg.id}, marking as failed`);
-        db.markFederationMessageFailed(msg.id, 'Corrupted payload');
-        continue;
-      }
+  }
+  // A ping deleted or expired since it was written is not sent (nor sent
+  // again by an administrator): that would bring it back on the ally.
+  if (row.messageType === 'new_ping' || row.messageType === 'ping_edited') {
+    const pingId = inner.ping?.id || inner.pingId;
+    if (typeof pingId === 'string') {
+      const p = (db.getPing && db.getPing(pingId)) || (db.getRemotePing && db.getRemotePing(pingId)) || null;
+      if (p && (p.deleted || (p.expiresAt && p.expiresAt <= new Date().toISOString()))) return 'the ping was deleted or has expired';
     }
-
-    try {
-      const response = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', payload);
-
-      if (response.ok) {
-        db.markFederationMessageDelivered(msg.id);
-        console.log(`✅ Delivered ${msg.messageType} to ${msg.targetNode}`);
-      } else {
-        const errorText = await response.text();
-        const errorMsg = `HTTP ${response.status}: ${errorText.substring(0, 200)}`;
-        // v2.147.0 — a refused signature means the two servers disagree about a
-        // key, which a key handover or pairing again repairs. It doesn't use up
-        // an attempt; the message waits, for up to a week, instead of being lost.
-        const ageMs = Date.now() - new Date(msg.createdAt).getTime();
-        if (response.status === 401 && db.deferFederationMessage && ageMs < 7 * 24 * 60 * 60 * 1000) {
-          db.deferFederationMessage(msg.id, errorMsg, FEDERATION_KEY_RETRY_MS);
-          console.warn(`⏸  ${msg.targetNode} refused our signature for ${msg.messageType}; kept to try again`);
-          continue;
-        }
-        db.markFederationMessageFailed(msg.id, errorMsg);
-        console.error(`❌ Failed to deliver ${msg.messageType} to ${msg.targetNode}: ${errorMsg}`);
-      }
-    } catch (error) {
-      db.markFederationMessageFailed(msg.id, error.message);
-      console.error(`❌ Error delivering ${msg.messageType} to ${msg.targetNode}:`, error.message);
+  }
+  if (row.messageType === 'wave_broadcast') {
+    const waveId = inner.wave?.id;
+    const wave = waveId && db.getWave(waveId);
+    if (!wave) return 'the wave no longer exists here';
+    if (wave.federationAudience !== 'everyone') {
+      const joined = (db.getWaveFederationNodes(wave.id) || []).some(n => (n.nodeName || n.node_name || n) === row.targetNode);
+      if (!joined) return 'the ally is not one of the wave\'s servers';
     }
+  }
+  return null;
+}
+
+/** What happens here once an ally has a message (kept from the old send paths). */
+function federationDelivered(row) {
+  if (row.messageType === 'wave_broadcast') {
+    const waveId = row.payload?.payload?.wave?.id;
+    // Only once the ally actually has it (v2.83.0).
+    if (waveId && db.getWave(waveId)) db.addWaveFederationNode(waveId, row.targetNode);
   }
 }
 
-// Queue a message for federation delivery with automatic retries
-function queueFederationDelivery(targetNodeName, messageType, payload) {
-  if (!FEDERATION_ENABLED) return null;
+/**
+ * Send one queued row, if no one else is. Returns
+ * { outcome, status, error }, outcome one of: delivered, refused, retry,
+ * waiting (ally suspended or held), cancelled, expired, busy (claimed by
+ * another sender).
+ */
+async function deliverFederationRow(rowId) {
+  const row = db.claimFederationMessage(rowId, FEDERATION_CLAIM_MS);
+  if (!row) return { outcome: 'busy', status: null, error: null };
+  const node = db.getFederationNodeByName(row.targetNode);
+  if (!node) { db.finishFederationMessage(row.id, 'cancelled', 'the ally was removed'); return { outcome: 'cancelled', status: null, error: 'the ally was removed' }; }
+  if (node.status === 'blocked') { db.finishFederationMessage(row.id, 'cancelled', 'the ally was blocked'); return { outcome: 'cancelled', status: null, error: 'the ally was blocked' }; }
+  const age = Date.now() - new Date(row.createdAt).getTime();
+  if (age > FEDERATION_RETRY_WINDOW_MS) {
+    db.finishFederationMessage(row.id, 'expired', `${row.lastError || 'not delivered'} (gave up after the retry window)`);
+    return { outcome: 'expired', status: null, error: row.lastError };
+  }
+  if (node.status !== 'active') { db.releaseFederationMessage(row.id); return { outcome: 'waiting', status: null, error: null }; }
+  const stop = federationRowStopReason(row);
+  if (stop) { db.finishFederationMessage(row.id, 'cancelled', stop); return { outcome: 'cancelled', status: null, error: stop }; }
+  const hold = federationAllyHolds.get(node.nodeName);
+  if (hold && hold.until > Date.now()) {
+    db.releaseFederationMessage(row.id, new Date(hold.until).toISOString());
+    return { outcome: 'waiting', status: null, error: null };
+  }
 
-  // Create a full message payload with ID
-  const messageId = `${messageType}-${payload.ping?.id || payload.pingId || payload.wave?.id || uuidv4()}-${Date.now()}`;
-  const fullPayload = createFederationEnvelope(messageId, messageType, payload);
+  let status = 0;
+  let body = null;
+  let error = null;
+  try {
+    const response = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', row.payload);
+    status = response.status;
+    const text = await response.text().catch(() => '');
+    try { body = JSON.parse(text); } catch { body = null; }
+    if (!response.ok) error = `HTTP ${status}: ${text.substring(0, 200)}`;
+  } catch (err) {
+    error = err.message || String(err);
+  }
 
-  return db.queueFederationMessage({
-    targetNode: targetNodeName,
-    messageType,
-    payload: fullPayload,
+  const kind = status ? federationAnswerKind(status, body) : 'temporary';
+  if (kind === 'delivered' || kind === 'refused' || kind === 'key') federationAllyHolds.delete(node.nodeName);
+  try {
+    if (kind === 'delivered') {
+      db.finishFederationMessage(row.id, 'delivered');
+      federationDelivered(row);
+      return { outcome: 'delivered', status, error: null };
+    }
+    if (kind === 'refused') {
+      const why = error || 'the ally refused it';
+      db.finishFederationMessage(row.id, 'rejected', why);
+      console.warn(`[federation] ${node.nodeName} refused ${row.messageType}; not retried (${why})`);
+      return { outcome: 'refused', status, error: why };
+    }
+    if (kind === 'key') {
+      db.retryFederationMessage(row.id, FEDERATION_KEY_RETRY_MS, error, { countAttempt: false });
+      console.warn(`⏸  ${node.nodeName} refused our signature for ${row.messageType}; kept to try again`);
+      return { outcome: 'retry', status, error };
+    }
+    const prev = federationAllyHolds.get(node.nodeName);
+    const failures = (prev?.failures || 0) + 1;
+    federationAllyHolds.set(node.nodeName, { failures, until: Date.now() + Math.min(30 * 1000 * Math.pow(2, failures - 1), FEDERATION_ALLY_HOLD_MAX_MS) });
+    db.retryFederationMessage(row.id, federationRowBackoffMs(row.attempts + 1), error);
+    console.warn(`[federation] ${row.messageType} to ${node.nodeName} not delivered (${error}); will retry`);
+    return { outcome: 'retry', status, error };
+  } catch (err) {
+    // Recording the outcome failed: the claim runs out and the row is sent
+    // again, which the receiver's receipts make harmless.
+    console.error(`[federation] could not record the outcome for ${row.id}: ${err.message}`);
+    return { outcome: 'retry', status, error: err.message };
+  }
+}
+
+/**
+ * Write a message to an ally into the outbox, then try it. Inside an inbox
+ * transaction the row is written with the transaction and tried after the
+ * commit. Returns the row id and a promise of the first try's result.
+ */
+function sendFederation(targetNodeName, messageType, envelope) {
+  if (!FEDERATION_ENABLED) return { id: null, result: Promise.resolve({ outcome: 'disabled', status: null, error: null }) };
+  const id = db.queueFederationMessage({ targetNode: targetNodeName, messageType, payload: envelope });
+  let settle;
+  const result = new Promise(r => { settle = r; });
+  const attempt = () => deliverFederationRow(id).then(settle, (err) => {
+    console.error(`[federation] ${messageType} to ${targetNodeName}: ${err.message}`);
+    settle({ outcome: 'retry', status: null, error: err.message });
   });
+  if (!afterInboxCommit(attempt)) attempt();
+  return { id, result };
+}
+
+/**
+ * May a message be written for this ally? Active ones are sent at once; a
+ * suspended one's wait until it is restored (or the window ends). Pending
+ * (never confirmed) and blocked allies get nothing.
+ */
+function federationMayQueue(node) {
+  return !!node && (node.status === 'active' || node.status === 'suspended');
+}
+
+let federationQueueRunning = false;
+async function processFederationQueue() {
+  if (!FEDERATION_ENABLED || federationQueueRunning) return;
+  federationQueueRunning = true;
+  try {
+    const swept = db.sweepFederationQueue(FEDERATION_RETRY_WINDOW_MS);
+    if (swept.removed || swept.blocked || swept.expired) {
+      console.warn(`[federation] closed undeliverable messages: ${swept.removed} to removed allies, ${swept.blocked} to blocked, ${swept.expired} past the ${FEDERATION_RETRY_WINDOW_MS / 86400000}-day window`);
+    }
+    const due = db.getDueFederationMessages(50);
+    if (due.length) console.log(`📤 Processing ${due.length} federation queue messages...`);
+    for (const id of due) await deliverFederationRow(id);
+  } catch (err) {
+    console.error(`[federation] queue run failed: ${err.message}`);
+  } finally {
+    federationQueueRunning = false;
+  }
 }
 
 // Start federation queue processor with jitter (v2.28.0 — randomized 20-40s intervals)

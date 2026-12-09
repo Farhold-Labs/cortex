@@ -3917,6 +3917,20 @@ Receive signed messages from other servers. This is the main entry point for fed
 - **Earlier messages:** those that arrived before 2026-12 and were never applied are counted in a warning at start. Their contents were never stored, so they can't be replayed.
 - **Rate limit:** 500 requests per minute per node.
 
+**How a Cortex sender treats the answer (2026-12, CORTEX-FED-002).** Every message is written to the sender's outgoing queue before it is sent, and one sender at a time claims it:
+
+| Answer | Sender |
+|---|---|
+| 2xx | Delivered, unless `rejected: true`, which is recorded as refused. Not sent again. |
+| 401 | The servers disagree about a key (v2.147.0). Tried again without counting an attempt, until the retry window ends. |
+| 408, 409, 425, 429, 5xx, no answer | Temporary. Tried again after 5, 25, then every 60 minutes. One failure holds that ally's other messages for 30 s, doubling to 15 minutes, so a server that is down is probed rather than flooded. |
+| any other 4xx (403 included) | Refused for good. Recorded, and not retried. |
+
+- **Retry window:** 7 days from when the message was written. After that it is recorded as `expired`.
+- **A suspended ally** is sent nothing. Its messages wait, without using attempts, and are sent if it is restored within the window.
+- **Blocking or removing an ally** cancels what waited for it, including if it is unblocked or paired again later.
+- **A message about a wave is checked again when it is sent.** If the ally is no longer one of the wave's servers, or the ping was deleted or has expired, it is cancelled.
+
 ---
 
 #### GET /api/federation/users/:handle
@@ -4120,6 +4134,56 @@ Remove a federation node.
 
 ---
 
+#### GET /api/admin/federation/queue
+
+Delivery in both directions (2026-12, CORTEX-FED-001, CORTEX-FED-002). Message contents are never returned.
+
+**Authentication:** Required (Admin)
+
+**Response (200 OK):**
+
+```json
+{
+  "retryWindowDays": 7,
+  "outgoing": [{ "node": "b.example", "status": "delivered", "n": 12 }],
+  "outgoingProblems": [{ "id": "…", "targetNode": "b.example", "messageType": "new_ping", "status": "expired",
+                        "attempts": 9, "lastError": "fetch failed (gave up after the retry window)",
+                        "createdAt": "…", "finishedAt": "…" }],
+  "incoming": [{ "node": "b.example", "status": "processed", "n": 30 }],
+  "incomingProblems": [{ "sourceNode": "b.example", "envelopeId": "…", "messageType": "ping_edited", "status": "rejected",
+                        "attempts": 1, "lastError": "no copy of that wave here", "receivedAt": "…" }]
+}
+```
+
+- **Outgoing states:**
+  - `pending`: waiting;
+  - `sending`: claimed;
+  - `delivered`;
+  - `rejected`: refused by the ally;
+  - `expired`;
+  - `cancelled`;
+  - `failed`: from before 2026-12.
+- **Incoming states:**
+  - `received`: tried and not applied;
+  - `processed`;
+  - `rejected`.
+- **Kept:** undelivered and refused messages for 30 days, delivered ones for 7.
+
+---
+
+#### POST /api/admin/federation/queue/:id/retry
+
+Send again a message that `expired`, `failed` or was `cancelled`, to an ally that is active now. Its retry window starts again, and it is tried at once. It is still checked against the wave first: a ping deleted since then is not sent.
+
+**Authentication:** Required (Admin)
+
+**Responses:**
+- `200 { success: true }`;
+- `409 NOT_RETRIABLE`: a refused message, one already delivered or waiting, or an ally that isn't active;
+- `503`: the queue could not be written.
+
+---
+
 #### POST /api/admin/federation/nodes/:id/handshake
 
 Initiate handshake with a federation node to exchange public keys.
@@ -4193,8 +4257,9 @@ curl -X POST https://other-server.com/api/federation/inbox \
 | `remote_users` | Cached profiles from other servers |
 | `remote_pings` | Cached pings from federated waves |
 | `wave_federation` | Wave-to-node relationships |
-| `federation_queue` | Outbound message queue with retries |
-| `federation_inbox_log` | Inbound message deduplication |
+| `federation_queue` | The outbox: every outgoing message, claimed before sending, with its outcome (2026-12) |
+| `federation_inbox_receipts` | What the inbox did with each message, by sender and id (2026-12) |
+| `federation_inbox_log` | Inbound deduplication before 2026-12, read only |
 
 ---
 

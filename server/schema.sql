@@ -669,7 +669,7 @@ CREATE TABLE IF NOT EXISTS federation_queue (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     delivered_at TEXT,
     last_error TEXT
-);
+, claimed_until TEXT, finished_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_federation_queue_status ON federation_queue(status, next_retry_at);
 CREATE INDEX IF NOT EXISTS idx_federation_queue_node ON federation_queue(target_node);
 

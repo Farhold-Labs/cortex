@@ -26,6 +26,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - without holding effects back, a rolled-back try still notifies, and the retry notifies again;
     - deduplicating by id alone lets one ally suppress another;
     - without the checks inside the transaction, two concurrent copies are both applied.
+- **[SECURITY] Messages to allied servers are written down before they are sent, and retried until they arrive, are refused, or run out of time (CORTEX-FED-002).**
+  - **Before:**
+    - most messages to another server were tried once, from memory, and queued only if that try threw;
+    - a relay from a wave's server to its other servers was never retried;
+    - so was a key change announcement, a withdrawn invitation, a bot's ping to the wave's server, an alert deletion and alert subscriptions;
+    - an alert create or update answered with an error counted as delivered;
+    - a message being sent when the process stopped was lost;
+    - two overlapping queue runs sent the same message again (ten times, against a slow ally, in the lab);
+    - a refusal (403) was retried five times;
+    - an ally unreachable for more than about 13 hours lost what it missed;
+    - a suspended ally was skipped, so it never got what was said while it was suspended.
+  - **Now: an outbox.**
+    - Every message to an ally is a row in `federation_queue` before it is sent. Inside an inbox transaction, the row is written with that transaction.
+    - A sender claims the row (`sending`, `claimed_until`, new columns), so one sender at a time sends it. A sender that dies leaves a claim that runs out, and the row is sent again.
+    - Answers are told apart:
+      - delivered;
+      - refused for good (`rejected`, not retried, contents dropped);
+      - the key disagreement of v2.147.0 (401, retried for the window);
+      - temporary (backed off 5, 25, then every 60 minutes).
+    - One failure holds that ally's other rows for 30 s, doubling to 15 minutes. Against an ally that is down, 15 messages over 30 minutes produced at most 10 tries, then all arrived.
+  - **Retry window: 7 days.** A suspended ally is sent nothing, but its messages wait and go out if it is restored within the window (owner decision, 2026-12-09). Blocking or removing an ally cancels what waited for it.
+  - **Checked again when sent.** A message about a wave isn't sent to an ally that is no longer one of the wave's servers, and a ping deleted or expired since is never sent.
+  - **Visible:** what did not arrive (refused, expired, cancelled) is kept 30 days instead of being deleted after 7 unseen. Administrators see it under Federation → DELIVERY (`GET /api/admin/federation/queue`, with messages received but not applied), never with contents, and can send an expired one again (`POST /api/admin/federation/queue/:id/retry`).
+  - **Compatibility:** the wire is unchanged. A receiver of any version answers as before. A Cortex sender before this treats 200 `{ rejected: true }` as delivered, which is also final.
+  - **Verified: `tests/federation-delivery.test.cjs`,** with real servers, two or three, in the new federation lab (`tests/lib/federation-lab.cjs`). The lab:
+    - runs in a network namespace with only loopback (bubblewrap), and refuses to run outside one;
+    - has links the test breaks, slows, hangs or makes ambiguous;
+    - has faults and crashes inside the servers, and a clock it moves.
+  - **Reproductions:** the same file run against v2.182.0's server fails the 9 scenarios marked `[defect]`, each on the assertion its name states, and passes the rest. There are counterfactuals for:
+    - the claim;
+    - telling refusals from temporary failures;
+    - the check at sending, which also keeps an administrator's "send again" from bringing back a deleted ping.
+  - **`federation-audience`'s counterfactual** now removes the outbox's audience check as well as the targeting. The outbox alone already stops a broadcast to a server outside the wave.
+  - **CI** installs bubblewrap for the lab.
 
 ## [2.182.0] - 2026-12-09
 
