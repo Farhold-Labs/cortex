@@ -262,7 +262,7 @@ class EmailService {
    * @param {string} [options.text] - Plain text content (optional, generated from HTML if not provided)
    * @returns {Promise<{success: boolean, messageId?: string, error?: string}>}
    */
-  async sendEmail({ to, subject, html, text }) {
+  async sendEmail({ to, subject, html, text, logAs }) {
     if (!this.isConfigured()) {
       console.warn('Email service not configured, skipping email send');
       return { success: false, error: 'Email service not configured' };
@@ -288,12 +288,33 @@ class EmailService {
         'SMTP send timed out'
       );
 
-      console.log(`Email sent to ${to}: ${info.messageId}`);
+      // A caller that names the operation (logAs) gets a log line with no
+      // address and no raw transport text, which can quote the address back
+      // (CORTEX-SEC-015 D1). Other callers keep the older lines for now.
+      if (logAs) console.log(`Email sent (${logAs})`);
+      else console.log(`Email sent to ${to}: ${info.messageId}`);
       return { success: true, messageId: info.messageId };
     } catch (err) {
+      if (logAs) {
+        const reason = EmailService.failureReason(err);
+        console.error(`Failed to send email (${logAs}): ${reason}`);
+        return { success: false, error: reason };
+      }
       console.error(`Failed to send email to ${to}:`, err.message);
       return { success: false, error: err.message };
     }
+  }
+
+  /**
+   * A failure as a fixed word: a Node or nodemailer error code (EAUTH,
+   * ETIMEDOUT, …) or 'timeout', else 'send_failed'. Never the message, which
+   * can carry the recipient or the server's reply.
+   */
+  static failureReason(err) {
+    const code = typeof err?.code === 'string' ? err.code : '';
+    if (/^E[A-Z_]{2,20}$/.test(code)) return code;
+    if (/timed out/i.test(String(err?.message || ''))) return 'timeout';
+    return 'send_failed';
   }
 
   // One-off reachability probe, fired at startup and never awaited by boot.
@@ -485,7 +506,7 @@ class EmailService {
       <p style="margin:0;"><strong>If it was not,</strong> open Cortex yourself (not from a link in an email), use Forgot password on the sign-in page to set a new one, and tell an administrator.</p>`,
       { footer: 'This is an automated security email. It contains no link on purpose.' });
     const text = `${what}\nWhen: ${when}\n${ended}\nIf this was you, there is nothing to do.\nIf it was not, open Cortex yourself (not from a link in an email), use Forgot password on the sign-in page to set a new one, and tell an administrator.`;
-    return this.sendEmail({ to: email, subject, html, text });
+    return this.sendEmail({ to: email, subject, html, text, logAs: 'password-changed notice' });
   }
 
   async sendNewDeviceEmail(email, deviceLabel, ipAddress, when, manageUrl) {

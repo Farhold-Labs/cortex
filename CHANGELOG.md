@@ -22,13 +22,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - It is sent only after the change committed, so nothing is sent for a change that failed or was refused.
     - A failure to send doesn't undo the change.
     - It carries no password, token or link. It tells you to open Cortex yourself if it wasn't you.
+    - Its log lines name the account and a fixed reason, never the address or the mail server's own reply, which can quote it.
   - **Links in reset and new-device emails** use the server's configured address. The request's `Origin` is used only when it is in `ALLOWED_ORIGINS`.
+    - **A server with no address configured** (`CLIENT_URL`, `ALLOWED_ORIGINS` or `FEDERATION_NODE_NAME`) used to mail a reset link to `http://localhost:3000`. It now makes no link, sends nothing, logs why, and answers as always.
   - **Verified:** `tests/password-change-revocation.test.cjs`, 13 tests on a disposable server.
     - A failure injected at each statement of both transactions.
     - Races held open at the hash: Force Logout, a ban, a staff reset, two changes, a change and a reset, and one link twice.
     - Another device's access token, pending swap, refresh token, socket and MFA step all refused.
     - This device continues through its next refresh.
     - The same file against the previous server fails 12 of 13.
+    - Through the real mail service with a synthetic transport, the notice's log lines carry no address, sent or failed.
+    - Counterfactuals: the reset route falling back like other email links mails a localhost link, and the notice without its label logs the address.
 ### Fixed
 - **An ended session shows the sign-in page at once, on every screen.** "Log out all other devices", a staff password reset and Force Logout already ended the other devices' access straight away. But their screens went on looking signed in until some later request failed, and the encryption screens, which have no socket, never noticed. That was found in the 2.179.2 QA checks.
   - **When the server closes a socket** for an ended session (`auth_error` with `SESSION_REVOKED`, or close 1008), the app treats it as a claim. It checks the sign-in once (`GET /api/auth/session-check`, plus at most one refresh) and goes to sign-in only on a clear answer that it ended.

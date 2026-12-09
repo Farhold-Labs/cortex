@@ -7158,6 +7158,17 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => 
       return successResponse(); // Still return success to prevent enumeration
     }
 
+    // Built from configuration, never from the request (CORTEX-SEC-015 R11):
+    // anyone can ask for someone else's reset with Origin pointing at their
+    // own site, and the real link would be mailed there. With no configured
+    // site there is no usable link: none is made, none is sent, and the answer
+    // is the same as always.
+    const linkOrigin = trustedLinkOrigin(req);
+    if (!linkOrigin) {
+      console.error('[Auth] Password reset not sent: no site configured for email links (set CLIENT_URL, ALLOWED_ORIGINS or FEDERATION_NODE_NAME)');
+      return successResponse();
+    }
+
     // Generate secure random token (64 bytes = 128 hex chars)
     const token = crypto.randomBytes(64).toString('hex');
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
@@ -7165,15 +7176,12 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => 
     // Store hashed token in database
     db.createPasswordResetToken(user.id, tokenHash, 60); // 60 minutes expiry
 
-    // Built from configuration, never from the request (CORTEX-SEC-015 R11):
-    // anyone can ask for someone else's reset with Origin pointing at their
-    // own site, and the real link would be mailed there.
-    const resetUrl = `${emailLinkOrigin(req)}/reset-password?token=${token}`;
+    const resetUrl = `${linkOrigin}/reset-password?token=${token}`;
 
     // Send email using decrypted address
     const result = await emailService.sendPasswordResetEmail(decryptedEmail, token, resetUrl);
     if (!result.success) {
-      console.error(`Failed to send password reset email:`, result.error);
+      console.error('Failed to send password reset email');
     } else {
       console.log(`Password reset email sent successfully`);
     }
@@ -33516,18 +33524,34 @@ function notifyPasswordChanged(userId, kind) {
       if (!to || to.startsWith('[protected:')) return;
       const when = new Date().toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }) + ' UTC';
       const r = await emailService.sendPasswordChangedEmail(to, { kind, when });
-      if (!r?.success) console.warn(`[Auth] Password-changed notice not sent (${kind}) for user ${userId}`);
-    } catch (err) {
-      console.warn(`[Auth] Password-changed notice failed (${kind}) for user ${userId}: ${err.message}`);
+      if (!r?.success) console.warn(`[Auth] Password-changed notice not sent (${kind}) for user ${userId}: ${r?.error || 'send_failed'}`);
+    } catch {
+      // Never the exception's text: it can quote the address.
+      console.warn(`[Auth] Password-changed notice failed (${kind}) for user ${userId}: send_failed`);
     }
   });
 }
 
-function emailLinkOrigin(req) {
+/**
+ * The site an emailed link may point at, or null when none is configured
+ * (CORTEX-SEC-015 R11): the request's Origin only when it is one of
+ * ALLOWED_ORIGINS, else FEDERATION_NODE_NAME, the first ALLOWED_ORIGINS entry
+ * or CLIENT_URL. Never the localhost fallback of getAppBaseUrl().
+ */
+function trustedLinkOrigin(req) {
   const origin = req?.headers?.origin;
   const allowed = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [];
   if (typeof origin === 'string' && allowed.includes(origin)) return origin;
-  return getAppBaseUrl();
+  if (FEDERATION_NODE_NAME) return `https://${FEDERATION_NODE_NAME}`;
+  if (allowed.length > 0) return allowed[0];
+  const configured = (process.env.CLIENT_URL || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\/[^\s/]+/i.test(configured)) return configured;
+  return null;
+}
+
+/** As trustedLinkOrigin, falling back as other email links do (not for reset links). */
+function emailLinkOrigin(req) {
+  return trustedLinkOrigin(req) || getAppBaseUrl();
 }
 
 // Compute absolute app URL for email links
