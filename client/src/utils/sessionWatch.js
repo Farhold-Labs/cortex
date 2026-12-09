@@ -26,13 +26,18 @@ export function isSocketAuthenticated() { return socketAuthenticated; }
 const ENDED = new Set(['SESSION_REVOKED', 'SESSION_EXPIRED']);
 const MODERATED = new Set(['ACCOUNT_DISABLED', 'ACCOUNT_BANNED']);
 
-/** One answer from /auth/session-check: 'alive' | 'revoked' | 'stale-token' | 'unknown'. */
+/**
+ * One answer from /auth/session-check: 'alive' | 'revoked' | 'session-ended'
+ * (this access token's session row ended; the database answered) |
+ * 'stale-token' | 'unknown'.
+ */
 export function classifySessionCheck(answer) {
   if (!answer || typeof answer.status !== 'number') return 'unknown';
   const { status, code } = answer;
   if (status >= 200 && status < 300) return 'alive';
   if (status === 401 && ENDED.has(code)) return 'revoked';
   if (status === 403 && MODERATED.has(code)) return 'revoked';
+  if (status === 401 && code === 'SESSION_ENDED') return 'session-ended';
   if (status === 401) return 'stale-token';
   return 'unknown';
 }
@@ -56,11 +61,18 @@ export async function checkSession({ fetchImpl, apiUrl, token, refresh, hasRefre
   };
   if (!token) return 'unknown';
   const first = classifySessionCheck(await ask(token));
-  if (first !== 'stale-token') return first;
-  // Only the access token is old: one refresh says whether the login stands.
-  if (!hasRefresh()) return 'unknown'; // an older sign-in; its own expiry screen handles it
+  if (first !== 'stale-token' && first !== 'session-ended') return first;
+  if (!hasRefresh()) {
+    // A login with only an access token: its session row ending is the end
+    // of the login, for nothing can renew it (Codex A3). A token that is
+    // merely old is left to its own expiry screen.
+    return first === 'session-ended' ? 'revoked' : 'unknown';
+  }
+  // Only this access token is old or retired: one refresh says whether the
+  // login stands.
   const fresh = await refresh();
   if (!fresh) return hasRefresh() ? 'unknown' : 'revoked'; // the refresh token was refused, or not answered
   const second = classifySessionCheck(await ask(fresh));
-  return second === 'stale-token' ? 'unknown' : second;
+  // A brand-new token refused again: perhaps already replaced elsewhere. Ask later.
+  return second === 'stale-token' || second === 'session-ended' ? 'unknown' : second;
 }

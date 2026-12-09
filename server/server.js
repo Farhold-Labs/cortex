@@ -1169,14 +1169,15 @@ function validateSession(token) {
     const tokenHash = hashToken(token);
     const session = db.getSessionByTokenHash(tokenHash);
 
+    // `ended` says which: the database answered, so this is not an outage.
     if (!session) {
-      return { valid: false, reason: 'Session not found' };
+      return { valid: false, ended: 'not_found', reason: 'Session not found' };
     }
     if (session.revoked) {
-      return { valid: false, reason: 'Session revoked' };
+      return { valid: false, ended: 'revoked', reason: 'Session revoked' };
     }
     if (new Date(session.expiresAt) < new Date()) {
-      return { valid: false, reason: 'Session expired' };
+      return { valid: false, ended: 'expired', reason: 'Session expired' };
     }
 
     // Update last_active timestamp (async, don't block)
@@ -5719,7 +5720,13 @@ function authenticateToken(req, res, next) {
       // again" rather than "signed out", so a passing database fault doesn't
       // sign everyone out.
       if (validation.unavailable) return sessionCheckUnavailable(res);
-      return res.status(401).json({ error: validation.reason });
+      // SESSION_ENDED: this access token's session row is gone, revoked or
+      // past its time; the database answered (2026-12 session sync, Codex
+      // A3). A login with a refresh token may still stand (a renewed token
+      // retires the old row), so clients confirm with one refresh; one
+      // without has nothing left. Older clients treat it as before: a 401
+      // that isn't TOKEN_EXPIRED.
+      return res.status(401).json({ error: validation.reason, code: 'SESSION_ENDED', ended: validation.ended });
     }
     // A login ended for reuse, whose sessions predate per-login tracking.
     if (decoded.fam && deadRefreshFamilies.has(decoded.fam)) {
