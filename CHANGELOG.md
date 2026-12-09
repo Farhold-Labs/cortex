@@ -5,7 +5,51 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.181.0] - 2026-12-09
+
+### Security
+- **[SECURITY] Changing or resetting your password ends your other logins every time, or changes nothing (CORTEX-SEC-015).**
+  - **One transaction:** the new password and the end of the other logins are written together. That covers their refresh tokens, including refresh swaps still waiting, every reset link, and sign-ins still waiting for their MFA code.
+  - **Before,** the password was stored first and the logins were ended afterwards. A failure there was only logged, under a success.
+  - **Now a failure is 503,** with "nothing was changed". The old password, and an emailed link, still work.
+  - **Your own change** keeps the login that made it. Inside the transaction it checks again that the password you proved is still the account's, that this login wasn't ended meanwhile (Force Logout, ban, a staff reset or another change) and that the account is active. Otherwise nothing changes.
+  - **An emailed reset** ends every login. Its link is used up inside the transaction, so one link can't reset twice.
+  - **Sockets** close after the commit.
+  - **The sign-up password rules** now apply to a change and to an emailed reset. A refused password doesn't use up the link.
+  - **Wrong current passwords** are limited per account: 10 in 15 minutes. Being limited signs no one out.
+  - **"Must change password"** clears only with a real change. `/api/auth/clear-password-change` now answers 410.
+  - **You're emailed when your password changes:** your own change, an emailed reset, or a staff reset whose temporary password wasn't itself emailed.
+    - It is sent only after the change committed, so nothing is sent for a change that failed or was refused.
+    - A failure to send doesn't undo the change.
+    - It carries no password, token or link. It tells you to open Cortex yourself if it wasn't you.
+    - Its log lines name the account and a fixed reason, never the address or the mail server's own reply, which can quote it.
+  - **Links in reset and new-device emails** use the server's configured address. The request's `Origin` is used only when it is in `ALLOWED_ORIGINS`.
+    - **A server with no address configured** (`CLIENT_URL`, `ALLOWED_ORIGINS` or `FEDERATION_NODE_NAME`) used to mail a reset link to `http://localhost:3000`. It now makes no link, sends nothing, logs why, and answers as always.
+  - **Verified:** `tests/password-change-revocation.test.cjs`, 19 tests on a disposable server.
+    - A failure injected at each statement of both transactions.
+    - Races held open at the hash: Force Logout, a ban, a staff reset, two changes, a change and a reset, and one link twice.
+    - Another device's access token, pending swap, refresh token, socket and MFA step all refused.
+    - This device continues through its next refresh.
+    - The same file against the previous server fails 12 of 13.
+    - Through the real mail service with a synthetic transport, the notice's log lines carry no address, sent or failed.
+    - Counterfactuals: the reset route falling back like other email links mails a localhost link, and the notice without its label logs the address.
+- **Staff confirm their own password before resetting someone's password or removing their MFA,** as they already do for role changes. The app asks by itself; nothing else changes for staff.
+- **Emailed MFA codes come from a secure random generator (CORTEX-SEC-014).** They are still six digits, with the same lifetime and the same limit on attempts.
+
+  Verified: `tests/mfa-emailed-codes.test.cjs` makes the old generator predictable in a throwaway server and sees that the codes for turning email MFA on, turning it off and signing in don't follow it. With the old line back, they do.
+### Fixed
+- **An ended session shows the sign-in page at once, on every screen.** "Log out all other devices", a staff password reset and Force Logout already ended the other devices' access straight away. But their screens went on looking signed in until some later request failed, and the encryption screens, which have no socket, never noticed. That was found in the 2.179.2 QA checks.
+  - **When the server closes a socket** for an ended session (`auth_error` with `SESSION_REVOKED`, or close 1008), the app treats it as a claim. It checks the sign-in once (`GET /api/auth/session-check`, plus at most one refresh) and goes to sign-in only on a clear answer that it ended.
+  - **A server outage, a 5xx or a timeout** changes nothing, so a dropped connection signs no one out.
+  - **While no authenticated socket is up,** as on the encryption screens, the same check runs every 15 s. It also runs on coming back to the app.
+  - **Signing out this way** clears what any ended session clears, and nothing more.
+  - **Verified in two real browsers** on a throwaway server:
+    - "log out other devices", Force Logout and a staff reset reached the sign-in page in about 0.2 s;
+    - the encryption unlock screen in 14.6 s;
+    - a 25-second server outage signed nobody out.
+    - With v2.180.0 none of the four reached it within 30 to 40 s.
+  - **A login with no refresh token** ("this session only", or an older app's) is signed out too. Every authenticated route's 401 for an ended session row now carries `SESSION_ENDED`. Before, it had no code, so the check couldn't tell an ended row from an old token and concluded nothing. A login with a refresh token still confirms through one refresh, because a renewal retires the old row.
+  - `tests/session-watch.test.cjs` covers what each answer means. On a real server, "log out other devices" signs out both kinds of access-only login, while a database fault concludes nothing and the login that asked stays. With the bare 401 put back, the access-only login stays signed in.
 
 ## [2.180.0] - unreleased
 

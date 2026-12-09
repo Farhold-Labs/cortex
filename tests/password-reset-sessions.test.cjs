@@ -24,7 +24,9 @@ const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '..');
 const serverRequire = createRequire(path.join(root, 'server/package.json'));
 const password = 'BeforeReset123!';
-const REVOCATION = "      if (db.revokeAllUserSessions) db.revokeAllUserSessions(tokenResult.userId);\n";
+// Since CORTEX-SEC-015 the reset ends the logins inside its transaction, in
+// resetPasswordWithLink (database-sqlite.js); that is what is taken out.
+const REVOCATION = "      return { userId: link.user_id, ...this.revokeAllLogins(link.user_id, 'password-reset') };\n";
 
 async function scenario(stripFix) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-reset-'));
@@ -39,10 +41,12 @@ async function scenario(stripFix) {
     fs.symlinkSync(path.join(root, 'server/node_modules'), path.join(serverDir, 'node_modules'), 'dir');
     fs.mkdirSync(path.join(serverDir, 'data'));
     const file = path.join(serverDir, 'server.js');
-    let src = fs.readFileSync(file, 'utf8');
+    const src = fs.readFileSync(file, 'utf8');
     if (stripFix) {
-      assert.ok(src.includes(REVOCATION), 'revocation not found in server.js');
-      src = src.split(REVOCATION).join('').split("      if (db.revokeAllRefreshTokensForUser) db.revokeAllRefreshTokensForUser(tokenResult.userId, 'password-reset');\n").join('');
+      const dbFile = path.join(serverDir, 'database-sqlite.js');
+      const dbSrc = fs.readFileSync(dbFile, 'utf8');
+      assert.equal(dbSrc.split(REVOCATION).length, 2, 'revocation not found in database-sqlite.js');
+      fs.writeFileSync(dbFile, dbSrc.replace(REVOCATION, "      return { userId: link.user_id, sessions: 0, refreshTokens: 0 };\n"));
     }
     fs.writeFileSync(file, src + "\nserver.on('listening', () => console.log('RESET_PORT=' + server.address().port));\n");
 

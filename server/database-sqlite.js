@@ -5255,6 +5255,63 @@ export class DatabaseSQLite {
   }
 
   /**
+   * A person's own password change (CORTEX-SEC-015). One immediate
+   * transaction, so a revocation committed by anything else lands wholly
+   * before the checks (and is seen) or wholly after the writes (and covers
+   * them). Before writing, everything the slow hash may have outlived is read
+   * again: the password proved is still the account's, the account is active,
+   * and the login that asked still holds its session and its refresh family.
+   * Then the new hash, and the end of every other login, reset link and
+   * half-finished MFA sign-in, and the "must change" mark. All or nothing:
+   * a failure throws and nothing changed.
+   * @returns {{ refused: string } | { sessions: number, refreshTokens: number }}
+   */
+  changeOwnPassword(userId, { provenHash, newHash, sessionId = null, familyId = null }) {
+    return this.atomically(() => {
+      const row = this.db.prepare('SELECT password_hash, account_status FROM users WHERE id = ?').get(userId);
+      if (!row || row.password_hash !== provenHash) return { refused: 'PASSWORD_CHANGED' };
+      if ((row.account_status || 'active') !== 'active') return { refused: 'ACCOUNT_INACTIVE' };
+      if (sessionId) {
+        const s = this.db.prepare('SELECT revoked, expires_at FROM user_sessions WHERE id = ? AND user_id = ?').get(sessionId, userId);
+        if (!s || s.revoked || new Date(s.expires_at) < new Date()) return { refused: 'SESSION_ENDED' };
+      }
+      if (familyId && !this.loginHasLiveCredentials(userId, familyId)) return { refused: 'SESSION_ENDED' };
+      const done = this.db.prepare('UPDATE users SET password_hash = ?, require_password_change = 0 WHERE id = ? AND password_hash = ?')
+        .run(newHash, userId, provenHash);
+      if (done.changes !== 1) throw new Error('password row did not change');
+      this.db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM mfa_challenges WHERE user_id = ?').run(userId);
+      return {
+        sessions: this.revokeAllUserSessions(userId, sessionId),
+        refreshTokens: this.revokeAllRefreshTokensForUser(userId, 'password-changed', familyId),
+      };
+    });
+  }
+
+  /**
+   * A password reset by emailed link (CORTEX-SEC-015). One immediate
+   * transaction: the link is used up only if it is still unused and unexpired
+   * at this moment, so two uses of one link can't both succeed; then the new
+   * hash, every login, reset link and half-finished MFA sign-in ended, and the
+   * "must change" mark cleared. A failure throws and the link still works.
+   * @returns {{ refused: string } | { userId: string, sessions: number, refreshTokens: number }}
+   */
+  resetPasswordWithLink(tokenHash, newHash) {
+    return this.atomically(() => {
+      const now = new Date().toISOString();
+      const link = this.db.prepare('SELECT user_id, expires_at FROM password_reset_tokens WHERE token_hash = ? AND used_at IS NULL').get(tokenHash);
+      if (!link || new Date(link.expires_at) < new Date()) return { refused: 'LINK_INVALID' };
+      const used = this.db.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL').run(now, tokenHash);
+      if (used.changes !== 1) return { refused: 'LINK_INVALID' };
+      const done = this.db.prepare('UPDATE users SET password_hash = ?, require_password_change = 0 WHERE id = ?').run(newHash, link.user_id);
+      if (done.changes !== 1) throw new Error('no such account');
+      this.db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ?').run(link.user_id);
+      this.db.prepare('DELETE FROM mfa_challenges WHERE user_id = ?').run(link.user_id);
+      return { userId: link.user_id, ...this.revokeAllLogins(link.user_id, 'password-reset') };
+    });
+  }
+
+  /**
    * Check if user needs to change password
    * @param {string} userId - User ID
    * @returns {boolean}
