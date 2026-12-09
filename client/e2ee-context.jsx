@@ -100,6 +100,9 @@ export function E2EEProvider({ children, token, API_URL }) {
 
   // Wave key cache (waveId -> { waveKey: CryptoKey, version: number })
   const waveKeyCacheRef = useRef(new Map());
+  // The salt of the stored lock this device itself opened or made, when known
+  // (not after a restore from the session cache). See reencryptWithPassword.
+  const lockSaltRef = useRef(null);
   const gmKeysRef = useRef(new Map()); // the GM key per table (v2.162.0)
   // In-flight key work, shared (v2.117.2). Opening an encrypted wave decrypts
   // its 50 pings in parallel, and with a cold cache each one fetched and
@@ -485,6 +488,7 @@ export function E2EEProvider({ children, token, API_URL }) {
 
       // Store keys in memory
       statusRunRef.current++; // a check still out asked before there were keys
+      lockSaltRef.current = salt;
       setPrivateKey(keyPair.privateKey);
       setPublicKey(keyPair.publicKey);
       setPublicKeyBase64(pubKeyBase64);
@@ -539,6 +543,7 @@ export function E2EEProvider({ children, token, API_URL }) {
 
       // Store in memory
       statusRunRef.current++;
+      lockSaltRef.current = keyDerivationSalt;
       setPrivateKey(privKey);
       setPublicKey(pubKey);
       setPublicKeyBase64(pubKeyBase64);
@@ -628,10 +633,17 @@ export function E2EEProvider({ children, token, API_URL }) {
    * holds is read and compared. Resolves when this password opens the stored
    * lock; otherwise throws with a code that says only what is known:
    *   KEYS_CHANGED      the pair itself was replaced elsewhere
-   *   LOCK_NOT_STORED   not stored; the lock opened a moment ago still stands
+   *   LOCK_NOT_STORED   the server refused it, and the lock opened a moment
+   *                     ago still stands
    *   LOCK_CHANGED      locked again elsewhere with something else
    *                     (`currentSalt` names that lock, for trying again)
    *   LOCK_UNCONFIRMED  no answer either way; nothing is claimed
+   *
+   * The old lock read back after a write that got no answer (none, a 5xx or a
+   * page from something in between) proves nothing: the write may still be on
+   * its way and commit after the read. Only a refusal from the server itself
+   * says it didn't and won't (Codex B1). A different lock read back does: the
+   * write names the lock it replaces, so it can no longer commit.
    */
   const lockKeys = useCallback(async (opened, password) => {
     const { encryptedPrivateKey, salt } = await crypto.reencryptPrivateKey(opened.privateKey, password);
@@ -648,8 +660,12 @@ export function E2EEProvider({ children, token, API_URL }) {
       body = await res.json().catch(() => null);
     } catch { /* no answer: read back below */ }
     // Stored only when the server says so; a page from something in between isn't that.
-    if (res?.ok && body?.success === true) return;
+    if (res?.ok && body?.success === true) { lockSaltRef.current = salt; return; }
     if (body?.code === 'KEYS_CHANGED') throw fail('KEYS_CHANGED', body.error);
+    // The server's own refusal (a 4xx with its JSON error): this write was
+    // not stored and never will be. Anything else may yet commit.
+    const refused = !!res && res.status >= 400 && res.status < 500 && res.status !== 408
+      && body !== null && typeof body === 'object' && typeof body.error === 'string';
 
     let now = null;
     try {
@@ -660,14 +676,18 @@ export function E2EEProvider({ children, token, API_URL }) {
       throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it: the connection may have dropped. Try again.");
     }
     if (now.publicKey !== opened.publicKeyBase64) throw fail('KEYS_CHANGED', 'Your encryption keys were changed on another device. Nothing was stored; reload the app.');
-    if (now.keyDerivationSalt === salt) return; // ours, its answer lost
+    if (now.keyDerivationSalt === salt) { lockSaltRef.current = salt; return; } // ours, its answer lost
     // Locked meanwhile, perhaps on another device, with this same password.
     const opensWithThis = await crypto.unlockPrivateKey(password, now.encryptedPrivateKey, now.keyDerivationSalt)
       .then(k => crypto.publicKeyOf(k)).catch(() => null);
-    if (opensWithThis === opened.publicKeyBase64) return;
+    if (opensWithThis === opened.publicKeyBase64) { lockSaltRef.current = now.keyDerivationSalt; return; }
     if (opened.lockSalt && now.keyDerivationSalt === opened.lockSalt) {
+      if (!refused) throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it: the request may still be on its way. Try again.");
       throw fail('LOCK_NOT_STORED', body?.error || "Your keys couldn't be locked with it just now. Nothing was stored.");
     }
+    // Without a named lock the write could replace any lock, so a different one
+    // read back proves nothing either.
+    if (!opened.lockSalt && !refused) throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it. Try again.");
     throw fail('LOCK_CHANGED', 'Your encryption keys were locked again on another device meanwhile, with a different password or passphrase. Nothing was stored here.', { currentSalt: now.keyDerivationSalt });
   }, [fetchAPI]);
 
@@ -708,13 +728,34 @@ export function E2EEProvider({ children, token, API_URL }) {
     throw Object.assign(new Error(res?.status === 429 && body?.error ? body.error : "Your password couldn't be checked just now. Please try again."), { code: 'NOT_CHECKED' });
   }, [API_URL, fetchAPI, token]);
 
-  // Re-encrypt private key with new password (used after password change)
-  const reencryptWithPassword = useCallback(async (newPassword) => {
+  // Re-encrypt private key with new password (used after password change).
+  //
+  // It names the lock it replaces (Codex B2), like recovery does: the lock as
+  // stored now, but only once it is known to be the one this device stands
+  // behind, because it opens with the password just replaced or is the very
+  // lock this device unlocked. A lock that opens with the new password already
+  // is done. Any other lock was made elsewhere meanwhile and is not replaced.
+  const reencryptWithPassword = useCallback(async (newPassword, { currentPassword = null } = {}) => {
     if (!token) throw new Error('Not authenticated');
     if (!privateKey) throw new Error('E2EE not unlocked');
 
     try {
-      await lockKeys({ privateKey, publicKeyBase64 }, newPassword);
+      const keys = await fetchMyKeys();
+      if (keys.publicKey !== publicKeyBase64) {
+        throw Object.assign(new Error('Your encryption keys were changed on another device. Nothing was stored; reload the app.'), { code: 'KEYS_CHANGED' });
+      }
+      const opensWith = (pw) => crypto.unlockPrivateKey(pw, keys.encryptedPrivateKey, keys.keyDerivationSalt)
+        .then(k => crypto.publicKeyOf(k)).then(pub => pub === publicKeyBase64).catch(() => false);
+      if (await opensWith(newPassword)) {
+        lockSaltRef.current = keys.keyDerivationSalt;
+        await saveToSessionCache(privateKey, publicKeyBase64);
+        return { success: true };
+      }
+      const ours = keys.keyDerivationSalt === lockSaltRef.current || (currentPassword && await opensWith(currentPassword));
+      if (!ours) {
+        throw Object.assign(new Error('Your encryption keys were locked again on another device meanwhile, with a different password or passphrase. Nothing was stored here.'), { code: 'LOCK_CHANGED', currentSalt: keys.keyDerivationSalt });
+      }
+      await lockKeys({ privateKey, publicKeyBase64, lockSalt: keys.keyDerivationSalt }, newPassword);
 
       // Update session cache with new encryption
       await saveToSessionCache(privateKey, publicKeyBase64);
@@ -725,7 +766,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       console.error('E2EE re-encryption error:', err);
       throw err;
     }
-  }, [token, privateKey, publicKeyBase64, lockKeys, saveToSessionCache]);
+  }, [token, privateKey, publicKeyBase64, lockKeys, fetchMyKeys, saveToSessionCache]);
 
   // ============ Wave Key Management ============
 
@@ -2272,6 +2313,7 @@ export function E2EEProvider({ children, token, API_URL }) {
   // ============ Clear on Logout ============
   const clearE2EE = useCallback(() => {
     historyAskedRef.current.clear();
+    lockSaltRef.current = null;
     setPrivateKey(null);
     setPublicKey(null);
     setPublicKeyBase64(null);

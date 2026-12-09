@@ -21,11 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - the old lock still standing;
     - locked elsewhere with something else;
     - couldn't confirm.
-    "They still open with what you used a moment ago" is said only when that was read.
+    "They still open with what you used a moment ago" is said only when that was read after the server itself refused the write. After no answer, a 5xx or a page from something in between, the old lock read back proves nothing: the write may still arrive and commit. That is "couldn't confirm".
+  - **Changing your password in Settings** relocks the keys naming the lock it replaces, as recovery does. It replaces only the lock this device opened, or one that opens with the password just replaced. A lock already made with the new password is kept, and one stored meanwhile by another device is left in place, with a message saying so. Before, the relock took the older path, which overwrote whatever lock was stored.
   - **Getting back in with a recovery key that is still waiting** sends the receipt with the revision of the wrap it opened. A renewal made meanwhile is not put in place.
   - **This was written as batch B1 (`21ae8ea`) and not accepted then.** The independent review found the receipt flaw, two locks at once, and the lost-answer claim. The corrections above and the recovery-key receipt answer them.
 
-  **Verified:** `tests/e2ee-account-recovery.test.cjs`, 23 tests, runs the real app gate against a real server through emailed and staff resets.
+  **Verified:** `tests/e2ee-account-recovery.test.cjs`, 28 tests, runs the real app gate against a real server through emailed and staff resets.
+  - A write whose answer is lost and which arrives after the read-back: "couldn't confirm". With the old lock taken as proof again, the screen says the old lock works while the late write replaces it.
+  - A Settings relock racing a lock stored by another device: the request names the lock, the other device's lock stands, and the error says so. With the name removed, it is overwritten.
   - A message from before the reset is read again, and the new password alone opens it on a new device.
   - Wrong input, missing answers and races leave the stored keys exactly as they were.
   - **New tests:**
