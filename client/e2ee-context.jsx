@@ -1287,8 +1287,11 @@ export function E2EEProvider({ children, token, API_URL }) {
    * Is sign-up's recovery key and fingerprint still owed? Asked of the server
    * (`enrollmentPending` on /e2ee/keys/me), a few times, each time-limited.
    * Only an answer moves `enrollment`; no answer is 'unknown', which the gate
-   * never treats as "nothing owed". A server from before the flag answers
-   * without it, which means nothing is owed (it never recorded any).
+   * never treats as "nothing owed". This server always sends the flag as a
+   * Boolean, and only `false` means nothing is owed. A server from before the
+   * flag sends no such field at all; that, and only that, is read as nothing
+   * owed (it never recorded any). A field that is present but not a Boolean is
+   * no answer (Codex C2).
    */
   const enrollmentRunRef = useRef(0);
   const checkEnrollment = useCallback(async (tries = [0, 1000, 2500]) => {
@@ -1303,6 +1306,8 @@ export function E2EEProvider({ children, token, API_URL }) {
         const body = await res.json();
         if (!body || typeof body.publicKey !== 'string') continue;
         if (run !== enrollmentRunRef.current) return null;
+        const olderServer = !Object.prototype.hasOwnProperty.call(body, 'enrollmentPending');
+        if (!olderServer && typeof body.enrollmentPending !== 'boolean') continue;
         const v = body.enrollmentPending === true ? 'owed' : 'done';
         setEnrollment(v);
         return v;
