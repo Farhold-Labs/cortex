@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - Its log lines name the account and a fixed reason, never the address or the mail server's own reply, which can quote it.
   - **Links in reset and new-device emails** use the server's configured address. The request's `Origin` is used only when it is in `ALLOWED_ORIGINS`.
     - **A server with no address configured** (`CLIENT_URL`, `ALLOWED_ORIGINS` or `FEDERATION_NODE_NAME`) used to mail a reset link to `http://localhost:3000`. It now makes no link, sends nothing, logs why, and answers as always.
-  - **Verified:** `tests/password-change-revocation.test.cjs`, 13 tests on a disposable server.
+  - **Verified:** `tests/password-change-revocation.test.cjs`, 19 tests on a disposable server.
     - A failure injected at each statement of both transactions.
     - Races held open at the hash: Force Logout, a ban, a staff reset, two changes, a change and a reset, and one link twice.
     - Another device's access token, pending swap, refresh token, socket and MFA step all refused.
