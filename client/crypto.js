@@ -142,6 +142,18 @@ export async function importPublicKey(spkiBase64) {
   );
 }
 
+/**
+ * The public key that belongs to a private key, as Base64 SPKI. An opened key is
+ * compared with the account's before it is used: a recovery key can hold an
+ * earlier pair, and using that would seal with keys nobody has.
+ * @param {CryptoKey} privateKey - extractable ECDH private key
+ */
+export async function publicKeyOf(privateKey) {
+  const { kty, crv, x, y } = await crypto.subtle.exportKey('jwk', privateKey);
+  const key = await crypto.subtle.importKey('jwk', { kty, crv, x, y, ext: true }, { name: 'ECDH', namedCurve: 'P-384' }, true, []);
+  return exportPublicKey(key);
+}
+
 // ============ Private Key Wrapping ============
 
 /**

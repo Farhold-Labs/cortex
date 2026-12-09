@@ -131,6 +131,8 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
   // E2EE Recovery Key state (v1.19.0)
   const [showE2EERecovery, setShowE2EERecovery] = useState(false);
   const [e2eeRecoveryKey, setE2eeRecoveryKey] = useState(null);
+  // The revision the server gave the key shown, named when confirming it (2026-12).
+  const [e2eeRecoveryRevision, setE2eeRecoveryRevision] = useState(null);
   const [e2eeCurrentRecovery, setE2eeCurrentRecovery] = useState('');
   const [e2eeRecoveryLoading, setE2eeRecoveryLoading] = useState(false);
   const [e2eeRecoveryCopied, setE2eeRecoveryCopied] = useState(false);
@@ -235,7 +237,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
     try {
       const data = await fetchAPI('/auth/mfa/totp/verify', { method: 'POST', body: { code: totpVerifyCode } });
       setRecoveryCodes(data.recoveryCodes);
-      setRecoveryCodesPending(!!data.pendingConfirm);
+      setRecoveryCodesPending(data.pendingConfirm ? (data.revision || true) : false);
       setMfaSetupStep(null);
       setTotpSetupData(null);
       setTotpVerifyCode('');
@@ -347,7 +349,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
       }
       const data = await fetchAPI('/auth/mfa/recovery/regenerate', { method: 'POST', body });
       setRecoveryCodes(data.recoveryCodes);
-      setRecoveryCodesPending(!!data.pendingConfirm);
+      setRecoveryCodesPending(data.pendingConfirm ? (data.revision || true) : false);
       setMfaDisablePassword('');
       setMfaDisableCode('');
       showToast('Recovery codes regenerated', 'success');
@@ -616,11 +618,14 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
       // Re-encrypt E2EE private key with new password
       if (e2ee.isUnlocked && e2ee.reencryptWithPassword) {
         try {
-          await e2ee.reencryptWithPassword(newPassword);
+          await e2ee.reencryptWithPassword(newPassword, { currentPassword });
           showToast('Password and encryption keys updated', 'success');
         } catch (e2eeErr) {
           console.error('E2EE re-encryption failed:', e2eeErr);
-          showToast('Password changed, but encryption update failed. You may need to use your recovery key on next login.', 'error');
+          // Locked elsewhere meanwhile, or no clear answer: say what is known.
+          showToast(e2eeErr?.code === 'LOCK_CHANGED' || e2eeErr?.code === 'LOCK_EARLIER_TRY' || e2eeErr?.code === 'LOCK_UNVERIFIED' || e2eeErr?.code === 'LOCK_UNCONFIRMED' || e2eeErr?.code === 'KEYS_CHANGED'
+            ? `Password changed. ${e2eeErr.message}`
+            : 'Password changed, but encryption update failed. You may need to use your recovery key on next login.', 'error');
         }
       } else if (e2ee.isE2EEEnabled) {
         // E2EE is enabled but not unlocked - warn user
@@ -1793,9 +1798,14 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
                         onClick={async () => {
                           if (recoveryCodesPending) {
                             try {
-                              await fetchAPI('/auth/mfa/recovery/confirm', { method: 'POST' });
+                              // Names the set shown, by its revision (2026-12).
+                              await fetchAPI('/auth/mfa/recovery/confirm', { method: 'POST', body: { revision: typeof recoveryCodesPending === 'string' ? recoveryCodesPending : undefined } });
                             } catch (err) {
-                              showToast(err.message || formatError('Could not confirm. Your old codes still work.'), 'error');
+                              showToast(err.status === 409
+                                ? 'These codes were not put in place: newer codes were made after them. Do not keep these.'
+                                : err.status && err.status < 500
+                                  ? (err.message || 'Could not confirm.')
+                                  : 'Could not confirm. Check your connection and try again; nothing is lost while these codes wait.', 'error');
                               return;
                             }
                           }
@@ -2080,14 +2090,25 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
                     </button>
                     <button
                       onClick={async () => {
-                        // The new key replaces the old one only now (v2.146.1).
+                        // The new key replaces the old one only now (v2.146.1),
+                        // and only this key, named by its revision (2026-12).
                         try {
-                          await fetchAPI('/e2ee/recovery/confirm', { method: 'POST' });
+                          await fetchAPI('/e2ee/recovery/confirm', { method: 'POST', body: { revision: e2eeRecoveryRevision } });
                         } catch (err) {
-                          showToast(err.message || formatError('Could not confirm. Your old recovery key still works.'), 'error');
-                          return;
+                          // Refused, or no clear answer: ask the server where
+                          // this key stands before saying anything about it.
+                          const standing = e2ee.recoveryKeyStanding ? await e2ee.recoveryKeyStanding(e2eeRecoveryKey) : 'unknown';
+                          if (standing !== 'current') {
+                            showToast(standing === 'neither'
+                              ? 'This key was not put in place: a newer recovery key was made after it. Do not keep this one.'
+                              : standing === 'waiting'
+                                ? 'Not confirmed yet. This key is still waiting; try again.'
+                                : 'Could not confirm. Check your connection and try again.', 'error');
+                            return;
+                          }
                         }
                         setE2eeRecoveryKey(null);
+                        setE2eeRecoveryRevision(null);
                       }}
                       style={{ padding: '8px 16px', background: 'transparent', border: '1px solid var(--border-primary)', color: 'var(--text-muted)', cursor: 'pointer', fontFamily: 'monospace', fontSize: '0.75rem' }}
                     >
@@ -2145,6 +2166,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
                         setE2eeCurrentRecovery('');
                         if (result.success) {
                           setE2eeRecoveryKey(result.recoveryKey);
+                          setE2eeRecoveryRevision(result.revision || null);
                           showToast('New recovery key generated', 'success');
                         }
                       } catch (err) {
