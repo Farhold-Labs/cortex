@@ -278,6 +278,39 @@ test('a bot key: the admin\'s confirmation names the key it saw', T, async (t) =
   assert.equal((await s.api('POST', `/api/admin/bots/${botId}/regenerate/confirm`, { token: admin.token, body: { revision: k2.body.revision } })).body.retiredOld, true);
 });
 
+// Codex C1: a bot's key regenerated before revisions existed, used for the
+// first time after the upgrade, is its own receipt and works, while the old
+// key then stops; the admin's stale confirmation is still refused (above).
+async function botWithPendingKey(s, { legacy, handle }) {
+  const admin = await person(await loadCrypto(), s, handle);
+  s.sql("UPDATE users SET role = 'admin', is_admin = 1 WHERE id = ?", admin.id);
+  const bot = await s.api('POST', '/api/admin/bots', { token: admin.token, body: { name: 'Upgrade bot', description: 'test' } });
+  assert.ok(bot.status < 300, JSON.stringify(bot.body));
+  const botId = bot.body.bot?.id || bot.body.id;
+  const next = await s.api('POST', `/api/admin/bots/${botId}/regenerate`, { token: admin.token });
+  assert.equal(next.status, 200);
+  if (legacy) s.sql("UPDATE credential_handovers SET payload = json_remove(payload, '$.revision') WHERE kind = 'bot-key' AND subject_id = ?", botId);
+  return { admin, botId, oldKey: bot.body.bot.apiKey, newKey: next.body.apiKey, revision: next.body.revision };
+}
+
+test('a bot key regenerated before the upgrade works on first use, and retires the old key', T, async (t) => {
+  const s = await startServer(t);
+  for (const legacy of [true, false]) {
+    const b = await botWithPendingKey(s, { legacy, handle: legacy ? 'legacybotadmin' : 'botadmin' });
+    assert.equal((await s.api('GET', '/api/bot/waves', { token: b.oldKey })).status, 200, 'the current key works until first use');
+    assert.equal((await s.api('GET', '/api/bot/waves', { token: b.newKey })).status, 200, `${legacy ? 'legacy' : 'revised'} pending key refused on first use`);
+    assert.equal((await s.api('GET', '/api/bot/waves', { token: b.newKey })).status, 200);
+    assert.equal((await s.api('GET', '/api/bot/waves', { token: b.oldKey })).status, 403, 'the old key still works');
+    assert.equal(s.sql("SELECT COUNT(*) AS n FROM credential_handovers WHERE kind = 'bot-key' AND subject_id = ?", b.botId)[0].n, 0);
+    // Confirming afterwards changes nothing.
+    assert.notEqual((await s.api('POST', `/api/admin/bots/${b.botId}/regenerate/confirm`, { token: b.admin.token, body: { revision: b.revision } })).body?.retiredOld, true);
+  }
+  // A key that never waited admits nothing and takes nothing.
+  const b = await botWithPendingKey(s, { legacy: true, handle: 'thirdbotadmin' });
+  assert.equal((await s.api('GET', '/api/bot/waves', { token: 'bot_' + 'f'.repeat(64) })).status, 403);
+  assert.equal(s.sql("SELECT COUNT(*) AS n FROM credential_handovers WHERE kind = 'bot-key' AND subject_id = ?", b.botId)[0].n, 1);
+});
+
 test('no wrap, salt, code hash or revision is logged', T, async (t) => {
   const c = await loadCrypto(); const s = await startServer(t);
   const p = await person(c, s, 'quiet');

@@ -11937,6 +11937,28 @@ export class DatabaseSQLite {
     try { return JSON.parse(r.payload); } catch { return null; }
   }
 
+  /**
+   * Put in place the one replacement whose payload `field` equals `value`,
+   * for a receipt that is the credential itself (a bot's key used for the
+   * first time): that exact row is taken and `apply(payload, subjectId)` runs
+   * in the same transaction. Rows stored before revisions existed match too,
+   * because the credential, not a revision, identifies them (Codex C1).
+   * @returns {{ subjectId, payload, result } | null}
+   */
+  promoteHandoverMatching(kind, field, value, apply) {
+    if (!/^[A-Za-z][A-Za-z0-9]*$/.test(field) || typeof value !== 'string' || !value) return null;
+    return this.atomically(() => {
+      const r = this.db.prepare(`
+        DELETE FROM credential_handovers
+        WHERE rowid = (SELECT rowid FROM credential_handovers WHERE kind = ? AND json_valid(payload) AND json_extract(payload, ?) = ? LIMIT 1)
+        RETURNING subject_id, payload
+      `).get(kind, `$.${field}`, value);
+      if (!r) return null;
+      const payload = JSON.parse(r.payload);
+      return { subjectId: r.subject_id, payload, result: apply(payload, r.subject_id) };
+    });
+  }
+
   findHandoverByField(kind, field, value) {
     const rows = this.db.prepare('SELECT subject_id, payload FROM credential_handovers WHERE kind = ?').all(kind);
     for (const r of rows) {
