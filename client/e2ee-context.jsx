@@ -16,8 +16,13 @@ import { emptyKeyRecords, noteKey, acknowledgeKeyChange as ackKeyChange, unackno
   markVerified, unmarkVerified, keyStanding, noteIdentity, markUnsigned } from './src/utils/keyRecords.js';
 import { askE2EEStatus, statesNoKeys } from './src/utils/e2eeStatus.js';
 import { refreshingFetch } from './src/utils/refreshingFetch.js';
+import { storage } from './src/utils/storage.js';
 
 // ============ Constants ============
+// Paths whose requests are time-limited (see fetchAPI): recovery and identity.
+const BOUNDED_PATHS = /^\/e2ee\/(identity|recovery|keys\/update)(\/|\?|$)/;
+// 15 s; a test may shorten it.
+const recoveryTimeoutMs = () => (typeof window !== 'undefined' && window.__cortexRecoveryTimeoutMs) || 15000;
 const WAVE_KEY_CACHE_MAX = 100;  // Max cached wave keys
 
 // Session storage keys (cleared when browser closes)
@@ -95,6 +100,11 @@ export function E2EEProvider({ children, token, API_URL }) {
 
   // Wave key cache (waveId -> { waveKey: CryptoKey, version: number })
   const waveKeyCacheRef = useRef(new Map());
+  // The salt of the stored lock this device itself opened or made, when known
+  // (not after a restore from the session cache). See reencryptWithPassword.
+  const lockSaltRef = useRef(null);
+  // Lock writes sent and never answered, which might still commit: { expectedSalt, salt }.
+  const unsettledLocksRef = useRef([]);
   const gmKeysRef = useRef(new Map()); // the GM key per table (v2.162.0)
   // In-flight key work, shared (v2.117.2). Opening an encrypted wave decrypts
   // its 50 pings in parallel, and with a cold cache each one fetched and
@@ -136,6 +146,11 @@ export function E2EEProvider({ children, token, API_URL }) {
   // another device), 'outdated' (this page holds keys the server no longer
   // has, v2.150.1), 'mismatch' (the statement served doesn't check), 'unknown'.
   const [myIdentity, setMyIdentity] = useState(null);
+  // Sign-up's recovery key and fingerprint, still owed (2026-12): null not
+  // known yet, 'owed', 'done', or 'unknown' when it couldn't be asked. Read
+  // from the server after every unlock, never kept only in a screen's state,
+  // so a reload or an outage can't let the app open without them.
+  const [enrollment, setEnrollment] = useState(null);
   const myFingerprint = myIdentity?.fingerprint || null;
   // Who this device is, as format-2 seals name people: { userId, nodeName } (v2.149.0).
   const sealIdentityRef = useRef(null);
@@ -292,10 +307,29 @@ export function E2EEProvider({ children, token, API_URL }) {
   }, [token]);
 
   // Fetch helper. Refreshes an expired access token and asks again.
-  const fetchAPI = useCallback((path, options = {}) => refreshingFetch(`${API_URL}${path}`, {
-    ...options,
-    headers: { 'Content-Type': 'application/json', ...options.headers }
-  }, token), [API_URL, token]);
+  //
+  // Requests about the recovery key and the fingerprint have a time limit
+  // (2026-12): one that never answers used to hold the screen that depends on
+  // it for good. Past the limit the request is cancelled and the call fails
+  // with `code: 'TIMEOUT'`, which callers treat as "unknown", never as "it
+  // failed": a write may have committed, so they read back before trying again.
+  const fetchAPI = useCallback((path, options = {}) => {
+    const { timeoutMs, ...rest } = options;
+    const opts = { ...rest, headers: { 'Content-Type': 'application/json', ...rest.headers } };
+    const ms = timeoutMs ?? (BOUNDED_PATHS.test(path) ? recoveryTimeoutMs() : 0);
+    if (!ms) return refreshingFetch(`${API_URL}${path}`, opts, token);
+    const controller = new AbortController();
+    if (rest.signal) rest.signal.addEventListener('abort', () => controller.abort(), { once: true });
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(Object.assign(new Error('The server did not answer in time.'), { code: 'TIMEOUT' }));
+      }, ms);
+    });
+    return Promise.race([refreshingFetch(`${API_URL}${path}`, { ...opts, signal: controller.signal }, token), late])
+      .finally(() => clearTimeout(timer));
+  }, [API_URL, token]);
 
   // ============ E2EE Status Check ============
   const checkE2EEStatus = useCallback(async () => {
@@ -389,7 +423,10 @@ export function E2EEProvider({ children, token, API_URL }) {
   // { identity: true } makes your fingerprint with the recovery key, for a
   // setup that shows the person that key; automatic setup at registration
   // doesn't, so it leaves the fingerprint to IdentityPrompt (v2.150.0).
-  const setupE2EE = useCallback(async (passphrase, createRecoveryKey = true, rememberDuration = 'auto', { identity = false } = {}) => {
+  // { enrollment: true } (sign-up, 2026-12): the recovery key and fingerprint
+  // come after the keys, so the server records them as owed with the keys,
+  // in the same request; see `enrollment`.
+  const setupE2EE = useCallback(async (passphrase, createRecoveryKey = true, rememberDuration = 'auto', { identity = false, enrollment: owed = false } = {}) => {
     if (!token) throw new Error('Not authenticated');
 
     try {
@@ -402,7 +439,8 @@ export function E2EEProvider({ children, token, API_URL }) {
         body: JSON.stringify({
           publicKey: pubKeyBase64,
           encryptedPrivateKey,
-          salt
+          salt,
+          ...(owed ? { enrollmentPending: true } : {}),
         })
       });
 
@@ -452,6 +490,7 @@ export function E2EEProvider({ children, token, API_URL }) {
 
       // Store keys in memory
       statusRunRef.current++; // a check still out asked before there were keys
+      lockSaltRef.current = salt;
       setPrivateKey(keyPair.privateKey);
       setPublicKey(keyPair.publicKey);
       setPublicKeyBase64(pubKeyBase64);
@@ -469,6 +508,21 @@ export function E2EEProvider({ children, token, API_URL }) {
     }
   }, [token, fetchAPI, saveToSessionCache]);
 
+  // The account's key pair as the server has it, the private half locked. Not
+  // getting it says nothing about a password, and must not be reported as a
+  // wrong one (CORTEX-SEC-012).
+  const fetchMyKeys = useCallback(async () => {
+    let keys = null;
+    try {
+      const res = await fetchAPI('/e2ee/keys/me');
+      if (res.ok) keys = await res.json();
+    } catch { /* no answer, or not JSON */ }
+    if (!keys?.encryptedPrivateKey || !keys.keyDerivationSalt || !keys.publicKey) {
+      throw Object.assign(new Error("Your encryption keys couldn't be fetched just now. Nothing was changed. Please try again."), { code: 'KEYS_UNAVAILABLE' });
+    }
+    return keys;
+  }, [fetchAPI]);
+
   // ============ Unlock with Passphrase ============
   const unlockE2EE = useCallback(async (passphrase, rememberDuration = 'auto') => {
     if (!token) throw new Error('Not authenticated');
@@ -477,16 +531,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     setUnlockError(null);
 
     try {
-      // Fetch encrypted keys from server. Not getting them says nothing about
-      // the password, and must not be reported as a wrong one (CORTEX-SEC-012).
-      let keys = null;
-      try {
-        const res = await fetchAPI('/e2ee/keys/me');
-        if (res.ok) keys = await res.json();
-      } catch { /* no answer, or not JSON */ }
-      if (!keys?.encryptedPrivateKey || !keys.keyDerivationSalt || !keys.publicKey) {
-        throw Object.assign(new Error("Your encryption keys couldn't be fetched just now. Nothing was changed. Please try again."), { code: 'KEYS_UNAVAILABLE' });
-      }
+      const keys = await fetchMyKeys();
       const { encryptedPrivateKey, keyDerivationSalt, publicKey: pubKeyBase64 } = keys;
 
       // Decrypt private key
@@ -500,6 +545,7 @@ export function E2EEProvider({ children, token, API_URL }) {
 
       // Store in memory
       statusRunRef.current++;
+      lockSaltRef.current = keyDerivationSalt;
       setPrivateKey(privKey);
       setPublicKey(pubKey);
       setPublicKeyBase64(pubKeyBase64);
@@ -516,79 +562,236 @@ export function E2EEProvider({ children, token, API_URL }) {
       setIsUnlocking(false);
       throw err;
     }
-  }, [token, fetchAPI, saveToSessionCache]);
+  }, [token, fetchMyKeys, saveToSessionCache]);
 
-  // ============ Recovery ============
-  const recoverWithPassphrase = useCallback(async (recoveryPassphrase) => {
-    if (!token) throw new Error('Not authenticated');
+  // ============ Getting back in (batch B1) ============
+  //
+  // After a password reset the keys are still locked by the password from
+  // before. Nothing is lost: the previous password or the recovery key opens
+  // them. Three steps, so that nothing is in use before it has been checked and
+  // the screen can say exactly where it got to:
+  //   openKeys   opens the account's own pair, and changes nothing
+  //   lockKeys   stores the same pair under another password
+  //   adoptKeys  puts it to use here
+  // None of them makes a key. Only material that holds the original works.
 
-    try {
-      // Fetch recovery data
-      const res = await fetchAPI('/e2ee/recovery');
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'No recovery key configured');
-      }
+  /**
+   * @param {{ password?: string, recoveryKey?: string }} with one of the two
+   * @throws code KEYS_UNAVAILABLE (not asked, or no answer), WRONG_PASSWORD,
+   *   WRONG_RECOVERY_KEY, NO_RECOVERY_KEY, or EARLIER_KEYS: it opened, but a
+   *   pair that is no longer the account's.
+   */
+  const openKeys = useCallback(async ({ password, recoveryKey }) => {
+    const keys = await fetchMyKeys();
+    // `lockSalt`: the lock these keys were read under, named when relocking
+    // so that a lock stored meanwhile elsewhere isn't silently replaced.
+    const opened = async (privKey) => ({ privateKey: privKey, publicKey: await crypto.importPublicKey(keys.publicKey), publicKeyBase64: keys.publicKey, lockSalt: keys.keyDerivationSalt });
+    const belongs = async (privKey) => (await crypto.publicKeyOf(privKey)) === keys.publicKey;
+    const earlier = () => Object.assign(new Error('That opened an earlier set of your encryption keys, not the one in use now. Nothing was changed. Keep it: it may still be needed for old messages.'), { code: 'EARLIER_KEYS' });
 
-      const { encryptedPrivateKey, recoverySalt, pending } = await res.json();
-
-      // Decrypt with recovery passphrase. A replacement key not yet confirmed is
-      // tried too (v2.146.1): the person may hold either, and recovering with
-      // the new one is the confirmation.
-      let privKey;
-      try {
-        privKey = await crypto.recoverPrivateKey(recoveryPassphrase, encryptedPrivateKey, recoverySalt);
-      } catch (err) {
-        if (!pending?.encryptedPrivateKey) throw err;
-        privKey = await crypto.recoverPrivateKey(recoveryPassphrase, pending.encryptedPrivateKey, pending.recoverySalt);
-        await fetchAPI('/e2ee/recovery/confirm', { method: 'POST' }).catch(() => {});
-      }
-
-      // Fetch public key
-      const keysRes = await fetchAPI('/e2ee/keys/me');
-      const { publicKey: pubKeyBase64 } = await keysRes.json();
-      const pubKey = await crypto.importPublicKey(pubKeyBase64);
-
-      // Store in memory
-      statusRunRef.current++;
-      setPrivateKey(privKey);
-      setPublicKey(pubKey);
-      setPublicKeyBase64(pubKeyBase64);
-      setNeedsPassphrase(false);
-
-      // Save to session cache for page refreshes
-      await saveToSessionCache(privKey, pubKeyBase64);
-
-      return { success: true };
-    } catch (err) {
-      console.error('E2EE recovery error:', err);
-      throw err;
+    if (recoveryKey === undefined) {
+      const privKey = await crypto.unlockPrivateKey(password, keys.encryptedPrivateKey, keys.keyDerivationSalt).catch(() => {
+        throw Object.assign(new Error("That password doesn't open your encryption keys."), { code: 'WRONG_PASSWORD' });
+      });
+      if (!(await belongs(privKey))) throw earlier();
+      return opened(privKey);
     }
-  }, [token, fetchAPI, saveToSessionCache]);
 
+    let recovery = null;
+    let missing = false;
+    try {
+      const res = await fetchAPI('/e2ee/recovery');
+      const body = await res.json();
+      if (res.ok && body.encryptedPrivateKey && body.recoverySalt) recovery = body;
+      missing = res.status === 404 && body.error === 'No recovery key configured';
+    } catch { /* no answer, or not JSON */ }
+    if (missing) throw Object.assign(new Error('This account has no recovery key.'), { code: 'NO_RECOVERY_KEY' });
+    if (!recovery) throw Object.assign(new Error("Your recovery information couldn't be fetched just now. Nothing was changed. Please try again."), { code: 'KEYS_UNAVAILABLE' });
 
-  // Re-encrypt private key with new password (used after password change)
-  const reencryptWithPassword = useCallback(async (newPassword) => {
+    // A replacement recovery key not yet confirmed is tried too (v2.146.1): the
+    // person may hold either. Opening the pair in use with it is its receipt.
+    let sawEarlier = false;
+    for (const box of [recovery, recovery.pending]) {
+      if (!box?.encryptedPrivateKey) continue;
+      const privKey = await crypto.recoverPrivateKey(recoveryKey, box.encryptedPrivateKey, box.recoverySalt).catch(() => null);
+      if (!privKey) continue;
+      if (!(await belongs(privKey))) { sawEarlier = true; continue; }
+      // The receipt names the waiting wrap this key opened (2026-12): if a
+      // newer renewal replaced it meanwhile, nothing is put in place. Its
+      // failure doesn't fail getting back in.
+      if (box === recovery.pending) await fetchAPI('/e2ee/recovery/confirm', { method: 'POST', body: JSON.stringify({ revision: box.revision }) }).catch(() => {});
+      return opened(privKey);
+    }
+    if (sawEarlier) throw earlier();
+    throw Object.assign(new Error("That recovery key doesn't open your encryption keys. Check it for typing mistakes."), { code: 'WRONG_RECOVERY_KEY' });
+  }, [fetchMyKeys, fetchAPI]);
+
+  /**
+   * Store the same key pair locked with another password. The old lock works
+   * until this succeeds.
+   *
+   * Only a stored lock read back is reported as stored (2026-12, Codex on
+   * 21ae8ea): when the answer is a refusal or never comes, what the server
+   * holds is read and compared. Resolves when this password opens the stored
+   * lock; otherwise throws with a code that says only what is known:
+   *   KEYS_CHANGED      the pair itself was replaced elsewhere
+   *   LOCK_NOT_STORED   the server refused it, and the lock opened a moment
+   *                     ago still stands
+   *   LOCK_CHANGED      locked again elsewhere with something else
+   *                     (`currentSalt` names that lock, for trying again)
+   *   LOCK_UNCONFIRMED  no answer either way; nothing is claimed
+   *
+   * The old lock read back after a write that got no answer (none, a 5xx or a
+   * page from something in between) proves nothing: the write may still be on
+   * its way and commit after the read. Only a refusal from the server itself
+   * says it didn't and won't (Codex B1). A different lock read back does: the
+   * write names the lock it replaces, so it can no longer commit.
+   *
+   * A refusal settles only its own request (Codex B1, round 2). Every write
+   * left without an answer is remembered with the lock it names
+   * (`unsettledLocksRef`), and while one naming the lock read back might still
+   * commit, a later refusal is still "couldn't confirm". One is settled when
+   * the stored lock is no longer the one it names (then it can't commit) or
+   * is its own (it did).
+   *
+   * Nor is a lock read back a success while a write still on its way can
+   * replace it (Codex B1, round 3): a retry with another passphrase opens the
+   * lock it read, and an earlier write naming that lock then lands. Every
+   * conclusion waits until no such write is left. A lock that turns out to be
+   * an earlier try's from here is said as such (LOCK_EARLIER_TRY).
+   */
+  const lockKeys = useCallback(async (opened, password) => {
+    const unsettled = unsettledLocksRef.current;
+    let landedEarlier = false; // the stored lock is an earlier unanswered try's from here
+    const settleAgainst = (storedSalt) => {
+      for (let i = unsettled.length - 1; i >= 0; i--) {
+        const w = unsettled[i];
+        if (w.salt === storedSalt && w.salt !== salt) landedEarlier = true;
+        if (w.salt === storedSalt || (w.expectedSalt && w.expectedSalt !== storedSalt)) unsettled.splice(i, 1);
+      }
+    };
+    const { encryptedPrivateKey, salt } = await crypto.reencryptPrivateKey(opened.privateKey, password);
+    // Before it replaces the only lock there is: it opens, and opens the same pair.
+    const check = await crypto.unlockPrivateKey(password, encryptedPrivateKey, salt);
+    if ((await crypto.publicKeyOf(check)) !== opened.publicKeyBase64) throw new Error('The new lock could not be checked. Nothing was stored.');
+    const fail = (code, message, extra = {}) => Object.assign(new Error(message), { code, ...extra });
+    let res = null; let body = null;
+    try {
+      res = await fetchAPI('/e2ee/keys/update', {
+        method: 'POST',
+        body: JSON.stringify({ encryptedPrivateKey, salt, publicKey: opened.publicKeyBase64, ...(opened.lockSalt ? { expectedSalt: opened.lockSalt } : {}) })
+      });
+      body = await res.json().catch(() => null);
+    } catch { /* no answer: read back below */ }
+    // Stored only when the server says so; a page from something in between isn't that.
+    if (res?.ok && body?.success === true) { lockSaltRef.current = salt; settleAgainst(salt); return; }
+    if (body?.code === 'KEYS_CHANGED') throw fail('KEYS_CHANGED', body.error);
+    // The server's own refusal (a 4xx with its JSON error): this write was
+    // not stored and never will be. Anything else may yet commit.
+    const refused = !!res && res.status >= 400 && res.status < 500 && res.status !== 408
+      && body !== null && typeof body === 'object' && typeof body.error === 'string';
+    if (!refused) unsettled.push({ expectedSalt: opened.lockSalt || null, salt });
+
+    let now = null;
+    try {
+      const r = await fetchAPI('/e2ee/keys/me', { timeoutMs: recoveryTimeoutMs() });
+      if (r.ok) now = await r.json();
+    } catch { /* no answer */ }
+    if (!now?.publicKey || !now.keyDerivationSalt) {
+      throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it: the connection may have dropped. Try again.");
+    }
+    if (now.publicKey !== opened.publicKeyBase64) throw fail('KEYS_CHANGED', 'Your encryption keys were changed on another device. Nothing was stored; reload the app.');
+    settleAgainst(now.keyDerivationSalt);
+    // An earlier write from here, still on its way, that can replace what was
+    // just read: nothing read now is an outcome yet. (This request's own write
+    // locks with this same password, so it can't turn a yes into a no.)
+    if (unsettled.some(w => w.salt !== salt && (!w.expectedSalt || w.expectedSalt === now.keyDerivationSalt))) {
+      throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it: an earlier try may still be on its way. Try again.");
+    }
+    if (now.keyDerivationSalt === salt) { lockSaltRef.current = salt; return; } // ours, its answer lost
+    // Locked meanwhile, perhaps on another device, with this same password.
+    const opensWithThis = await crypto.unlockPrivateKey(password, now.encryptedPrivateKey, now.keyDerivationSalt)
+      .then(k => crypto.publicKeyOf(k)).catch(() => null);
+    if (opensWithThis === opened.publicKeyBase64) { lockSaltRef.current = now.keyDerivationSalt; return; }
+    if (opened.lockSalt && now.keyDerivationSalt === opened.lockSalt) {
+      // This request's refusal says nothing of an earlier one still on its way.
+      if (!refused || unsettled.some(w => w.expectedSalt === opened.lockSalt || !w.expectedSalt)) throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it: the request may still be on its way. Try again.");
+      throw fail('LOCK_NOT_STORED', body?.error || "Your keys couldn't be locked with it just now. Nothing was stored.");
+    }
+    // Without a named lock the write could replace any lock, so a different one
+    // read back proves nothing either.
+    if (!opened.lockSalt && !refused) throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it. Try again.");
+    if (landedEarlier) throw fail('LOCK_EARLIER_TRY', 'Your encryption keys were locked with what you entered on an earlier try here, not with this.', { currentSalt: now.keyDerivationSalt });
+    throw fail('LOCK_CHANGED', 'Your encryption keys were locked again on another device meanwhile, with a different password or passphrase. Nothing was stored here.', { currentSalt: now.keyDerivationSalt });
+  }, [fetchAPI]);
+
+  /** Use an opened key pair on this device from now on. */
+  const adoptKeys = useCallback(async (opened, rememberDuration = 'auto') => {
+    statusRunRef.current++;
+    setPrivateKey(opened.privateKey);
+    setPublicKey(opened.publicKey);
+    setPublicKeyBase64(opened.publicKeyBase64);
+    setE2eeStatus(prev => prev || { enabled: true });
+    setNeedsPassphrase(false);
+    await saveToSessionCache(opened.privateKey, opened.publicKeyBase64, rememberDuration);
+  }, [saveToSessionCache]);
+
+  /**
+   * Whether this is the account's sign-in password now, as the server says. It
+   * is asked before the keys are locked with it, so a typo can't become the lock.
+   * @returns {Promise<boolean>} throws when the server didn't say
+   */
+  const isLoginPassword = useCallback(async (password) => {
+    // Refreshes an expired sign-in first. The question itself is asked once: a
+    // wrong password is answered 401 too, and must not look like an old token.
+    const ready = await fetchAPI('/e2ee/status', { cache: 'no-store' });
+    let res = null;
+    let body = null;
+    if (ready.ok) {
+      try {
+        res = await fetch(`${API_URL}/auth/step-up`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${storage.getToken() || token}` },
+          body: JSON.stringify({ password }),
+        });
+        body = await res.json();
+      } catch { /* no answer */ }
+    }
+    if (res?.ok && body?.stepUpToken) return true;
+    if (res?.status === 401 && body?.error === 'Incorrect password') return false;
+    throw Object.assign(new Error(res?.status === 429 && body?.error ? body.error : "Your password couldn't be checked just now. Please try again."), { code: 'NOT_CHECKED' });
+  }, [API_URL, fetchAPI, token]);
+
+  // Re-encrypt private key with new password (used after password change).
+  //
+  // It names the lock it replaces (Codex B2), like recovery does: the lock as
+  // stored now, but only once it is known to be the one this device stands
+  // behind, because it opens with the password just replaced or is the very
+  // lock this device unlocked. A lock that opens with the new password already
+  // is done. Any other lock was made elsewhere meanwhile and is not replaced.
+  const reencryptWithPassword = useCallback(async (newPassword, { currentPassword = null } = {}) => {
     if (!token) throw new Error('Not authenticated');
     if (!privateKey) throw new Error('E2EE not unlocked');
 
     try {
-      // Re-encrypt the private key with the new password
-      const { encryptedPrivateKey, salt } = await crypto.reencryptPrivateKey(privateKey, newPassword);
-
-      // Update on server
-      const res = await fetchAPI('/e2ee/keys/update', {
-        method: 'POST',
-        body: JSON.stringify({
-          encryptedPrivateKey,
-          salt
-        })
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Failed to update encryption keys');
+      const keys = await fetchMyKeys();
+      if (keys.publicKey !== publicKeyBase64) {
+        throw Object.assign(new Error('Your encryption keys were changed on another device. Nothing was stored; reload the app.'), { code: 'KEYS_CHANGED' });
       }
+      const opensWith = (pw) => crypto.unlockPrivateKey(pw, keys.encryptedPrivateKey, keys.keyDerivationSalt)
+        .then(k => crypto.publicKeyOf(k)).then(pub => pub === publicKeyBase64).catch(() => false);
+      if (await opensWith(newPassword)) {
+        lockSaltRef.current = keys.keyDerivationSalt;
+        await saveToSessionCache(privateKey, publicKeyBase64);
+        return { success: true };
+      }
+      const ours = keys.keyDerivationSalt === lockSaltRef.current || (currentPassword && await opensWith(currentPassword));
+      if (!ours) {
+        // Not necessarily another device: it may be an older passphrase this
+        // device can't check (keys restored from its cache). Say only what is known.
+        throw Object.assign(new Error("Your encryption keys are locked with a password or passphrase this device couldn't check, so they were left as they are and still open with it."), { code: 'LOCK_UNVERIFIED', currentSalt: keys.keyDerivationSalt });
+      }
+      await lockKeys({ privateKey, publicKeyBase64, lockSalt: keys.keyDerivationSalt }, newPassword);
 
       // Update session cache with new encryption
       await saveToSessionCache(privateKey, publicKeyBase64);
@@ -599,7 +802,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       console.error('E2EE re-encryption error:', err);
       throw err;
     }
-  }, [token, privateKey, publicKeyBase64, fetchAPI, saveToSessionCache]);
+  }, [token, privateKey, publicKeyBase64, lockKeys, fetchMyKeys, saveToSessionCache]);
 
   // ============ Wave Key Management ============
 
@@ -1117,7 +1320,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       const me = await getSealIdentity();
       // Keys changed on another device while this page held the old ones
       // (v2.150.1): nothing can be signed for them here, so say so first.
-      const mine = await fetchAPI('/e2ee/keys/me');
+      const mine = await fetchAPI('/e2ee/keys/me', { timeoutMs: recoveryTimeoutMs() });
       if (mine.ok && (await mine.json()).publicKey !== publicKeyBase64) {
         const v = { state: 'outdated' }; setMyIdentity(v); return v;
       }
@@ -1156,6 +1359,49 @@ export function E2EEProvider({ children, token, API_URL }) {
       return null;
     }
   }, [privateKey, publicKeyBase64, getSealIdentity, fetchAPI, loadKeyRecords, applyRecords]);
+
+  /**
+   * Is sign-up's recovery key and fingerprint still owed? Asked of the server
+   * (`enrollmentPending` on /e2ee/keys/me), a few times, each time-limited.
+   * Only an answer moves `enrollment`; no answer is 'unknown', which the gate
+   * never treats as "nothing owed". This server always sends the flag as a
+   * Boolean, and only `false` means nothing is owed. A server from before the
+   * flag sends no such field at all; that, and only that, is read as nothing
+   * owed (it never recorded any). A field that is present but not a Boolean is
+   * no answer (Codex C2).
+   */
+  const enrollmentRunRef = useRef(0);
+  const checkEnrollment = useCallback(async (tries = [0, 1000, 2500]) => {
+    const run = ++enrollmentRunRef.current;
+    setEnrollment(prev => (prev === 'unknown' ? null : prev));
+    for (const ms of tries) {
+      if (ms) await new Promise(r => setTimeout(r, ms));
+      if (run !== enrollmentRunRef.current) return null;
+      try {
+        const res = await fetchAPI('/e2ee/keys/me', { timeoutMs: recoveryTimeoutMs() });
+        if (!res.ok) continue;
+        const body = await res.json();
+        if (!body || typeof body.publicKey !== 'string') continue;
+        if (run !== enrollmentRunRef.current) return null;
+        const olderServer = !Object.prototype.hasOwnProperty.call(body, 'enrollmentPending');
+        if (!olderServer && typeof body.enrollmentPending !== 'boolean') continue;
+        const v = body.enrollmentPending === true ? 'owed' : 'done';
+        setEnrollment(v);
+        return v;
+      } catch { /* time limit, network: try again */ }
+    }
+    if (run === enrollmentRunRef.current) setEnrollment('unknown');
+    return 'unknown';
+  }, [fetchAPI]);
+
+  // After every unlock, before the app opens (the gate waits for it).
+  useEffect(() => {
+    if (privateKey && publicKeyBase64) checkEnrollment();
+    else { enrollmentRunRef.current++; setEnrollment(null); }
+  }, [privateKey, publicKeyBase64]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** The recovery key and fingerprint are stored, shown by a read-back: nothing is owed. */
+  const enrollmentFinished = useCallback(() => { enrollmentRunRef.current++; setEnrollment('done'); }, []);
 
   /**
    * This person's signing key, for signing pings (v2.151.0): only when their
@@ -1375,9 +1621,31 @@ export function E2EEProvider({ children, token, API_URL }) {
         identityProof: await crypto.signIdentityRewrap(identity.privateKey, { userId: me.userId, wrappedIdentity, identitySalt }),
       });
     }
-    await fetchJSON('/e2ee/recovery/regenerate', { method: 'POST', body: JSON.stringify(body) });
-    return { success: true, recoveryKey: recovery.recoveryKey };
+    const answer = await fetchJSON('/e2ee/recovery/regenerate', { method: 'POST', body: JSON.stringify(body) });
+    // `revision` names this key when confirming it (2026-12).
+    return { success: true, recoveryKey: recovery.recoveryKey, revision: answer?.revision || null };
   }, [token, privateKey, fetchAPI, fetchJSON, openIdentity, getSealIdentity]);
+
+  /**
+   * Where a recovery key stands, read from the server, for an answer that
+   * was lost or refused: 'current' (it is the recovery key now), 'waiting'
+   * (still waiting to be confirmed), 'neither' (it was replaced, or never
+   * stored), or 'unknown' (couldn't ask). Never guesses.
+   */
+  const recoveryKeyStanding = useCallback(async (recoveryKey) => {
+    let data;
+    try {
+      const res = await fetchAPI('/e2ee/recovery');
+      if (!res.ok) return 'unknown';
+      data = await res.json();
+    } catch { return 'unknown'; }
+    const opensWrap = (w) => w?.encryptedPrivateKey
+      ? crypto.recoverPrivateKey(recoveryKey, w.encryptedPrivateKey, w.recoverySalt).then(() => true, () => false)
+      : Promise.resolve(false);
+    if (await opensWrap(data)) return 'current';
+    if (await opensWrap(data.pending)) return 'waiting';
+    return 'neither';
+  }, [fetchAPI]);
 
   useEffect(() => {
     if (privateKey && publicKeyBase64) refreshIdentity();
@@ -2081,6 +2349,8 @@ export function E2EEProvider({ children, token, API_URL }) {
   // ============ Clear on Logout ============
   const clearE2EE = useCallback(() => {
     historyAskedRef.current.clear();
+    lockSaltRef.current = null;
+    unsettledLocksRef.current = [];
     setPrivateKey(null);
     setPublicKey(null);
     setPublicKeyBase64(null);
@@ -2105,6 +2375,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     wrapperChecksRef.current.clear();
     signerRef.current = null;
     setMyIdentity(null);
+    setEnrollment(null);
     setKeyChanges([]);
     clearSessionCache();
     sessionRestoreAttempted.current = false;
@@ -2320,8 +2591,12 @@ export function E2EEProvider({ children, token, API_URL }) {
     checkE2EEStatus,
     setupE2EE,
     unlockE2EE,
-    recoverWithPassphrase,
+    openKeys,
+    lockKeys,
+    adoptKeys,
+    isLoginPassword,
     regenerateRecoveryKey,
+    recoveryKeyStanding,
     reencryptWithPassword,
     resetE2EEKeys,
     clearE2EE,
@@ -2345,6 +2620,9 @@ export function E2EEProvider({ children, token, API_URL }) {
     myFingerprint,
     myIdentity,
     refreshIdentity,
+    enrollment,
+    checkEnrollment,
+    enrollmentFinished,
     checkRecoveryKey,
     checkIdentityKey,
     createIdentity,
