@@ -21,11 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - the old lock still standing;
     - locked elsewhere with something else;
     - couldn't confirm.
-    "They still open with what you used a moment ago" is said only when that was read.
+    "They still open with what you used a moment ago" is said only when that was read after the server itself refused the write. After no answer, a 5xx or a page from something in between, the old lock read back proves nothing: the write may still arrive and commit. That is "couldn't confirm".
+  - **Changing your password in Settings** relocks the keys naming the lock it replaces, as recovery does. It replaces only the lock this device opened, or one that opens with the password just replaced. A lock already made with the new password is kept, and one stored meanwhile by another device is left in place, with a message saying so. Before, the relock took the older path, which overwrote whatever lock was stored.
   - **Getting back in with a recovery key that is still waiting** sends the receipt with the revision of the wrap it opened. A renewal made meanwhile is not put in place.
   - **This was written as batch B1 (`21ae8ea`) and not accepted then.** The independent review found the receipt flaw, two locks at once, and the lost-answer claim. The corrections above and the recovery-key receipt answer them.
 
-  **Verified:** `tests/e2ee-account-recovery.test.cjs`, 23 tests, runs the real app gate against a real server through emailed and staff resets.
+  **Verified:** `tests/e2ee-account-recovery.test.cjs`, 28 tests, runs the real app gate against a real server through emailed and staff resets.
+  - A write whose answer is lost and which arrives after the read-back: "couldn't confirm". With the old lock taken as proof again, the screen says the old lock works while the late write replaces it.
+  - A Settings relock racing a lock stored by another device: the request names the lock, the other device's lock stands, and the error says so. With the name removed, it is overwritten.
   - A message from before the reset is read again, and the new password alone opens it on a new device.
   - Wrong input, missing answers and races leave the stored keys exactly as they were.
   - **New tests:**
@@ -48,7 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Recovering with a waiting key** sends the revision of the wrap it opened.
     - **Settings,** when a confirmation is refused or gets no clear answer, asks the server where the key stands before saying anything. It never claims the old key still works without knowing.
     - **A waiting key stored before this** is given a revision the first time it is read.
-  - **Verified:** `tests/recovery-receipt.test.cjs`, 11 tests with real encryption on a disposable server.
+    - **A bot's regenerated key, used for the first time,** is its own receipt: the key itself names the waiting row, which is taken and put in place in one transaction. A key regenerated before this release, with no revision, works too. Before this correction it was refused with 403 while the old key went on working.
+  - **Verified:** `tests/recovery-receipt.test.cjs`, 12 tests with real encryption on a disposable server.
+    - A bot key regenerated before the upgrade, and one after, each work on first use and retire the old key. The previous commit refuses the older one.
     - Two renewals, then confirming the first, by hand and while recovering.
     - Two confirmations at once.
     - A failure injected between the two writes.
@@ -61,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[SECURITY] Sign-up's recovery key can't be skipped by a reload, a second window or a request that never answers (inspection of v2.180.0).** All three were confirmed against v2.180.0.
   - **Owed is recorded by the server.** Sign-up registers its keys with `enrollmentPending: true`, in the same request. The flag (`user_encryption_keys.enrollment_pending`, added at start-up, default 0) clears in the same transaction that stores the fingerprint and its recovery key. `/api/e2ee/status` and `/api/e2ee/keys/me` report it.
     - **After every unlock** the app asks before opening. If owed, it shows a new recovery key (never the unsaved one). With no answer it shows "Couldn't Check Your Recovery Key" and keeps asking; it never opens.
+    - **Only a Boolean is an answer.** A flag that is present but malformed counts as no answer. A server from before the flag sends no such field, and only that is read as nothing owed.
     - **Before,** the only record was the screen's own memory. A reload while the fingerprint couldn't be read opened the app with no recovery key.
     - **Accounts from before** have nothing recorded, so they keep the optional fingerprint prompt.
   - **Starting over after a reset keeps the identity.** Such an account owes no sign-up recovery key: the server records nothing, and the screen says "You already have a fingerprint, from before your encryption keys were replaced. The key shown here was not used". It points to Settings, where the fingerprint is kept with its own recovery key.
@@ -71,7 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Verified:** `tests/e2ee-key-safety.test.cjs`, with the real gate and real encryption under jsdom.
     - A fingerprint made elsewhere after COPY.
     - A reload during an identity outage.
-    - The check itself unanswerable.
+    - The check itself unanswerable, or answered with a malformed flag (`"unknown"`, `"false"`, 0, 1, null, an object or a list). With the Boolean check removed, the malformed case opens the app.
     - A held read after the save.
     - A save whose answer never comes.
     - An account from before.

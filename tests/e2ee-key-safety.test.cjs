@@ -747,6 +747,31 @@ test('when whether it is owed cannot be read, the app does not open; it opens on
   await g.until(SIGNUP, 30000);
 });
 
+// Codex C2: only a Boolean from this server is an answer. A flag that is
+// present but malformed keeps enrollment unconfirmed; it opens once a real
+// answer comes. An older server's answer, without the field, owes nothing.
+test('a malformed enrollment flag never opens the app; a real answer then does', { timeout: 60000 }, async (t) => {
+  for (const bad of ['unknown', 'false', 0, 1, null, {}, []]) {
+    const keys = await existing();
+    let broken = true;
+    const g = await open(t, { keys, pending: PASSWORD, enrollmentPending: true, timeoutMs: 200,
+      fault: (p, n) => (broken && p === '/e2ee/keys/me' && n > 1 ? { status: 200, body: { ...keys, enrollmentPending: bad } } : undefined) });
+    await g.until(/Couldn't Check Your Recovery Key/, 30000);
+    assert.doesNotMatch(g.text(), APP, `opened on enrollmentPending ${JSON.stringify(bad)}`);
+    broken = false;
+    await g.press(/Try Again/);
+    await g.until(SIGNUP, 30000);
+    await g.close();
+  }
+});
+
+test('an older server, which sends no enrollment flag, owes nothing', { timeout: 60000 }, async (t) => {
+  const keys = await existing();
+  const g = await open(t, { keys, pending: PASSWORD, enrollmentPending: true, timeoutMs: 200,
+    fault: (p, n) => (p === '/e2ee/keys/me' && n > 1 ? { status: 200, body: { ...keys } } : undefined) });
+  await g.until(APP, 30000);
+});
+
 test('sign-up: a read held after the save ends in "couldn\'t confirm"; TRY AGAIN reads first and writes nothing twice', { timeout: 60000 }, async (t) => {
   let committed = false; let holding = true; let heldReads = 0;
   const g = await open(t, { pending: PASSWORD, timeoutMs: 1500, fault: (p, n, m) => {

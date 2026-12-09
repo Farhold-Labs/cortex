@@ -309,19 +309,27 @@ test('a server that doesn\'t answer at any step costs nothing, and isn\'t called
     await b.until(/couldn't be fetched just now/);
     await b.press(/^Back$/); broken = '/e2ee/recovery'; await b.press(/Use My Recovery Key/); await b.type(p.recoveryKey); await b.submit();
     await b.until(/recovery information couldn't be fetched/);
-    // Open, but the lock can't be stored: in anyway, with the old lock standing.
+    // Open, but the lock gets no answer: that is "couldn't confirm", never
+    // "the old one still works", since the write may still arrive (Codex B1).
     broken = '/e2ee/keys/update'; await b.submit();
-    await b.until(/couldn't be locked with your current password/);
+    await b.until(/Couldn't confirm whether they were locked/);
+    assert.doesNotMatch(b.body(), /still open with what you used/);
     untouched(s, p);
     await b.press(/Continue Anyway/); await b.until(APP);
     assert.equal(await readsHistory(b, p), MESSAGE);
     untouched(s, p);
     await b.close();
   }
+  // The server's own refusal: then, and only then, the old lock is said to stand.
+  const refused = await browser(t, s, p.handle, NEW, { fault: (q) => (q === '/e2ee/keys/update' ? { status: 400, body: { error: 'Invalid key data' } } : undefined) });
+  await refused.until(CHOOSE); await refused.press(/Use My Previous Password/); await refused.type(OLD); await refused.submit();
+  await refused.until(/couldn't be locked with your current password/);
+  untouched(s, p);
+  await refused.close();
   // Asked again at the next sign-in, and trying again stores it.
   let broken = '/e2ee/keys/update';
   const b = await browser(t, s, p.handle, NEW, { fault: (q) => (q === broken ? { status: 503 } : undefined) });
-  await b.until(CHOOSE); await b.press(/Use My Previous Password/); await b.type(OLD); await b.submit(); await b.until(/couldn't be locked/);
+  await b.until(CHOOSE); await b.press(/Use My Previous Password/); await b.type(OLD); await b.submit(); await b.until(/Couldn't confirm whether they were locked/);
   broken = null; await b.press(/Try Again/); await b.until(APP);
   await provenBack(t, s, p, b);
 });
@@ -597,6 +605,90 @@ test('a lost answer that cannot be read back is "couldn\'t confirm", never "the 
   await b.until(CHOOSE); await b.press(/Use My Previous Password/); await b.type(OLD); await b.submit();
   await b.until(/Couldn't confirm whether they were locked/);
   assert.doesNotMatch(b.body(), /still open with what you used/);
+});
+
+// Codex B1: the write gets no answer, the read-back still sees the old lock,
+// and then the write arrives. Saying the old lock still works would be false.
+async function lateWrite(t, patch = null) {
+  const s = await startServer(t); const p = await longStanding(t, s, { identity: false });
+  await s.emailedReset(p.id);
+  let arrived = null;
+  const b = await browser(t, s, p.handle, NEW, { patch, fault: async (q, n, opts) => {
+    if (q === '/e2ee/keys/update' && n === 1) {
+      arrived = sleep(1500).then(() => fetch(`${s.base}/api/e2ee/keys/update`, { method: 'POST', headers: { ...opts.headers }, body: opts.body }));
+      return 'network';
+    }
+  } });
+  await b.until(CHOOSE); await b.press(/Use My Previous Password/); await b.type(OLD); await b.submit();
+  await b.until(/Couldn't confirm whether they were locked|still open with what you used/);
+  const said = b.body();
+  assert.ok(arrived, 'the write was sent');
+  assert.equal((await arrived).status, 200, 'the late write committed');
+  const row = s.keyRow(p.id);
+  assert.equal(await p.c.publicKeyOf(await p.c.unlockPrivateKey(NEW, row.encrypted_private_key, row.key_derivation_salt)), p.publicKey, 'now locked with the new password');
+  return said;
+}
+
+test('a write with no answer that arrives after the read-back is "couldn\'t confirm", never "the old one still works"', T, async (t) => {
+  const said = await lateWrite(t);
+  assert.match(said, /Couldn't confirm whether they were locked/);
+  assert.doesNotMatch(said, /still open with what you used/);
+});
+
+test('counterfactual: reading the old lock back as proof, the screen says the old lock works while the late write replaces it', T, async (t) => {
+  const said = await lateWrite(t, { name: 'old lock as proof', file: /e2ee-context\.jsx$/, apply: (src) => swap(src,
+    "      if (!refused) throw fail('LOCK_UNCONFIRMED', \"Couldn't confirm whether your keys were locked with it: the request may still be on its way. Try again.\");\n", '', 'old lock as proof') });
+  assert.match(said, /still open with what you used/, 'the bug did not reappear');
+});
+
+// Codex B2: the relock after a password change in Settings names the lock it
+// replaces, so a lock stored meanwhile by recovery on another device stands.
+async function settingsRelock(t, patch = null) {
+  const s = await startServer(t); const p = await longStanding(t, s, { identity: false });
+  const other = await p.c.reencryptPrivateKey(p.keyPair.privateKey, 'recovered elsewhere');
+  let sent = null;
+  const b = await browser(t, s, p.handle, OLD, { patch, fault: async (q, n, opts) => {
+    // Recovery on another device stores its lock just as this one relocks.
+    if (q === '/e2ee/keys/update' && n === 1) {
+      sent = JSON.parse(opts.body);
+      s.sql('UPDATE user_encryption_keys SET encrypted_private_key = ?, key_derivation_salt = ? WHERE user_id = ?', other.encryptedPrivateKey, other.salt, p.id);
+    }
+  } });
+  await b.until(APP);
+  const S0 = s.keyRow(p.id).key_derivation_salt;
+  assert.equal((await s.api('POST', '/profile/password', b.me.token, { currentPassword: OLD, newPassword: NEW })).status, 200);
+  let err = null;
+  await b.act(async () => { await b.e2ee().reencryptWithPassword(NEW, { currentPassword: OLD }).catch(e => { err = e; }); });
+  return { s, p, b, other, sent, S0, err };
+}
+
+test('Settings relocks naming the lock it replaces; a lock stored meanwhile elsewhere stands', T, async (t) => {
+  const { s, p, other, sent, S0, err } = await settingsRelock(t);
+  assert.equal(sent?.expectedSalt, S0, 'the relock named the lock it opened');
+  assert.equal(err?.code, 'LOCK_CHANGED');
+  assert.equal(s.keyRow(p.id).key_derivation_salt, other.salt, 'the other device\'s lock was replaced');
+});
+
+test('Settings relock without a race stores the lock, and a lock already made with the new password is kept', T, async (t) => {
+  const s = await startServer(t); const p = await longStanding(t, s, { identity: false });
+  const b = await browser(t, s, p.handle, OLD);
+  await b.until(APP);
+  assert.equal((await s.api('POST', '/profile/password', b.me.token, { currentPassword: OLD, newPassword: NEW })).status, 200);
+  await b.act(() => b.e2ee().reencryptWithPassword(NEW, { currentPassword: OLD }));
+  const row = s.keyRow(p.id);
+  assert.equal(await p.c.publicKeyOf(await p.c.unlockPrivateKey(NEW, row.encrypted_private_key, row.key_derivation_salt)), p.publicKey);
+  // Again: already locked with it, so nothing is written.
+  const writes = b.calls.filter(c => c.startsWith('/e2ee/keys/update')).length;
+  await b.act(() => b.e2ee().reencryptWithPassword(NEW, { currentPassword: OLD }));
+  assert.equal(b.calls.filter(c => c.startsWith('/e2ee/keys/update')).length, writes);
+  assert.deepEqual(s.keyRow(p.id), row);
+});
+
+test('counterfactual: a Settings relock without the lock it replaces overwrites the lock stored meanwhile', T, async (t) => {
+  const { s, p, other, sent } = await settingsRelock(t, { name: 'relock unnamed', file: /e2ee-context\.jsx$/, apply: (src) => swap(src,
+    'await lockKeys({ privateKey, publicKeyBase64, lockSalt: keys.keyDerivationSalt }, newPassword);', 'await lockKeys({ privateKey, publicKeyBase64 }, newPassword);', 'relock unnamed') });
+  assert.equal(sent?.expectedSalt, undefined);
+  assert.notEqual(s.keyRow(p.id).key_derivation_salt, other.salt, 'the bug did not reappear');
 });
 
 test('recovery acts on the signed-in account only: another account\'s key opens nothing, and naming another account changes nothing', T, async (t) => {

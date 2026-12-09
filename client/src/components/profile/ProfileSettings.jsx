@@ -618,11 +618,14 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
       // Re-encrypt E2EE private key with new password
       if (e2ee.isUnlocked && e2ee.reencryptWithPassword) {
         try {
-          await e2ee.reencryptWithPassword(newPassword);
+          await e2ee.reencryptWithPassword(newPassword, { currentPassword });
           showToast('Password and encryption keys updated', 'success');
         } catch (e2eeErr) {
           console.error('E2EE re-encryption failed:', e2eeErr);
-          showToast('Password changed, but encryption update failed. You may need to use your recovery key on next login.', 'error');
+          // Locked elsewhere meanwhile, or no clear answer: say what is known.
+          showToast(e2eeErr?.code === 'LOCK_CHANGED' || e2eeErr?.code === 'LOCK_UNCONFIRMED' || e2eeErr?.code === 'KEYS_CHANGED'
+            ? `Password changed. ${e2eeErr.message}`
+            : 'Password changed, but encryption update failed. You may need to use your recovery key on next login.', 'error');
         }
       } else if (e2ee.isE2EEEnabled) {
         // E2EE is enabled but not unlocked - warn user
