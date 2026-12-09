@@ -22,13 +22,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - It is sent only after the change committed, so nothing is sent for a change that failed or was refused.
     - A failure to send doesn't undo the change.
     - It carries no password, token or link. It tells you to open Cortex yourself if it wasn't you.
+    - Its log lines name the account and a fixed reason, never the address or the mail server's own reply, which can quote it.
   - **Links in reset and new-device emails** use the server's configured address. The request's `Origin` is used only when it is in `ALLOWED_ORIGINS`.
+    - **A server with no address configured** (`CLIENT_URL`, `ALLOWED_ORIGINS` or `FEDERATION_NODE_NAME`) used to mail a reset link to `http://localhost:3000`. It now makes no link, sends nothing, logs why, and answers as always.
   - **Verified:** `tests/password-change-revocation.test.cjs`, 13 tests on a disposable server.
     - A failure injected at each statement of both transactions.
     - Races held open at the hash: Force Logout, a ban, a staff reset, two changes, a change and a reset, and one link twice.
     - Another device's access token, pending swap, refresh token, socket and MFA step all refused.
     - This device continues through its next refresh.
     - The same file against the previous server fails 12 of 13.
+    - Through the real mail service with a synthetic transport, the notice's log lines carry no address, sent or failed.
+    - Counterfactuals: the reset route falling back like other email links mails a localhost link, and the notice without its label logs the address.
 
 ## [2.180.0] - unreleased
 

@@ -75,10 +75,22 @@ const APPENDED = `
   }
 })();
 // Mail is written to a file (D1 tests); with a 'mailfail' file present, sending throws.
+// With TEST_REAL_MAILER the real sendEmail runs over a synthetic transport,
+// whose failure quotes the recipient the way real transports do.
 ;(() => {
   const dir = process.env.TEST_FAULT_DIR;
   const mail = getEmailService();
   mail.configured = true;
+  if (process.env.TEST_REAL_MAILER) {
+    mail.transporter = {
+      sendMail: async ({ to, subject, html, text }) => {
+        if (fs.existsSync(path.join(dir, 'mailfail'))) { const e = new Error('550 mailbox unavailable: <' + to + '>'); e.responseCode = 550; throw e; }
+        fs.appendFileSync(path.join(dir, 'outbox'), JSON.stringify({ to, subject, html, text }) + '\\n');
+        return { messageId: '<synthetic@example.test>' };
+      },
+    };
+    return;
+  }
   mail.transporter = mail.transporter || {}; // never used: sendEmail is replaced
   mail.sendEmail = async ({ to, subject, html, text }) => {
     if (fs.existsSync(path.join(dir, 'mailfail'))) throw new Error('injected mail failure');
@@ -95,7 +107,15 @@ server.on('listening', () => console.log('PW_PORT=' + server.address().port));
 
 const PEOPLE = { admin: 'admin', user: 'user', user2: 'user' };
 
-async function startServer(t, strip = []) {
+// Strips from the copy of server.js, for counterfactuals.
+const SERVER_STRIP = {
+  // A2: the notice sent without its operation label takes the older log lines.
+  'notice-label': { file: 'email-service.js', fn: (s) => swap(s, ", logAs: 'password-changed notice' }", ' }', 'notice-label') },
+  // A1: the reset route falls back as other email links do (to localhost).
+  'reset-origin': { file: 'server.js', fn: (s) => swap(s, 'const linkOrigin = trustedLinkOrigin(req);', 'const linkOrigin = emailLinkOrigin(req);', 'reset-origin') },
+};
+
+async function startServer(t, strip = [], { env = {} } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-pw-'));
   let child = null;
   t.after(() => { if (child && child.exitCode === null) child.kill('SIGKILL'); fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 }); });
@@ -107,7 +127,12 @@ async function startServer(t, strip = []) {
   const faults = path.join(temp, 'faults');
   fs.mkdirSync(faults);
   let dbSrc = fs.readFileSync(path.join(dir, 'database-sqlite.js'), 'utf8');
-  for (const n of strip) { assert.ok(DB_STRIP[n], n); dbSrc = DB_STRIP[n](dbSrc); }
+  for (const n of strip) {
+    assert.ok(DB_STRIP[n] || SERVER_STRIP[n], n);
+    if (DB_STRIP[n]) { dbSrc = DB_STRIP[n](dbSrc); continue; }
+    const f = path.join(dir, SERVER_STRIP[n].file);
+    fs.writeFileSync(f, SERVER_STRIP[n].fn(fs.readFileSync(f, 'utf8')));
+  }
   fs.writeFileSync(path.join(dir, 'database-sqlite.js'), dbSrc);
   fs.appendFileSync(path.join(dir, 'server.js'), APPENDED);
 
@@ -127,6 +152,7 @@ async function startServer(t, strip = []) {
       JWT_SECRET: 'test-secret-for-passwords-000000000000', TEST_FAULT_DIR: faults, SOCKET_REVALIDATE_MS: '600000',
       RATE_LIMIT_API_MAX: '100000', RATE_LIMIT_LOGIN_MAX: '10000', RATE_LIMIT_REGISTER_MAX: '10000',
       ALLOWED_ORIGINS: 'http://first.example,http://second.example',
+      ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -139,10 +165,10 @@ async function startServer(t, strip = []) {
   }
   const port = output.match(/PW_PORT=(\d+)/)[1];
   const linkOrigins = JSON.parse(output.match(/LINK_ORIGINS=(.*)/)?.[1] || 'null');
-  const api = async (method, p, { token, body, stepUp } = {}) => {
+  const api = async (method, p, { token, body, stepUp, origin } = {}) => {
     const res = await fetch(`http://127.0.0.1:${port}${p}`, {
       method,
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(stepUp ? { 'X-Step-Up-Token': stepUp } : {}) },
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(stepUp ? { 'X-Step-Up-Token': stepUp } : {}), ...(origin ? { Origin: origin } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(30000),
     });
@@ -189,7 +215,8 @@ async function startServer(t, strip = []) {
   ]);
   const outbox = () => { const f = path.join(faults, 'outbox'); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []; };
   const notices = async (to) => { await new Promise(r => setTimeout(r, 300)); return outbox().filter(m => m.subject === 'Your password was changed' && (!to || m.to === to)); };
-  return { api, signIn, login, sql, fault, reached, connect, link, withMfa, snapshot, linkOrigins, outbox, notices };
+  const log = () => output;
+  return { api, signIn, login, sql, fault, reached, connect, link, withMfa, snapshot, linkOrigins, outbox, notices, log };
 }
 
 const change = (s, d, currentPassword = PASSWORD, newPassword = NEW) => s.api('POST', '/api/profile/password', { token: d.token, body: { currentPassword, newPassword } });
@@ -461,8 +488,39 @@ test('an emailed link points only at a configured site, never at the request\'s 
   assert.deepEqual(s.linkOrigins, { foreign: 'http://first.example', missing: 'http://first.example', allowed: 'http://second.example' });
   const src = fs.readFileSync(path.join(serverSrc, 'server.js'), 'utf8');
   const forgot = src.slice(src.indexOf("app.post('/api/auth/forgot-password'"), src.indexOf("app.get('/api/auth/reset-password/:token'"));
-  assert.match(forgot, /emailLinkOrigin\(req\)/);
+  assert.match(forgot, /trustedLinkOrigin\(req\)/);
   assert.doesNotMatch(forgot, /headers\.origin/);
+});
+
+// Codex A1: with no site configured there is no usable link, so none is made or sent.
+const forgot = (s, origin) => s.api('POST', '/api/auth/forgot-password', { body: { email: 'user@example.test' }, origin });
+const noSite = { ALLOWED_ORIGINS: '', CLIENT_URL: '', FEDERATION_NODE_NAME: '' };
+
+test('a reset with no configured site makes no link, sends nothing, answers as always and logs why', T, async (t) => {
+  const s = await startServer(t, [], { env: noSite });
+  const r = await forgot(s, 'https://evil.example');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.success, true);
+  assert.equal(s.sql('SELECT COUNT(*) AS n FROM password_reset_tokens')[0].n, 0, 'a link was made');
+  assert.equal(s.outbox().length, 0, 'an email was sent');
+  assert.match(s.log(), /Password reset not sent: no site configured for email links/);
+  // Unchanged when a site is configured: the link points at it, not at the request.
+  const c = await startServer(t, [], { env: { ALLOWED_ORIGINS: '', FEDERATION_NODE_NAME: '', CLIENT_URL: 'https://app.example/' } });
+  assert.equal((await forgot(c, 'https://evil.example')).status, 200);
+  const sent = c.outbox();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].html, /https:\/\/app\.example\/reset-password\?token=[0-9a-f]{128}/);
+  assert.doesNotMatch(sent[0].html, /evil\.example|localhost/);
+  assert.equal(c.sql('SELECT COUNT(*) AS n FROM password_reset_tokens')[0].n, 1);
+});
+
+test('counterfactual: falling back like other email links mails a localhost reset link', T, async (t) => {
+  const s = await startServer(t, ['reset-origin'], { env: noSite });
+  assert.equal((await forgot(s, 'https://evil.example')).status, 200);
+  const sent = s.outbox();
+  assert.equal(sent.length, 1, 'the bug did not reappear');
+  assert.match(sent[0].html, /http:\/\/localhost:3000\/reset-password\?token=/);
+  assert.equal(s.sql('SELECT COUNT(*) AS n FROM password_reset_tokens')[0].n, 1);
 });
 
 test('nothing secret reaches the log or the answer', T, async (t) => {
@@ -524,4 +582,40 @@ test('D1: no notice for a change that failed or was refused; a failure to send l
   s.fault('mailfail', false);
   assert.equal((await s.signIn('user', NEW)).status, 200);
   assert.equal((await s.signIn('user')).status, 401);
+});
+
+// Codex A2: through the real mail service, the notice's log lines name the
+// operation and account, never the address or the transport's own words.
+test('D1: the real mailer logs a notice without the address, sent or failed', T, async (t) => {
+  const s = await startServer(t, [], { env: { TEST_REAL_MAILER: '1' } });
+  const me = await s.login('user');
+  // Signing in sends its own (older) new-device mail; read only what follows.
+  await new Promise(ok => setTimeout(ok, 300));
+  const from = s.log().length;
+  assert.equal((await change(s, me)).status, 200);
+  assert.equal((await s.notices('user@example.test')).length, 1, 'the real mailer did not send');
+  s.fault('mailfail');
+  assert.equal((await change(s, me, NEW, NEWER)).status, 200, 'a failure to send undid the change');
+  await new Promise(ok => setTimeout(ok, 300));
+  s.fault('mailfail', false);
+  const log = s.log().slice(from);
+  assert.match(log, /Email sent \(password-changed notice\)/);
+  assert.match(log, /Failed to send email \(password-changed notice\): send_failed/);
+  assert.match(log, /Password-changed notice not sent \(changed\) for user user: send_failed/);
+  assert.equal(log.includes('user@example.test'), false, 'the address reached the log: ' + log.split('\n').filter(l => l.includes('user@example.test')).join(' / '));
+  assert.doesNotMatch(log, /550 mailbox unavailable/, 'the transport text reached the log');
+  assert.equal((await s.signIn('user', NEWER)).status, 200);
+});
+
+test('counterfactual: without the operation label the real mailer logs the address and the transport text', T, async (t) => {
+  const s = await startServer(t, ['notice-label'], { env: { TEST_REAL_MAILER: '1' } });
+  const me = await s.login('user');
+  await new Promise(ok => setTimeout(ok, 300));
+  const from = s.log().length;
+  s.fault('mailfail');
+  assert.equal((await change(s, me)).status, 200);
+  await new Promise(ok => setTimeout(ok, 300));
+  const log = s.log().slice(from);
+  assert.ok(log.includes('user@example.test'), 'the bug did not reappear');
+  assert.match(log, /550 mailbox unavailable/);
 });
