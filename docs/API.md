@@ -86,7 +86,7 @@ Authorization: Bearer <your-jwt-token>
   - `200 { success: true, revoked: true, outcome: "revoked", sessions, refreshTokens }`.
   - `503 { success: false, revoked: false, code: "FORCE_LOGOUT_INCOMPLETE" }`: nothing changed; nothing was disconnected; retry.
   - With session tracking off (development only): `200 { success: false, revoked: false, outcome: "unsupported" }`, refresh tokens revoked and sockets closed, access tokens valid until they expire.
-- **Staff password reset and MFA removal (moderator and above):** `POST /api/admin/users/:id/reset-password` and `POST /api/admin/users/:id/disable-mfa` work only on someone of lower rank (`403` otherwise), as the actions above and below do. An administrator who can't sign in uses the emailed reset, or another administrator lowers their role first.
+- **Staff password reset and MFA removal (moderator and above):** `POST /api/admin/users/:id/reset-password` and `POST /api/admin/users/:id/disable-mfa` work only on someone of lower rank (`403` otherwise), as the actions above and below do. Both need step-up (`X-Step-Up-Token`; `401 STEP_UP_REQUIRED` without it), as a role change does. An administrator who can't sign in uses the emailed reset, or another administrator lowers their role first.
   - A password reset ends every login the person has, unfinished sign-ins and reset links included, in one transaction with the new password, then closes their sockets. `200 { success: true, revoked, sessions, refreshTokens, temporaryPassword?, emailSent, message }`.
   - `503 { success: false, revoked: false, code: "PASSWORD_RESET_INCOMPLETE" }`: nothing was changed; retry.
   - Removing MFA does not end logins: they were made with the second factor.
@@ -382,6 +382,10 @@ token that did not work).
 | Calendar feed link | `POST /api/user/calendar-feed/regenerate` (`oldLinkActive`) | the new link is first fetched, or `POST /api/user/calendar-feed/confirm` |
 | Guest cancel link | sent with each event reminder | never: every link a guest was sent works until the RSVP goes |
 | Session (`/api/auth/renew`, `/api/auth/refresh`) | — | the new token is first used |
+
+#### GET /api/auth/session-check
+
+Whether this sign-in still stands, by the same checks as every authenticated request (2026-12). `200 { ok: true }`; `401 SESSION_REVOKED` / `SESSION_EXPIRED` when it was ended; `401 SESSION_ENDED` (with `ended`: `revoked`, `expired` or `not_found`) when this access token's session row has ended, which ends a login with no refresh token and is confirmed with one refresh otherwise; `401 TOKEN_EXPIRED` when only the access token is old; `403` when the account was moderated; `503` when it can't be told. The app asks when a socket says the session ended, and on screens without a socket.
 
 #### POST /api/auth/refresh
 
