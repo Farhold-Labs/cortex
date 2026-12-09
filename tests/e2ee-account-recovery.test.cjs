@@ -683,9 +683,59 @@ test('a refused retry does not settle an earlier write still on its way; trying 
 });
 
 test('counterfactual: taking the retry\'s refusal as settling everything, the screen says the old lock works while the first write replaces it', T, async (t) => {
-  const { said } = await refusedRetry(t, { name: 'refusal settles all', file: /e2ee-context\.jsx$/, apply: (src) => swap(src,
-    'if (!refused || unsettled.some(w => w.expectedSalt === opened.lockSalt || !w.expectedSalt)) throw fail(', 'if (!refused) throw fail(', 'refusal settles all') });
+  // Both guards go: the refusal check here, and the round-3 one, which also catches it.
+  const { said } = await refusedRetry(t, { name: 'refusal settles all', file: /e2ee-context\.jsx$/, apply: (src) => swap(swap(src,
+    'if (!refused || unsettled.some(w => w.expectedSalt === opened.lockSalt || !w.expectedSalt)) throw fail(', 'if (!refused) throw fail(', 'refusal settles all'),
+    'if (unsettled.some(w => w.salt !== salt && (!w.expectedSalt || w.expectedSalt === now.keyDerivationSalt))) {', 'if (false) {', 'read-back is success') });
   assert.match(said, /still open with what you used/, 'the bug did not reappear');
+});
+
+// Codex B1, round 3: someone from another server chooses a passphrase, gets
+// no answer, and on retrying chooses another, which is refused. The lock read
+// back opens with the second one, but the first write can still replace it.
+async function changedPassphraseRetry(t, patch = null) {
+  const s = await startServer(t); const p = await longStanding(t, s, { identity: false });
+  let release; const held = new Promise(r => { release = r; });
+  let first = null;
+  const b = await browser(t, s, p.handle, OLD, { reload: true, patch, user: { isCrossPort: true, homeNode: 'their.node' }, fault: (q, n, opts) => {
+    if (q !== '/e2ee/keys/update') return undefined;
+    if (n === 1) { first = held.then(() => fetch(`${s.base}/api/e2ee/keys/update`, { method: 'POST', headers: { ...opts.headers }, body: opts.body })); return 'network'; }
+    if (n === 2) return { status: 400, body: { error: 'Invalid key data' } };
+    return undefined;
+  } });
+  await b.until(UNLOCK); await b.press(/Can't unlock\?/); await b.press(/Use My Recovery Key/);
+  await b.type(p.recoveryKey); await b.submit(); await b.until(/Choose a new passphrase/);
+  await b.type(NEW, 0); await b.type(NEW, 1); await b.submit();
+  await b.until(/Couldn't confirm whether they were locked/);
+  await b.press(/^Try Again$/); await b.until(/Choose a new passphrase/);
+  // The lock stored now (OLD's) opens with what is chosen this time.
+  await b.type(OLD, 0); await b.type(OLD, 1); await b.submit();
+  await b.until(/THE APP|Couldn't confirm whether they were locked/);
+  assert.ok(b.calls.includes('/e2ee/keys/update 400*'), 'the retry was refused');
+  const said = b.body();
+  release();
+  assert.equal((await first).status, 200, 'the first write committed after the retry');
+  const row = s.keyRow(p.id);
+  assert.equal(await p.c.publicKeyOf(await p.c.unlockPrivateKey(NEW, row.encrypted_private_key, row.key_derivation_salt)), p.publicKey, 'the first passphrase opens the stored lock');
+  await assert.rejects(p.c.unlockPrivateKey(OLD, row.encrypted_private_key, row.key_derivation_salt));
+  return { b, said };
+}
+
+test('a retry with another passphrase is not a success while the first write can still replace the lock; then it says which lock stands', T, async (t) => {
+  const { b, said } = await changedPassphraseRetry(t);
+  assert.doesNotMatch(said, APP, 'went in on a lock the first write then replaced');
+  assert.match(said, /Couldn't confirm whether they were locked/);
+  // Once the first write has landed, trying again with the second passphrase says the earlier one stands.
+  await b.press(/^Try Again$/); await b.until(/Choose a new passphrase/);
+  await b.type(OLD, 0); await b.type(OLD, 1); await b.submit();
+  await b.until(/locked with what you entered on an earlier try here/);
+  assert.doesNotMatch(b.body(), /another device/);
+});
+
+test('counterfactual: taking a lock that opens with this passphrase as success, it goes in while the first write replaces the lock', T, async (t) => {
+  const { said } = await changedPassphraseRetry(t, { name: 'read-back is success', file: /e2ee-context\.jsx$/, apply: (src) => swap(src,
+    'if (unsettled.some(w => w.salt !== salt && (!w.expectedSalt || w.expectedSalt === now.keyDerivationSalt))) {', 'if (false) {', 'read-back is success') });
+  assert.match(said, APP, 'the bug did not reappear');
 });
 
 // Codex B2: the relock after a password change in Settings names the lock it

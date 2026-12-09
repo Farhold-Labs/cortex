@@ -653,12 +653,20 @@ export function E2EEProvider({ children, token, API_URL }) {
    * commit, a later refusal is still "couldn't confirm". One is settled when
    * the stored lock is no longer the one it names (then it can't commit) or
    * is its own (it did).
+   *
+   * Nor is a lock read back a success while a write still on its way can
+   * replace it (Codex B1, round 3): a retry with another passphrase opens the
+   * lock it read, and an earlier write naming that lock then lands. Every
+   * conclusion waits until no such write is left. A lock that turns out to be
+   * an earlier try's from here is said as such (LOCK_EARLIER_TRY).
    */
   const lockKeys = useCallback(async (opened, password) => {
     const unsettled = unsettledLocksRef.current;
+    let landedEarlier = false; // the stored lock is an earlier unanswered try's from here
     const settleAgainst = (storedSalt) => {
       for (let i = unsettled.length - 1; i >= 0; i--) {
         const w = unsettled[i];
+        if (w.salt === storedSalt && w.salt !== salt) landedEarlier = true;
         if (w.salt === storedSalt || (w.expectedSalt && w.expectedSalt !== storedSalt)) unsettled.splice(i, 1);
       }
     };
@@ -694,6 +702,12 @@ export function E2EEProvider({ children, token, API_URL }) {
     }
     if (now.publicKey !== opened.publicKeyBase64) throw fail('KEYS_CHANGED', 'Your encryption keys were changed on another device. Nothing was stored; reload the app.');
     settleAgainst(now.keyDerivationSalt);
+    // An earlier write from here, still on its way, that can replace what was
+    // just read: nothing read now is an outcome yet. (This request's own write
+    // locks with this same password, so it can't turn a yes into a no.)
+    if (unsettled.some(w => w.salt !== salt && (!w.expectedSalt || w.expectedSalt === now.keyDerivationSalt))) {
+      throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it: an earlier try may still be on its way. Try again.");
+    }
     if (now.keyDerivationSalt === salt) { lockSaltRef.current = salt; return; } // ours, its answer lost
     // Locked meanwhile, perhaps on another device, with this same password.
     const opensWithThis = await crypto.unlockPrivateKey(password, now.encryptedPrivateKey, now.keyDerivationSalt)
@@ -707,6 +721,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     // Without a named lock the write could replace any lock, so a different one
     // read back proves nothing either.
     if (!opened.lockSalt && !refused) throw fail('LOCK_UNCONFIRMED', "Couldn't confirm whether your keys were locked with it. Try again.");
+    if (landedEarlier) throw fail('LOCK_EARLIER_TRY', 'Your encryption keys were locked with what you entered on an earlier try here, not with this.', { currentSalt: now.keyDerivationSalt });
     throw fail('LOCK_CHANGED', 'Your encryption keys were locked again on another device meanwhile, with a different password or passphrase. Nothing was stored here.', { currentSalt: now.keyDerivationSalt });
   }, [fetchAPI]);
 

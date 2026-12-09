@@ -623,7 +623,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
         } catch (e2eeErr) {
           console.error('E2EE re-encryption failed:', e2eeErr);
           // Locked elsewhere meanwhile, or no clear answer: say what is known.
-          showToast(e2eeErr?.code === 'LOCK_CHANGED' || e2eeErr?.code === 'LOCK_UNVERIFIED' || e2eeErr?.code === 'LOCK_UNCONFIRMED' || e2eeErr?.code === 'KEYS_CHANGED'
+          showToast(e2eeErr?.code === 'LOCK_CHANGED' || e2eeErr?.code === 'LOCK_EARLIER_TRY' || e2eeErr?.code === 'LOCK_UNVERIFIED' || e2eeErr?.code === 'LOCK_UNCONFIRMED' || e2eeErr?.code === 'KEYS_CHANGED'
             ? `Password changed. ${e2eeErr.message}`
             : 'Password changed, but encryption update failed. You may need to use your recovery key on next login.', 'error');
         }
