@@ -7,70 +7,7 @@ import { LoadingSpinner } from '../components/ui/SimpleComponents.jsx';
 import SessionExpiryModal from '../components/session/SessionExpiryModal.jsx';
 import MainApp from './MainApp.jsx';
 import { IdentityPrompt, SignupRecoveryKey } from '../components/ui/KeyFingerprint.jsx';
-
-// Shown when auto-unlock fails because login password ≠ E2EE passphrase.
-// Gives the user a clear exit: reset their keys (wiped server-side, re-setup on
-// next login) or log out to try the forgot-password flow.
-function E2EEMismatchScreen({ onReset, onLogout }) {
-  const [confirming, setConfirming] = useState(false);
-  const [isResetting, setIsResetting] = useState(false);
-  const [resetError, setResetError] = useState(null);
-
-  const handleConfirmReset = async () => {
-    setIsResetting(true);
-    setResetError(null);
-    try {
-      await onReset();
-    } catch (err) {
-      setResetError(err.message || 'Reset failed. Please try again.');
-      setIsResetting(false);
-    }
-  };
-
-  const overlayStyle = { position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.85)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px', zIndex: 10000 };
-  const cardStyle = { backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--border-primary)', borderRadius: '8px', padding: '24px', maxWidth: '400px', width: '100%', boxShadow: '0 0 30px var(--glow-green)' };
-  const primaryBtn = { width: '100%', padding: '12px', backgroundColor: 'var(--accent-orange)', border: 'none', borderRadius: '4px', color: 'var(--bg-base)', fontFamily: 'inherit', fontSize: '14px', fontWeight: 'bold', cursor: 'pointer', marginBottom: '10px' };
-  const secondaryBtn = { width: '100%', padding: '12px', backgroundColor: 'transparent', border: '1px solid var(--border-secondary)', borderRadius: '4px', color: 'var(--text-secondary)', fontFamily: 'inherit', fontSize: '14px', cursor: 'pointer' };
-
-  return (
-    <div style={overlayStyle}>
-      <div style={cardStyle}>
-        <h2 style={{ color: 'var(--accent-orange)', marginBottom: '8px', fontSize: '20px' }}>Encryption Locked</h2>
-        <p style={{ color: 'var(--text-secondary)', marginBottom: '20px', fontSize: '14px' }}>
-          Your encryption keys couldn't be unlocked with your current password. This can happen after a password reset.
-        </p>
-
-        {!confirming ? (
-          <>
-            <button onClick={() => setConfirming(true)} style={primaryBtn}>
-              Reset Encryption Keys
-            </button>
-            <button onClick={onLogout} style={secondaryBtn}>
-              Log Out
-            </button>
-          </>
-        ) : (
-          <>
-            <div style={{ backgroundColor: 'var(--overlay-amber)', padding: '12px', borderRadius: '4px', marginBottom: '16px', border: '1px solid var(--accent-amber)' }}>
-              <p style={{ color: 'var(--accent-amber)', fontSize: '13px', margin: 0 }}>
-                Some content may be temporarily unreadable.
-              </p>
-            </div>
-            {resetError && (
-              <p style={{ color: 'var(--accent-orange)', fontSize: '12px', marginBottom: '8px' }}>{resetError}</p>
-            )}
-            <button onClick={handleConfirmReset} disabled={isResetting} style={primaryBtn}>
-              {isResetting ? 'Resetting...' : 'Confirm Reset'}
-            </button>
-            <button onClick={() => setConfirming(false)} disabled={isResetting} style={secondaryBtn}>
-              Cancel
-            </button>
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
+import E2EERecoveryScreen from './E2EERecoveryScreen.jsx';
 
 // The server couldn't be asked whether this person has encryption keys
 // (CORTEX-SEC-012). That is never taken as "no": it asks again by itself, and
@@ -102,6 +39,30 @@ function E2EEStatusProblem({ problem, onRetry, onOpenLocked, onLogout }) {
   );
 }
 
+// Sign-up's recovery key couldn't be checked (2026-12). Nothing is assumed:
+// the app opens only once the server says whether it is still owed.
+function EnrollmentCheckProblem({ onRetry, onLogout }) {
+  const tries = useRef(0);
+  useEffect(() => {
+    const timer = setTimeout(onRetry, RETRY_MS[Math.min(tries.current++, RETRY_MS.length - 1)]);
+    window.addEventListener('online', onRetry);
+    return () => { clearTimeout(timer); window.removeEventListener('online', onRetry); };
+  }, [onRetry]);
+  const button = { width: '100%', padding: '12px', borderRadius: '4px', fontFamily: 'inherit', fontSize: '14px', cursor: 'pointer', marginBottom: '10px' };
+  return (
+    <div style={{ position: 'fixed', inset: 0, backgroundColor: 'var(--bg-base)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px', zIndex: 10000 }}>
+      <div role="alert" style={{ backgroundColor: 'var(--bg-elevated)', border: '1px solid var(--border-primary)', borderRadius: '8px', padding: '24px', maxWidth: '400px', width: '100%' }}>
+        <h2 style={{ color: 'var(--accent-amber)', marginBottom: '8px', fontSize: '20px' }}>Couldn't Check Your Recovery Key</h2>
+        <p style={{ color: 'var(--text-secondary)', marginBottom: '20px', fontSize: '14px' }}>
+          The server didn't answer whether your recovery key is set up. This is usually a passing connection problem. Nothing has been changed. Cortex will keep trying.
+        </p>
+        <button onClick={onRetry} style={{ ...button, background: 'var(--accent-green)', border: 'none', color: 'var(--bg-base)', fontWeight: 'bold' }}>Try Again</button>
+        <button onClick={onLogout} style={{ ...button, background: 'transparent', border: '1px solid var(--border-secondary)', color: 'var(--text-secondary)' }}>Log Out</button>
+      </div>
+    </div>
+  );
+}
+
 function E2EEAuthenticatedApp({ sharePingId, logout }) {
   const { getPendingPassword, clearPendingPassword, sessionExpiring, sessionExpired, reauth } = useAuth();
   const {
@@ -114,10 +75,17 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     checkE2EEStatus,
     setupE2EE,
     unlockE2EE,
-    recoverWithPassphrase,
+    openKeys,
+    lockKeys,
+    adoptKeys,
+    isLoginPassword,
     resetE2EEKeys,
     clearE2EE,
-    isCryptoAvailable
+    isCryptoAvailable,
+    isUnlocked,
+    enrollment,
+    checkEnrollment,
+    enrollmentFinished,
   } = useE2EE();
 
   const [isSettingUp, setIsSettingUp] = useState(false);
@@ -137,9 +105,15 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
   const makingKeysRef = useRef(false);
   const [openLocked, setOpenLocked] = useState(false);
   // Sign-up just made this person's keys: show their recovery key, then make
-  // the fingerprint with it (v2.179.3). Not kept across a reload on purpose:
-  // a key never shown must never be stored (see SignupRecoveryKey).
+  // the fingerprint with it (v2.179.3). The key itself is never kept across a
+  // reload: a key never shown must never be stored (see SignupRecoveryKey).
+  // That it is owed is kept, by the server (`enrollment`, 2026-12): a reload
+  // or an outage then shows a new key instead of opening the app without one.
   const [signupKey, setSignupKey] = useState(false);
+  // The person asked for another way in than their password (batch B1).
+  const [cantUnlock, setCantUnlock] = useState(false);
+  // They put unlocking off: the app is open and its encrypted messages aren't.
+  const [notNow, setNotNow] = useState(false);
 
   // Check E2EE status on mount
   useEffect(() => {
@@ -163,8 +137,11 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
           // Only when the keys were there and the password didn't open them.
           // Keys that couldn't be fetched get the ordinary unlock screen, not
           // the one that offers to reset them (CORTEX-SEC-012).
-          setPasswordMismatch(err.code === 'WRONG_PASSWORD');
-          clearPendingPassword();
+          const mismatch = err.code === 'WRONG_PASSWORD';
+          setPasswordMismatch(mismatch);
+          // The password just signed in with is what the keys get locked with
+          // once they are open, so it is kept until that screen is done.
+          if (!mismatch) clearPendingPassword();
         });
     }
     // If we need passphrase but there's no pending password (page refresh/PWA reopen),
@@ -187,7 +164,7 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     if (needsSetup && pendingPassword && !isSettingUp) {
       console.log('E2EE: Auto-setting up with login password...');
       setIsSettingUp(true);
-      setupE2EE(pendingPassword, false)
+      setupE2EE(pendingPassword, false, 'auto', { enrollment: true })
         .then(() => {
           console.log('E2EE: Auto-setup successful');
           clearPendingPassword();
@@ -232,7 +209,7 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
   };
 
   // Reset E2EE keys then log out — user re-logs in and auto-setup runs with new password
-  const handleMismatchReset = async () => {
+  const handleStartOver = async () => {
     await resetE2EEKeys();
     handleLogout();
   };
@@ -256,13 +233,17 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     );
   }
 
+  // An account from another server has no password here.
+  const me = storage.getUser();
+  const remote = !!(me?.isCrossPort || me?.is_cross_port);
+
   if (manualSetup) {
     return (
       <E2EESetupModal
         onSetup={handleManualSetup}
         onSkip={handleLogout}
         isLoading={false}
-        mode={(() => { const u = storage.getUser(); return (u?.isCrossPort || u?.is_cross_port) ? 'new-passphrase' : 'login-password'; })()}
+        mode={remote ? 'new-passphrase' : 'login-password'}
       />
     );
   }
@@ -295,14 +276,27 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     return <LoadingSpinner message="Unlocking encryption..." />;
   }
 
-  // Password mismatch: login password ≠ E2EE passphrase (common after password reset)
-  // Show simple reset/logout screen — no complex "enter old password" dead-end
-  if (needsPassphrase && autoUnlockFailed && passwordMismatch) {
-    return <E2EEMismatchScreen onReset={handleMismatchReset} onLogout={handleLogout} />;
+  // The sign-in password doesn't open the keys (after a reset), or the person
+  // says they can't unlock: every way back in, before any way to start over.
+  if (needsPassphrase && !notNow && (cantUnlock || (autoUnlockFailed && passwordMismatch))) {
+    return (
+      <E2EERecoveryScreen
+        signInPassword={getPendingPassword()}
+        remote={remote}
+        openKeys={openKeys}
+        lockKeys={lockKeys}
+        adoptKeys={(opened) => { clearPendingPassword(); return adoptKeys(opened); }}
+        isLoginPassword={isLoginPassword}
+        onBack={passwordMismatch ? null : () => setCantUnlock(false)}
+        onNotNow={() => { clearPendingPassword(); setNotNow(true); }}
+        onStartOver={handleStartOver}
+        onLogout={handleLogout}
+      />
+    );
   }
 
   // Page refresh / PWA reopen with no pending password — ask for current passphrase
-  if (needsPassphrase && autoUnlockFailed && !passwordMismatch) {
+  if (needsPassphrase && !notNow && autoUnlockFailed) {
     return (
       <PassphraseUnlockModal
         onUnlock={async (passphrase, rememberDuration) => {
@@ -312,7 +306,7 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
           }
           return result;
         }}
-        onRecover={recoverWithPassphrase}
+        onCantUnlock={() => setCantUnlock(true)}
         onLogout={handleLogout}
         isLoading={isUnlocking}
         error={unlockError}
@@ -328,9 +322,18 @@ function E2EEAuthenticatedApp({ sharePingId, logout }) {
     return <LoadingSpinner message="Preparing encryption setup..." />;
   }
 
-  // Just signed up: the recovery key and fingerprint come before anything else.
-  if (signupKey) {
-    return <SignupRecoveryKey onDone={() => setSignupKey(false)} />;
+  // Just signed up, or the server says sign-up's recovery key and fingerprint
+  // are still owed: they come before anything else. Until the server has said
+  // which (after each unlock), the app doesn't open; with no answer it keeps
+  // asking (2026-12).
+  if (isUnlocked && (signupKey || enrollment === 'owed')) {
+    return <SignupRecoveryKey onDone={() => { setSignupKey(false); enrollmentFinished(); }} />;
+  }
+  if (isUnlocked && enrollment === 'unknown') {
+    return <EnrollmentCheckProblem onRetry={() => checkEnrollment()} onLogout={handleLogout} />;
+  }
+  if (isUnlocked && enrollment === null) {
+    return <LoadingSpinner message="Checking your recovery key..." />;
   }
 
   // E2EE is unlocked - render the main app

@@ -285,7 +285,7 @@ test('regenerated secrets wait for their receipt', { timeout: 180000 }, async (t
       const again = await s.api('POST', '/api/auth/mfa/recovery/regenerate', {
         token, body: { password, mfaMethod: 'totp', mfaCode: authenticator.generate(secret) },
       });
-      assert.equal((await s.api('POST', '/api/auth/mfa/recovery/confirm', { token })).body.confirmed, true);
+      assert.equal((await s.api('POST', '/api/auth/mfa/recovery/confirm', { token, body: { revision: again.body.revision } })).body.confirmed, true);
       assert.equal((await signInWith(newCodes[2])).status, 400);
       assert.equal((await signInWith(again.body.recoveryCodes[0])).status, 200);
     });
@@ -301,7 +301,7 @@ test('regenerated secrets wait for their receipt', { timeout: 180000 }, async (t
       assert.equal(info.body.encryptedPrivateKey, 'OLD-BLOB', 'the current key is unchanged');
       assert.equal(info.body.pending.encryptedPrivateKey, 'NEW-BLOB', 'the new one travels beside it');
 
-      assert.equal((await s.api('POST', '/api/e2ee/recovery/confirm', { token })).body.confirmed, true);
+      assert.equal((await s.api('POST', '/api/e2ee/recovery/confirm', { token, body: { revision: regen.body.revision } })).body.confirmed, true);
       info = await s.api('GET', '/api/e2ee/recovery', { token });
       assert.equal(info.body.encryptedPrivateKey, 'NEW-BLOB');
       assert.equal(info.body.pending, null);
@@ -332,7 +332,7 @@ test('regenerated secrets wait for their receipt', { timeout: 180000 }, async (t
       assert.equal((await s.api('GET', '/api/bot/waves', { token: oldKey })).status, 403, 'old key retired by that use');
 
       const regen2 = await s.api('POST', `/api/admin/bots/${botId}/regenerate`, { token });
-      const retire = await s.api('POST', `/api/admin/bots/${botId}/regenerate/confirm`, { token });
+      const retire = await s.api('POST', `/api/admin/bots/${botId}/regenerate/confirm`, { token, body: { revision: regen2.body.revision } });
       assert.equal(retire.body.retiredOld, true);
       assert.equal((await s.api('GET', '/api/bot/waves', { token: newKey })).status, 403, 'retired on the admin\'s word');
       assert.equal((await s.api('GET', '/api/bot/waves', { token: regen2.body.apiKey })).status, 200);
@@ -357,7 +357,7 @@ test('regenerated secrets wait for their receipt', { timeout: 180000 }, async (t
       const rotate = await s.api('POST', '/api/e2ee/keys/rotate', { token, body: { publicKey: 'UFVCMg==', encryptedPrivateKey: 'UFJJVjI=', salt: 'c2FsdDI=' } });
       assert.equal(rotate.body.pendingConfirm, true);
       assert.equal((await s.api('GET', '/api/e2ee/keys/me', { token })).body.publicKey, 'UFVCMQ==');
-      assert.equal((await s.api('POST', '/api/e2ee/keys/rotate/confirm', { token })).body.confirmed, true);
+      assert.equal((await s.api('POST', '/api/e2ee/keys/rotate/confirm', { token, body: { revision: rotate.body.revision } })).body.confirmed, true);
       assert.equal((await s.api('GET', '/api/e2ee/keys/me', { token })).body.publicKey, 'UFVCMg==');
     });
   } finally {

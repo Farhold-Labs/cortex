@@ -294,12 +294,10 @@ export function E2EESetupModal({ onSetup, onSkip, isLoading, mode = 'login-passw
 
 // ============ Passphrase Unlock Modal ============
 // Shown on login when user has E2EE set up
-// recoveryOnly: skip passphrase input and show recovery only
-// showMigrationNotice: show notice for users migrating from old passphrase system
-export function PassphraseUnlockModal({ onUnlock, onRecover, onLogout, isLoading, error: propError, recoveryOnly = false, showMigrationNotice = false }) {
+// onCantUnlock: the previous password or the recovery key is needed instead
+// (E2EERecoveryScreen).
+export function PassphraseUnlockModal({ onUnlock, onCantUnlock, onLogout, isLoading, error: propError }) {
   const [passphrase, setPassphrase] = useState('');
-  const [showRecovery, setShowRecovery] = useState(recoveryOnly);
-  const [recoveryKey, setRecoveryKey] = useState('');
   const [error, setError] = useState(propError);
   const [rememberDuration, setRememberDuration] = useState('auto');
 
@@ -311,24 +309,6 @@ export function PassphraseUnlockModal({ onUnlock, onRecover, onLogout, isLoading
       await onUnlock(passphrase, rememberDuration);
     } catch (err) {
       setError(err.message || 'Incorrect passphrase');
-    }
-  };
-
-  const handleRecover = async (e) => {
-    e.preventDefault();
-    setError(null);
-
-    // Validate recovery key format (should be 24 chars without dashes, or with dashes)
-    const cleanKey = recoveryKey.replace(/-/g, '').toUpperCase();
-    if (cleanKey.length !== 24) {
-      setError('Invalid recovery key format');
-      return;
-    }
-
-    try {
-      await onRecover(recoveryKey);
-    } catch (err) {
-      setError(err.message || 'Invalid recovery key');
     }
   };
 
@@ -368,14 +348,6 @@ export function PassphraseUnlockModal({ onUnlock, onRecover, onLogout, isLoading
     marginBottom: '12px'
   };
 
-  const recoveryInputStyle = {
-    ...inputStyle,
-    fontFamily: 'monospace',
-    fontSize: '16px',
-    letterSpacing: '1px',
-    textTransform: 'uppercase'
-  };
-
   const buttonStyle = {
     width: '100%',
     padding: '12px',
@@ -396,35 +368,20 @@ export function PassphraseUnlockModal({ onUnlock, onRecover, onLogout, isLoading
           Unlock Encryption
         </h2>
 
-        {!showRecovery ? (
-          <>
-            {showMigrationNotice ? (
-              <>
-                <div style={{ backgroundColor: 'var(--overlay-amber)', padding: '12px', borderRadius: '4px', marginBottom: '16px', border: '1px solid var(--accent-amber)' }}>
-                  <p style={{ color: 'var(--accent-amber)', fontSize: '12px', margin: 0 }}>
-                    <strong>Password Mismatch:</strong> Your encryption keys are protected with a different password than your current login password.
-                    This can happen if you recently changed or reset your password.
-                  </p>
-                </div>
-                <p style={{ color: 'var(--text-secondary)', marginBottom: '16px', fontSize: '13px' }}>
-                  Enter your <strong>previous password</strong> to unlock, or use your <strong>recovery key</strong> if you don't remember it.
-                </p>
-              </>
-            ) : (
-              <p style={{ color: 'var(--text-secondary)', marginBottom: '20px', fontSize: '14px' }}>
-                Enter your password to unlock your encrypted messages.
-              </p>
-            )}
+        <>
+            <p style={{ color: 'var(--text-secondary)', marginBottom: '20px', fontSize: '14px' }}>
+              Enter your password to unlock your encrypted messages.
+            </p>
 
             <form onSubmit={handleUnlock}>
               <label style={{ color: 'var(--text-secondary)', fontSize: '12px', display: 'block', marginBottom: '4px' }}>
-                {showMigrationNotice ? 'Previous Password' : 'Password'}
+                Password
               </label>
               <input
                 type="password"
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
-                placeholder={showMigrationNotice ? "Enter your previous password" : "Enter your login password"}
+                placeholder="Enter your login password"
                 style={inputStyle}
                 autoComplete="current-password"
                 autoFocus
@@ -481,10 +438,10 @@ export function PassphraseUnlockModal({ onUnlock, onRecover, onLogout, isLoading
 
             <div style={{ marginTop: '16px', textAlign: 'center' }}>
               <button
-                onClick={() => setShowRecovery(true)}
+                onClick={onCantUnlock}
                 style={{ background: 'none', border: 'none', color: 'var(--accent-teal)', cursor: 'pointer', fontSize: '13px' }}
               >
-                Can't unlock? Use recovery key
+                Can't unlock? Password changed or forgotten?
               </button>
             </div>
 
@@ -496,46 +453,7 @@ export function PassphraseUnlockModal({ onUnlock, onRecover, onLogout, isLoading
                 Log out
               </button>
             </div>
-          </>
-        ) : (
-          <>
-            <p style={{ color: 'var(--text-secondary)', marginBottom: '20px', fontSize: '14px' }}>
-              Enter your recovery key to regain access.
-            </p>
-
-            <form onSubmit={handleRecover}>
-              <input
-                type="text"
-                value={recoveryKey}
-                onChange={(e) => setRecoveryKey(e.target.value)}
-                placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
-                style={recoveryInputStyle}
-                autoComplete="off"
-                autoFocus
-                required
-              />
-
-              {error && (
-                <p style={{ color: 'var(--accent-orange)', fontSize: '12px', marginBottom: '8px' }}>{error}</p>
-              )}
-
-              <button type="submit" style={buttonStyle} disabled={isLoading}>
-                {isLoading ? 'Recovering...' : 'Recover Access'}
-              </button>
-            </form>
-
-            {!recoveryOnly && (
-              <div style={{ marginTop: '16px', textAlign: 'center' }}>
-                <button
-                  onClick={() => setShowRecovery(false)}
-                  style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: '13px' }}
-                >
-                  Back to passphrase
-                </button>
-              </div>
-            )}
-          </>
-        )}
+        </>
       </div>
     </div>
   );
