@@ -117,6 +117,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - The same file against the previous server fails 12 of 13.
     - Through the real mail service with a synthetic transport, the notice's log lines carry no address, sent or failed.
     - Counterfactuals: the reset route falling back like other email links mails a localhost link, and the notice without its label logs the address.
+- **Staff confirm their own password before resetting someone's password or removing their MFA,** as they already do for role changes. The app asks by itself; nothing else changes for staff.
+- **Emailed MFA codes come from a secure random generator (CORTEX-SEC-014).** They are still six digits, with the same lifetime and the same limit on attempts.
+
+  Verified: `tests/mfa-emailed-codes.test.cjs` makes the old generator predictable in a throwaway server and sees that the codes for turning email MFA on, turning it off and signing in don't follow it. With the old line back, they do.
 ### Fixed
 - **An ended session shows the sign-in page at once, on every screen.** "Log out all other devices", a staff password reset and Force Logout already ended the other devices' access straight away. But their screens went on looking signed in until some later request failed, and the encryption screens, which have no socket, never noticed. That was found in the 2.179.2 QA checks.
   - **When the server closes a socket** for an ended session (`auth_error` with `SESSION_REVOKED`, or close 1008), the app treats it as a claim. It checks the sign-in once (`GET /api/auth/session-check`, plus at most one refresh) and goes to sign-in only on a clear answer that it ended.
@@ -202,9 +206,6 @@ New accounts are no longer asked for a recovery key they were never given. No mi
 Urgent security corrections on top of 2.179.1, which was never released by itself. No migration.
 
 ### Security
-- **Emailed MFA codes come from a secure random generator (CORTEX-SEC-014).** They are still six digits, with the same lifetime and the same limit on attempts.
-
-  Verified: `tests/mfa-emailed-codes.test.cjs` makes the old generator predictable in a throwaway server and sees that the codes for turning email MFA on, turning it off and signing in don't follow it. With the old line back, they do.
 - **DOMPurify 3.4.18 → 3.5.0 (GHSA-hrxw-jjj6-2g2j, high, published 2026-12-03).** A crafted message could rebuild a template expression after sanitizing, in apps that use DOMPurify's `SAFE_FOR_TEMPLATES` option. Cortex doesn't use that option, so its messages were not exposed. The dependency gate fails on the advisory, and no exemption is made.
 
   Verified: 20 formatting and attack inputs, raw and through the app's renderer, give byte-identical output under both versions; the advisory's own proof works on 3.4.18 and not on 3.5.0; the full suite, the build and both audits pass.
@@ -216,7 +217,6 @@ Urgent security corrections on top of 2.179.1, which was never released by itsel
 
   Verified: `tests/e2ee-key-safety.test.cjs` runs the real app gate with real encryption against a server giving eleven kinds of bad answer, with and without the password at hand. It covers an older app against the corrected server, new accounts, and the real server's routes. With the old behaviour put back, the keys are lost.
 - **Staff actions on accounts follow rank everywhere (CORTEX-SEC-013).** Two staff actions did not compare the ranks of the two people, as the others do. They now work only on someone of lower rank, and for a password reset the rank is judged again when it is written. An unknown role is refused.
-- **Staff confirm their own password before resetting someone's password or removing their MFA,** as they already do for role changes. The app asks by itself; nothing else changes for staff.
 - **A staff password reset ends the person's logins.** The new password and the end of every login, unfinished sign-ins and reset links included, are one transaction. If it can't be completed nothing changes, and staff are told. Before, whoever was signed in stayed signed in.
 - **A sign-in that was checking an old password while it changed gets nothing.**
 
