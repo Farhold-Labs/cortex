@@ -57,7 +57,7 @@ export default function E2EERecoveryScreen({ signInPassword, remote = false, ope
       console.warn('E2EE: the keys could not be locked with the current password:', err.code || err.message);
       if (err.code === 'KEYS_CHANGED') { setOpened(null); go('choose'); throw err; }
       // Trying again replaces the lock found now, by the person's choice.
-      setOpened(err.code === 'LOCK_CHANGED' && err.currentSalt ? { ...keys, lockSalt: err.currentSalt } : keys);
+      setOpened((err.code === 'LOCK_CHANGED' || err.code === 'LOCK_EARLIER_TRY') && err.currentSalt ? { ...keys, lockSalt: err.currentSalt } : keys);
       setNotLockedWhy(err.code || 'LOCK_UNCONFIRMED');
       go('notLocked');
       return;
@@ -142,6 +142,8 @@ export default function E2EERecoveryScreen({ signInPassword, remote = false, ope
           ? "They couldn't be locked with your current password just now, so they still open with what you used a moment ago. Nothing is lost. If you go on, you will be asked again at your next sign-in."
           : notLockedWhy === 'LOCK_CHANGED'
             ? 'They were locked again on another device meanwhile, with a different password or passphrase, so nothing was stored here. They are open here now. Next time, open them with the one chosen there, or try again to lock them with yours.'
+            : notLockedWhy === 'LOCK_EARLIER_TRY'
+              ? 'They were locked with what you entered on an earlier try here, not with this. They are open here now. Next time, open them with that, or try again to lock them with this.'
             : "Couldn't confirm whether they were locked with your current password: the connection may have dropped. They are open here now. Try again, or go on; if it wasn't stored you will be asked at your next sign-in."}</p>
         <button type="button" disabled={busy} onClick={() => (signInPassword && !remote ? run(() => lockAndEnter(opened, signInPassword)) : go('lock'))} style={primary}>{busy ? 'Saving…' : 'Try Again'}</button>
         <button type="button" disabled={busy} onClick={() => run(() => adoptKeys(opened))} style={plain}>Continue Anyway</button>
