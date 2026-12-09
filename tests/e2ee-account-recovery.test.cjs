@@ -637,7 +637,54 @@ test('a write with no answer that arrives after the read-back is "couldn\'t conf
 
 test('counterfactual: reading the old lock back as proof, the screen says the old lock works while the late write replaces it', T, async (t) => {
   const said = await lateWrite(t, { name: 'old lock as proof', file: /e2ee-context\.jsx$/, apply: (src) => swap(src,
-    "      if (!refused) throw fail('LOCK_UNCONFIRMED', \"Couldn't confirm whether your keys were locked with it: the request may still be on its way. Try again.\");\n", '', 'old lock as proof') });
+    "      if (!refused || unsettled.some(w => w.expectedSalt === opened.lockSalt || !w.expectedSalt)) throw fail('LOCK_UNCONFIRMED', \"Couldn't confirm whether your keys were locked with it: the request may still be on its way. Try again.\");\n", '', 'old lock as proof') });
+  assert.match(said, /still open with what you used/, 'the bug did not reappear');
+});
+
+// Codex B1, round 2: the first write gets no answer and stays on its way; the
+// retry is refused. That refusal settles the retry only, so the screen must
+// not say the old lock works while the first write can still commit.
+async function refusedRetry(t, patch = null) {
+  const s = await startServer(t); const p = await longStanding(t, s, { identity: false });
+  await s.emailedReset(p.id);
+  let release; const held = new Promise(r => { release = r; });
+  let first = null;
+  const b = await browser(t, s, p.handle, NEW, { patch, fault: async (q, n, opts) => {
+    if (q !== '/e2ee/keys/update') return undefined;
+    if (n === 1) { first = held.then(() => fetch(`${s.base}/api/e2ee/keys/update`, { method: 'POST', headers: { ...opts.headers }, body: opts.body })); return 'network'; }
+    if (n === 2) return { status: 400, body: { error: 'Invalid key data' } };
+    return undefined;
+  } });
+  await b.until(CHOOSE); await b.press(/Use My Previous Password/); await b.type(OLD); await b.submit();
+  await b.until(/Couldn't confirm whether they were locked/);
+  await b.press(/Try Again/);
+  // The retry answered (refused) and the screen settled.
+  const end = Date.now() + 25000;
+  // (A 'network' fault isn't listed in calls: the first write isn't counted.)
+  while (!(b.calls.some(c => c === '/e2ee/keys/update 400*') && !/Saving…/.test(b.body()))) {
+    assert.ok(Date.now() < end, 'the retry never settled: ' + b.calls.join(', '));
+    await b.act(() => sleep(30));
+  }
+  const said = b.body();
+  release();
+  assert.equal((await first).status, 200, 'the first write committed after the retry was refused');
+  const row = s.keyRow(p.id);
+  assert.equal(await p.c.publicKeyOf(await p.c.unlockPrivateKey(NEW, row.encrypted_private_key, row.key_derivation_salt)), p.publicKey);
+  return { s, p, b, said };
+}
+
+test('a refused retry does not settle an earlier write still on its way; trying again once it lands goes in', T, async (t) => {
+  const { b, said } = await refusedRetry(t);
+  assert.match(said, /Couldn't confirm whether they were locked/);
+  assert.doesNotMatch(said, /still open with what you used/);
+  // The first write has landed: the next try finds it, opens it with this password, and goes in.
+  await b.press(/Try Again/);
+  await b.until(APP);
+});
+
+test('counterfactual: taking the retry\'s refusal as settling everything, the screen says the old lock works while the first write replaces it', T, async (t) => {
+  const { said } = await refusedRetry(t, { name: 'refusal settles all', file: /e2ee-context\.jsx$/, apply: (src) => swap(src,
+    'if (!refused || unsettled.some(w => w.expectedSalt === opened.lockSalt || !w.expectedSalt)) throw fail(', 'if (!refused) throw fail(', 'refusal settles all') });
   assert.match(said, /still open with what you used/, 'the bug did not reappear');
 });
 
@@ -667,6 +714,22 @@ test('Settings relocks naming the lock it replaces; a lock stored meanwhile else
   assert.equal(sent?.expectedSalt, S0, 'the relock named the lock it opened');
   assert.equal(err?.code, 'LOCK_CHANGED');
   assert.equal(s.keyRow(p.id).key_derivation_salt, other.salt, 'the other device\'s lock was replaced');
+});
+
+test('Settings leaves a lock it can\'t vouch for alone, and says only that', T, async (t) => {
+  const s = await startServer(t); const p = await longStanding(t, s, { identity: false });
+  const b = await browser(t, s, p.handle, OLD);
+  await b.until(APP);
+  // Set before the relock reads it: neither this device's lock, nor one the old or new password opens.
+  const other = await p.c.reencryptPrivateKey(p.keyPair.privateKey, 'an older passphrase');
+  s.sql('UPDATE user_encryption_keys SET encrypted_private_key = ?, key_derivation_salt = ? WHERE user_id = ?', other.encryptedPrivateKey, other.salt, p.id);
+  assert.equal((await s.api('POST', '/profile/password', b.me.token, { currentPassword: OLD, newPassword: NEW })).status, 200);
+  let err = null;
+  await b.act(async () => { await b.e2ee().reencryptWithPassword(NEW, { currentPassword: OLD }).catch(e => { err = e; }); });
+  assert.equal(err?.code, 'LOCK_UNVERIFIED');
+  assert.doesNotMatch(err.message, /another device/);
+  assert.equal(s.keyRow(p.id).key_derivation_salt, other.salt);
+  assert.equal(b.calls.filter(c => c.startsWith('/e2ee/keys/update')).length, 0, 'nothing written');
 });
 
 test('Settings relock without a race stores the lock, and a lock already made with the new password is kept', T, async (t) => {
