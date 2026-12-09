@@ -386,7 +386,9 @@ token that did not work).
 **Confirmations name what they confirm (2026-12).** Each waiting replacement has a `revision`.
 - **Where it comes from:** the answer that made it (`revision` beside `pendingConfirm` or `oldKeyActive`), and `pending.revision` in `GET /api/e2ee/recovery` and `GET /api/e2ee/identity`.
 - **How to confirm:** send `{ revision }` with the confirmation. Only that replacement is put in place, together with anything it carries (an E2EE recovery key's identity wrap), in one transaction.
-- **A different or missing `revision`:** 409 and nothing changes. The codes are `RECOVERY_STALE`, `RECOVERY_CODES_STALE`, `KEYPAIR_STALE`, or `retiredOld: false` for a bot. That covers a newer replacement made meanwhile, one already confirmed, and an app that sends none.
+- **A different or missing `revision`:** nothing changes. That covers a newer replacement made meanwhile, one already confirmed, and an app that sends none.
+  - Recovery key, recovery codes and keypair answer 409, with the codes `RECOVERY_STALE`, `RECOVERY_CODES_STALE` and `KEYPAIR_STALE`.
+  - A bot key's confirmation answers **200** with `retiredOld: false`, and the old key stays in place. Check that field, not the status.
 - **A failed write:** 500, with the current credential and the waiting one both kept.
 - **Sign-in with a waiting MFA code, or a bot using its new key:** the code or key itself names its replacement.
 
