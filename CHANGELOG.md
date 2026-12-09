@@ -44,7 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - the encryption unlock screen in 14.6 s;
     - a 25-second server outage signed nobody out.
     - With v2.180.0 none of the four reached it within 30 to 40 s.
-  - `tests/session-watch.test.cjs` covers what each answer means.
+  - **A login with no refresh token** ("this session only", or an older app's) is signed out too. Every authenticated route's 401 for an ended session row now carries `SESSION_ENDED`. Before, it had no code, so the check couldn't tell an ended row from an old token and concluded nothing. A login with a refresh token still confirms through one refresh, because a renewal retires the old row.
+  - `tests/session-watch.test.cjs` covers what each answer means. On a real server, "log out other devices" signs out both kinds of access-only login, while a database fault concludes nothing and the login that asked stays. With the bare 401 put back, the access-only login stays signed in.
 
 ## [2.180.0] - unreleased
 

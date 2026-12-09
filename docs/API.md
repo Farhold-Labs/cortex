@@ -385,7 +385,7 @@ token that did not work).
 
 #### GET /api/auth/session-check
 
-Whether this sign-in still stands, by the same checks as every authenticated request (2026-12). `200 { ok: true }`; `401 SESSION_REVOKED` / `SESSION_EXPIRED` when it was ended; `401 TOKEN_EXPIRED` when only the access token is old; `403` when the account was moderated; `503` when it can't be told. The app asks when a socket says the session ended, and on screens without a socket.
+Whether this sign-in still stands, by the same checks as every authenticated request (2026-12). `200 { ok: true }`; `401 SESSION_REVOKED` / `SESSION_EXPIRED` when it was ended; `401 SESSION_ENDED` (with `ended`: `revoked`, `expired` or `not_found`) when this access token's session row has ended, which ends a login with no refresh token and is confirmed with one refresh otherwise; `401 TOKEN_EXPIRED` when only the access token is old; `403` when the account was moderated; `503` when it can't be told. The app asks when a socket says the session ended, and on screens without a socket.
 
 #### POST /api/auth/refresh
 
