@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Recovering with a waiting key** sends the revision of the wrap it opened.
     - **Settings,** when a confirmation is refused or gets no clear answer, asks the server where the key stands before saying anything. It never claims the old key still works without knowing.
     - **A waiting key stored before this** is given a revision the first time it is read.
-  - **Verified:** `tests/recovery-receipt.test.cjs`, 11 tests with real encryption on a disposable server.
+    - **A bot's regenerated key, used for the first time,** is its own receipt: the key itself names the waiting row, which is taken and put in place in one transaction. A key regenerated before this release, with no revision, works too. Before this correction it was refused with 403 while the old key went on working.
+  - **Verified:** `tests/recovery-receipt.test.cjs`, 12 tests with real encryption on a disposable server.
+    - A bot key regenerated before the upgrade, and one after, each work on first use and retire the old key. The previous commit refuses the older one.
     - Two renewals, then confirming the first, by hand and while recovering.
     - Two confirmations at once.
     - A failure injected between the two writes.

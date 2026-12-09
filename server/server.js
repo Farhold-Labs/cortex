@@ -5794,9 +5794,12 @@ function authenticateBotToken(req, res, next) {
   let bot = db.findBotByApiKeyHash(tokenHash);
   // A regenerated key's first use is its receipt: it replaces the old key now
   // (v2.146.1). Until then the old key kept working.
-  if (!bot && db.findHandoverByField) {
-    const pending = db.findHandoverByField('bot-key', 'keyHash', tokenHash);
-    if (pending && promoteBotKey(pending.subjectId, pending.payload.revision)) bot = db.findBotByApiKeyHash(tokenHash);
+  // The key itself names the waiting row, so this takes exactly that row,
+  // atomically, whether or not it has a revision: a key regenerated before
+  // revisions existed still works on first use (Codex C1).
+  if (!bot && db.promoteHandoverMatching) {
+    const done = db.promoteHandoverMatching('bot-key', 'keyHash', tokenHash, (pending, botId) => db.regenerateBotApiKey(botId, pending.keyHash));
+    if (done) bot = db.findBotByApiKeyHash(tokenHash);
   }
 
   if (!bot) {
