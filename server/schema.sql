@@ -1812,6 +1812,19 @@ CREATE TABLE IF NOT EXISTS table_gm_keys (
         PRIMARY KEY (wave_id, user_id, key_version)
       );
 
+CREATE TABLE IF NOT EXISTS federation_inbox_receipts (
+        source_node  TEXT NOT NULL,
+        envelope_id  TEXT NOT NULL,
+        message_type TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'received',
+        attempts     INTEGER NOT NULL DEFAULT 0,
+        last_error   TEXT,
+        received_at  TEXT NOT NULL,
+        processed_at TEXT,
+        PRIMARY KEY (source_node, envelope_id)
+      );
+CREATE INDEX IF NOT EXISTS idx_federation_inbox_receipts_status ON federation_inbox_receipts(status, received_at);
+
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN
     INSERT INTO pings_fts(rowid, id, content) VALUES (NEW.rowid, NEW.id, NEW.content);

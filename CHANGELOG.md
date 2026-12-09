@@ -5,6 +5,28 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **[SECURITY] A message from an allied server is acknowledged only once it is applied (CORTEX-FED-001).**
+  - **Before:** the inbox wrote a row when a message arrived and answered any later copy with that id "duplicate". When handling failed, the sender's retry was told "duplicate", marked delivered, and the message was lost with no trace. That could be someone leaving a wave (so the key they held was never renewed), a deletion, or a key renewal.
+  - **Now a 2xx means one of three things:**
+    - **applied:** its writes and its receipt committed in one transaction;
+    - **refused for good:** recorded with why, such as a malformed message, a wave the sender isn't in, or plain text into an encrypted wave;
+    - **already one of those.**
+  - **A failure** rolls back everything the try wrote, answers 500 and is recorded with its reason. The sender's retry is then applied.
+  - **Live updates, push, relays and messages to other servers** go out only after the commit. A rolled-back try sends nothing, and a retried message goes out once.
+  - **Messages are known by their sender and id together** (`federation_inbox_receipts`, a new table). One ally can no longer suppress another's message by sending its id first.
+  - **Two copies at once:** the check is repeated inside the transaction, and a receipt is finished only while it is waiting. So two copies arriving together are applied once, even if an `await` is ever added before the transaction. The transaction is synchronous, so an `await` inside it fails at once.
+  - **Earlier messages:** those received before this release and never applied are counted at start. Their contents were never stored, so they can't be replayed.
+  - **Compatibility:** the wire is unchanged. Older senders treat every 2xx as delivered and retry a 500, which is what these answers expect.
+  - **Verified:** `tests/federation-inbox-integrity.test.cjs`, 15 tests on a disposable server with signed envelopes from fake allies. Each part of the fix has a counterfactual that removes it from a copy of the server:
+    - acknowledging a message only seen loses it;
+    - without the transaction, a partly failed "member left" leaves them removed, and the retry never renews the key;
+    - without holding effects back, a rolled-back try still notifies, and the retry notifies again;
+    - deduplicating by id alone lets one ally suppress another;
+    - without the checks inside the transaction, two concurrent copies are both applied.
+
 ## [2.182.0] - 2026-12-09
 
 ### Fixed

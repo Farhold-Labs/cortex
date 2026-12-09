@@ -41,7 +41,8 @@ const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const password = 'KeyRelay-1!';
-const IN_WAVE_CHECK = "        if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) break;\n        if (typeof gId !== 'string'";
+// Since CORTEX-FED-001 a refusal is recorded (reject) before the break.
+const IN_WAVE_CHECK = "        if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) { reject('sender is not in this wave'); break; }\n        if (typeof gId !== 'string'";
 const RELAY_COPY = "        const copy = typeof rWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, rWave);\n";
 
 function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {

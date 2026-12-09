@@ -3900,19 +3900,22 @@ Receive signed messages from other servers. This is the main entry point for fed
 | `user_profile` | User profile update | `{ user }` |
 | `heartbeat` | Connectivity test | `{}` |
 
-**Response (200 OK):**
+**Responses.** A 2xx tells the sender to stop retrying, so it is given only when the message is settled (2026-12, CORTEX-FED-001):
 
-```json
-{
-  "success": true,
-  "processed": true
-}
-```
+| Answer | Meaning | The sender |
+|---|---|---|
+| `200 { success: true, processed: true }` | Applied: its writes and its receipt committed together. Live updates, push and messages to other servers go out after the commit. | stops |
+| `200 { success: true, rejected: true }` | Refused for good, such as a malformed payload, a wave the sender isn't in, or plain text into an encrypted wave. Recorded with the reason. | stops |
+| `200 { success: true, duplicate: true }` | This sender's message with this `id` was already applied or refused. Nothing is done again. | stops |
+| `500 { error }` | Not applied: everything it wrote was rolled back and nothing went out. The failure is recorded. | retries, and the retry is applied |
+| `400` | No `id` or `type`. | — |
 
 **Notes:**
 
-- Messages are idempotent (duplicate IDs return success without reprocessing)
-- Rate limit: 500 requests per minute per node
+- **Messages are known by their sender and `id` together.** The same `id` from two servers is two messages.
+- **Every try is recorded** in `federation_inbox_receipts`, with its status, attempts and last error, for 30 days. That is longer than any sender retries.
+- **Earlier messages:** those that arrived before 2026-12 and were never applied are counted in a warning at start. Their contents were never stored, so they can't be replayed.
+- **Rate limit:** 500 requests per minute per node.
 
 ---
 

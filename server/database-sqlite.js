@@ -4261,6 +4261,29 @@ export class DatabaseSQLite {
       }
     }
 
+    // 2026-12 (CORTEX-FED-001): what the inbox did with each message, keyed by
+    // the server that signed it and its envelope id. Before, one row per id
+    // alone was written on arrival and taken as "done" by any retry, so a
+    // message whose handling failed was acknowledged as a duplicate and lost;
+    // and one ally could suppress another's message by guessing its id.
+    // 'received' = tried and not applied (last_error says why), 'processed' =
+    // applied and committed, 'rejected' = refused for good (last_error).
+    // federation_inbox_log is kept, read only, for messages from before.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS federation_inbox_receipts (
+        source_node  TEXT NOT NULL,
+        envelope_id  TEXT NOT NULL,
+        message_type TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'received',
+        attempts     INTEGER NOT NULL DEFAULT 0,
+        last_error   TEXT,
+        received_at  TEXT NOT NULL,
+        processed_at TEXT,
+        PRIMARY KEY (source_node, envelope_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_federation_inbox_receipts_status ON federation_inbox_receipts(status, received_at);
+    `);
+
     // v2.151.0 — the server name in this server's people's addresses in
     // signed (format-2) pings, fixed when the first one is sent, so a later
     // rename can't make them unreadable.
@@ -11588,14 +11611,65 @@ export class DatabaseSQLite {
     `).run(now, messageId);
   }
 
+  // ---- CORTEX-FED-001: receipts keyed by (sender, envelope id) ----
+
+  /**
+   * What this server did with a message from `sourceNode` with envelope `id`:
+   * 'processed', 'rejected', 'received' (tried, not applied) or null (never
+   * seen). A row from before the receipts table counts only if that same
+   * server sent it, and only once it was processed: a pre-upgrade row left at
+   * 'received' was a failure, and a retry of it is applied now.
+   */
+  federationInboxStatus(sourceNode, id) {
+    const row = this.db.prepare('SELECT status FROM federation_inbox_receipts WHERE source_node = ? AND envelope_id = ?').get(sourceNode, id);
+    if (row) return row.status;
+    const legacy = this.db.prepare('SELECT status FROM federation_inbox_log WHERE id = ? AND source_node = ?').get(id, sourceNode);
+    return legacy?.status === 'processed' || legacy?.status === 'rejected' ? legacy.status : null;
+  }
+
+  /** A try at applying a message is starting: the row exists, its count goes up. Committed on its own. */
+  recordFederationInboxAttempt({ sourceNode, id, messageType }) {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT INTO federation_inbox_receipts (source_node, envelope_id, message_type, status, attempts, received_at)
+      VALUES (?, ?, ?, 'received', 1, ?)
+      ON CONFLICT(source_node, envelope_id) DO UPDATE SET attempts = attempts + 1
+    `).run(sourceNode, id, String(messageType).slice(0, 100), now);
+  }
+
+  /** Applied ('processed') or refused for good ('rejected', with why). Runs inside the message's transaction. */
+  finishFederationInbox(sourceNode, id, status, reason = null) {
+    if (status !== 'processed' && status !== 'rejected') throw new Error('finishFederationInbox: bad status');
+    const r = this.db.prepare(`
+      UPDATE federation_inbox_receipts SET status = ?, processed_at = ?, last_error = ?
+      WHERE source_node = ? AND envelope_id = ? AND status = 'received'
+    `).run(status, new Date().toISOString(), reason ? String(reason).slice(0, 300) : null, sourceNode, id);
+    if (r.changes !== 1) throw new Error('finishFederationInbox: the receipt is not waiting');
+  }
+
+  /** The try failed and was rolled back: say why, so it can be seen. The row stays 'received'. */
+  failFederationInbox(sourceNode, id, reason) {
+    this.db.prepare(`
+      UPDATE federation_inbox_receipts SET last_error = ? WHERE source_node = ? AND envelope_id = ? AND status = 'received'
+    `).run(String(reason || 'failed').slice(0, 300), sourceNode, id);
+  }
+
+  /** Messages that arrived before the receipts table and were never applied: past losses, reported once at boot. */
+  countLegacyUnprocessedInbox() {
+    return this.db.prepare("SELECT COUNT(*) AS n FROM federation_inbox_log WHERE status = 'received'").get().n;
+  }
+
   cleanupOldInboxLog(daysOld = 30) {
     const cutoff = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1000).toISOString();
 
     const result = this.db.prepare(`
       DELETE FROM federation_inbox_log WHERE received_at < ?
     `).run(cutoff);
+    // Receipts are kept as long, well past any sender's retries (about 13
+    // hours, or 7 days after a refused signature).
+    const receipts = this.db.prepare('DELETE FROM federation_inbox_receipts WHERE received_at < ?').run(cutoff);
 
-    return result.changes;
+    return result.changes + receipts.changes;
   }
 
   // ============ Account Invitations (v2.67.0) ============
