@@ -163,6 +163,7 @@ Cortex supports PIN-protected hidden waves (Ghost Protocol). These waves:
 - **Unconfirmed email follow sign-ups** — deleted after 7 days
 - **Direct call history** — deleted after 90 days (v2.145.0)
 - **Client version reports** — deleted 90 days after an install last reported (v2.146.0)
+- **Messages on their way to allied servers** — every message for another server is written to an outgoing queue before it is sent, and retried until it arrives, for up to 7 days. A delivered one is deleted 7 days after it was written. One that did not arrive (it ran out of time, or the server was blocked or removed, or is no longer in the conversation) is kept 30 days, so the administrator can see it and send it again; one the other server refused is kept 30 days without its contents. Administrators see only the type of each message, the server and why it did not arrive, never its contents. A message for a server that is suspended waits for it and is sent if the server is restored within 7 days. A ping deleted or expired before it was sent is never sent (2026-12, CORTEX-FED-002). Received messages are recorded by sender and id, without their contents, for 30 days, so that a repeat is not applied twice.
 - **Account data** — retained until you delete your account
 
 ---

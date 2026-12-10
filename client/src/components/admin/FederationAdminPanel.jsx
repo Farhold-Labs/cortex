@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { LoadingSpinner } from '../ui/SimpleComponents.jsx';
 import { formatError, CONFIRM_DIALOG, FEDERATION } from '../../../messages.js';
 import CollapsibleSection from '../ui/CollapsibleSection.jsx';
+import FederationDeliverySection from './FederationDeliverySection.jsx';
 
 // A key's id as admins compare it: groups of four.
 const formatKeyId = (id) => (id ? id.match(/.{1,4}/g).join(' ') : '—');
@@ -470,6 +471,13 @@ const FederationAdminPanel = ({ fetchAPI, showToast, isMobile, refreshTrigger = 
         <span>{FEDERATION.activeCount}: <span style={{ color: 'var(--accent-green)' }}>{status?.activeNodes || 0}</span></span>
       </div>
     </CollapsibleSection>
+
+    {/* Delivery: what waits, what arrived, what did not (CORTEX-FED-001/002) */}
+    {status?.enabled && (
+    <CollapsibleSection title={FEDERATION.deliverySection} isOpen={openGroup === 'delivery'} onToggle={() => toggleGroup('delivery')} isMobile={isMobile}>
+      {openGroup === 'delivery' && <FederationDeliverySection fetchAPI={fetchAPI} showToast={showToast} isMobile={isMobile} />}
+    </CollapsibleSection>
+    )}
 
     {/* Cover Traffic Section (v2.28.0) */}
     {status?.enabled && (

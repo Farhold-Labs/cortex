@@ -5,6 +5,94 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.183.0] - 2026-12-10
+
+### Security
+- **[SECURITY] A message from an allied server is acknowledged only once it is applied (CORTEX-FED-001).**
+  - **Before:** the inbox wrote a row when a message arrived and answered any later copy with that id "duplicate". When handling failed, the sender's retry was told "duplicate", marked delivered, and the message was lost with no trace. That could be someone leaving a wave (so the key they held was never renewed), a deletion, or a key renewal.
+  - **Now a 2xx means one of three things:**
+    - **applied:** its writes and its receipt committed in one transaction;
+    - **refused for good:** recorded with why, such as a malformed message, a wave the sender isn't in, or plain text into an encrypted wave;
+    - **already one of those.**
+  - **A failure** rolls back everything the try wrote, answers 500 and is recorded with its reason. The sender's retry is then applied.
+  - **Live updates, push, relays and messages to other servers** go out only after the commit. A rolled-back try sends nothing, and a retried message goes out once.
+  - **Messages are known by their sender and id together** (`federation_inbox_receipts`, a new table). One ally can no longer suppress another's message by sending its id first.
+  - **Two copies at once:** the check is repeated inside the transaction, and a receipt is finished only while it is waiting. So two copies arriving together are applied once, even if an `await` is ever added before the transaction. The transaction is synchronous, so an `await` inside it fails at once.
+  - **Earlier messages:** those received before this release and never applied are counted at start. Their contents were never stored, so they can't be replayed.
+  - **Compatibility:** the wire is unchanged. Older senders treat every 2xx as delivered and retry a 500, which is what these answers expect.
+  - **Verified:** `tests/federation-inbox-integrity.test.cjs`, 15 tests on a disposable server with signed envelopes from fake allies. Each part of the fix has a counterfactual that removes it from a copy of the server:
+    - acknowledging a message only seen loses it;
+    - without the transaction, a partly failed "member left" leaves them removed, and the retry never renews the key;
+    - without holding effects back, a rolled-back try still notifies, and the retry notifies again;
+    - deduplicating by id alone lets one ally suppress another;
+    - without the checks inside the transaction, two concurrent copies are both applied.
+- **[SECURITY] Messages to allied servers are written down before they are sent, and retried until they arrive, are refused, or run out of time (CORTEX-FED-002).**
+  - **Before:**
+    - most messages to another server were tried once, from memory, and queued only if that try threw;
+    - a relay from a wave's server to its other servers was never retried;
+    - so was a key change announcement, a withdrawn invitation, a bot's ping to the wave's server, an alert deletion and alert subscriptions;
+    - an alert create or update answered with an error counted as delivered;
+    - a message being sent when the process stopped was lost;
+    - two overlapping queue runs sent the same message again (ten times, against a slow ally, in the lab);
+    - a refusal (403) was retried five times;
+    - an ally unreachable for more than about 13 hours lost what it missed;
+    - a suspended ally was skipped, so it never got what was said while it was suspended.
+  - **Now: an outbox.**
+    - Every message to an ally is a row in `federation_queue` before it is sent. Inside an inbox transaction, the row is written with that transaction.
+    - A sender claims the row (`sending`, `claimed_until`, new columns), so one sender at a time sends it. A sender that dies leaves a claim that runs out, and the row is sent again.
+    - Answers are told apart:
+      - delivered;
+      - refused for good (`rejected`, not retried, contents dropped);
+      - the key disagreement of v2.147.0 (401, retried for the window);
+      - temporary (backed off 5, 25, then every 60 minutes).
+    - One failure holds that ally's other rows for 30 s, doubling to 15 minutes. Against an ally that is down, 15 messages over 30 minutes produced at most 10 tries, then all arrived.
+  - **Retry window: 7 days.** A suspended ally is sent nothing, but its messages wait and go out if it is restored within the window (owner decision, 2026-12-09). Blocking or removing an ally cancels what waited for it.
+  - **Checked again when sent.** A message about a wave isn't sent to an ally that is no longer one of the wave's servers, and a ping deleted or expired since is never sent.
+  - **Visible:** what did not arrive (refused, expired, cancelled) is kept 30 days instead of being deleted after 7 unseen. Administrators see it under Federation → DELIVERY (`GET /api/admin/federation/queue`, with messages received but not applied), never with contents, and can send an expired one again (`POST /api/admin/federation/queue/:id/retry`).
+  - **Compatibility:** the wire is unchanged. A receiver of any version answers as before. A Cortex sender before this treats 200 `{ rejected: true }` as delivered, which is also final.
+  - **Verified: `tests/federation-delivery.test.cjs`,** with real servers, two or three, in the new federation lab (`tests/lib/federation-lab.cjs`). The lab:
+    - runs in a network namespace with only loopback (bubblewrap), and refuses to run outside one;
+    - has links the test breaks, slows, hangs or makes ambiguous;
+    - has faults and crashes inside the servers, and a clock it moves.
+  - **Reproductions:** the same file run against v2.182.0's server fails the 9 scenarios marked `[defect]`, each on the assertion its name states, and passes the rest. There are counterfactuals for:
+    - the claim;
+    - telling refusals from temporary failures;
+    - the check at sending, which also keeps an administrator's "send again" from bringing back a deleted ping.
+  - **`federation-audience`'s counterfactual** now removes the outbox's audience check as well as the targeting. The outbox alone already stops a broadcast to a server outside the wave.
+  - **CI** installs bubblewrap for the lab.
+  - **Corrected after independent review (2026-12-09), five ways a message could still be lost or misreported:**
+    - **A wave broadcast's history could be half applied.** One ping that failed to store was caught and skipped, and the rest committed as processed, so the retry was a duplicate and that history never arrived. Now a failure to write rolls the whole message back for the sender to retry. Only a ping that can never be stored (malformed) is skipped, and counted. The same applies to an invitation's notice.
+    - **A lost refusal could become delivery.** A duplicate answered `{ duplicate: true }` whether the first copy was applied or refused. If the refusal's answer was lost, the sender took the duplicate as delivered (and, for a broadcast, recorded the ally as having the wave). A duplicate of a refused message now says `rejected: true` again.
+    - **An answer's body had no deadline.** The 15 s timeout ended when headers arrived, and the queue then waited on the body for ever. A body that stalled held every ally's messages. Any 2xx was delivery, even a page from a proxy. Now the whole answer must arrive within the 15 s and 16 KB, and only `{ success: true }` (which every receiver gives) is an acknowledgement. The reason kept for administrators is the status and the ally's error code, never its body.
+    - **A broadcast that waited went out as it was written.** Its audience and history were a snapshot, so a ping deleted meanwhile could arrive on an ally that had never been told of the deletion. Now a broadcast is rebuilt from the wave at each try, under the same id. Its history never includes deleted pings.
+    - **An action and its outgoing messages committed separately.** A ping, an edit, a key change, an invitation or a setting was committed first and its queue rows written after, so a process that stopped in between, or code that threw, lost the messages with nothing to retry or report. Now each is written in one transaction with its rows (`commitWithOutbox`, the inbox's way of holding live updates, push and first tries until the commit).
+    - **Verified:** six lab scenarios marked `[review 3A]`. Each fails against the server of the reviewed commit, `d518824`, for the reason in its name, and passes here.
+  - **Corrected after the second review (2026-12-10), three gaps left in committing together:**
+    - **A failed queue write could still be hidden.** `sendWaveInvite`, `broadcastWaveToAlliedNodes` and `sendWaveKeysTo` were `async`, so a throw while writing a row became a rejected promise the transaction never saw, and the invitation, setting or key change committed without its message. They are now synchronous up to the row and return a promise only for the result. A row that can't be written rolls the action back (500, or `notInvited` when a wave was made).
+    - **A remote key grant could settle with nothing sent.** When the asker's server couldn't be sent to, no grant was queued but the request was settled, and its settlement announced. Now it is settled only once the grant's row is written; otherwise it stays open for a device to answer later (409 `ALLY_UNAVAILABLE`). The same applies to a grant the wave's server passes on.
+    - **Promotion.** Its privacy was written before, and apart from, its origin and broadcast rows. Rows were written only when an ally was active, so a wave promoted while every ally was suspended never reached them. Now all of it commits together, and the broadcast's own rule (`federationMayQueue`) decides who gets a row. The rebroadcast route's origin write is in the same transaction as its rows.
+    - **Verified:** three lab scenarios marked `[review 3A r2]`, each failing against `b0f3ed9` for the reason in its name, plus a test and counterfactual for the grant in `e2ee-across-servers`.
+  - **Corrected after the third review (2026-12-10):**
+    - **A relayed key grant that couldn't be passed on was acknowledged.** The wave's server left its request open but answered the copy's server "processed", and that server, having settled its own request when it queued the relay, stopped retrying. Now the message fails (500, rolled back) while the asker's server can't be sent to, and the copy's server retries it within the 7-day window.
+    - **A failed queue write could still end the server.** Express 4 doesn't catch a rejected async handler. Every async route that reaches the outbox now answers 500 instead (`guardAsyncRoute`): alerts and alert subscriptions, wave creation, invitations sent, answered and accepted, travellers, leaving or removing participants, remote key grants and encrypting.
+    - **Accepting an encrypted invitation** still stands if its key request can't be written. The wave's server has already recorded the acceptance; the request and its message roll back together, and the device asks for the key when a ping won't open.
+    - **Leaving a copy** writes its notice before changing the participation cache, so a failed write leaves nothing half done in memory.
+    - **The app says when invitations to people on other servers couldn't be saved** (`notInvited`).
+    - **Verified:** `[review 3A r3]` in the lab (failing against `425a710`); a held relayed grant and its counterfactual in `e2ee-key-relay`; acceptance without its key request and its counterfactual in `e2ee-across-servers`.
+  - **Corrected after the fourth review (2026-12-10):**
+    - **A failed acceptance used the invitation up.** The wave's server deleted the invitation before writing the acceptance, so when a row couldn't be written the acceptance rolled back but the invitation stayed deleted, and trying again was answered `INVITATION_GONE` as if it had been withdrawn. Now it is consumed in the acceptance's own transaction, looked up again there because the protocol check before it waits, and the list change is sent only after the commit. Declining, and refusing a server that can't take part in an encrypted wave, still consume it at once.
+    - **Verified:** a failed acceptance, its retry and its counterfactual in `e2ee-across-servers`.
+  - **The DELIVERY panel, checked in a browser (2026-12-10):** headless Chrome against a disposable server with synthetic rows in every state, at desktop and phone sizes. SEND AGAIN puts a message that gave up back to waiting. Two fixes:
+    - **An incoming message this server refused said "refused by the ally".** It now says "refused here".
+    - **The counts broke inside words on a phone** ("refused by t / he ally"); they now wrap between words, and only a long server name breaks.
+
+### Documentation
+- **`docs/API.md`: a stale bot-key confirmation answers 200 with `retiredOld: false`, not 409.** The behaviour was right; the receipt paragraph promised 409 for every kind. Found by the independent v2.182.0 integration inspection.
+
+### Upgrading
+- **This release migrates:** it adds `federation_inbox_receipts` and the `federation_queue` columns `claimed_until` and `finished_at`, at boot and idempotently. Take a verified database backup first (`tools/backup-release-db.sh 2.183.0`).
+- **Allies on older versions keep working.** When this server can't apply a message it answers 500, and older senders retry that as before, within their own shorter window (about 13 hours). The full guarantees hold between servers that are both on 2.183.0 or later.
+
 ## [2.182.0] - 2026-12-09
 
 ### Fixed

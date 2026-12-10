@@ -386,7 +386,9 @@ token that did not work).
 **Confirmations name what they confirm (2026-12).** Each waiting replacement has a `revision`.
 - **Where it comes from:** the answer that made it (`revision` beside `pendingConfirm` or `oldKeyActive`), and `pending.revision` in `GET /api/e2ee/recovery` and `GET /api/e2ee/identity`.
 - **How to confirm:** send `{ revision }` with the confirmation. Only that replacement is put in place, together with anything it carries (an E2EE recovery key's identity wrap), in one transaction.
-- **A different or missing `revision`:** 409 and nothing changes. The codes are `RECOVERY_STALE`, `RECOVERY_CODES_STALE`, `KEYPAIR_STALE`, or `retiredOld: false` for a bot. That covers a newer replacement made meanwhile, one already confirmed, and an app that sends none.
+- **A different or missing `revision`:** nothing changes. That covers a newer replacement made meanwhile, one already confirmed, and an app that sends none.
+  - Recovery key, recovery codes and keypair answer 409, with the codes `RECOVERY_STALE`, `RECOVERY_CODES_STALE` and `KEYPAIR_STALE`.
+  - A bot key's confirmation answers **200** with `retiredOld: false`, and the old key stays in place. Check that field, not the status.
 - **A failed write:** 500, with the current credential and the waiting one both kept.
 - **Sign-in with a waiting MFA code, or a bot using its new key:** the code or key itself names its replacement.
 
@@ -1957,7 +1959,7 @@ People on other servers are asked, on their own server. Nothing of the wave is s
 - **`GET /api/wave-invitations`** includes invitations from other servers: `{ id: 'finv-…', kind: 'federated', waveTitle, originNode, invitedBy: { id, handle: 'h@server', displayName, avatar }, members: [], memberCount, createdAt, expiresAt }`.
 - **`POST /api/wave-invitations/finv-…/accept`** answers the wave's server first; only then is the wave made here and its history fetched → `{ success, wave }`. 410 `INVITATION_GONE` (withdrawn, expired or the wave deleted; the invitation is removed), 409 `ORIGIN_OUTDATED` (that server runs a version before v2.137.0), 409 `NOT_ALLIED`, 502 `ORIGIN_UNREACHABLE` (kept; try again), 403 if either has blocked the other since.
 - **`POST /api/wave-invitations/finv-…/decline`** `{ block? }` tells the wave's server no, never whether it was a block. A block of someone on another server is kept by their address (`remote_blocks`).
-- **Federation, `POST /api/federation/wave-invitations/answer`** (signed) `{ originWaveId, handle, accepted }`, from the invitee's server → `{ ok, accepted, wave? }`. Answered only if this server asked that person on that server (404 `INVITATION_GONE` otherwise); accepting makes the server one of the wave's (`wave_federation`), so it gets pings and may fetch the history (`/api/federation/wave-backfill`).
+- **Federation, `POST /api/federation/wave-invitations/answer`** (signed) `{ originWaveId, handle, accepted }`, from the invitee's server → `{ ok, accepted, wave? }`. Answered only if this server asked that person on that server (404 `INVITATION_GONE` otherwise); accepting makes the server one of the wave's (`wave_federation`), so it gets pings and may fetch the history (`/api/federation/wave-backfill`). Accepting consumes the invitation in the same transaction as the server and its messages, so a 500 leaves it to be answered again (CORTEX-FED-002).
 - **Inbox `wave_invite`** carries `invitedBy` and `memberCount`; the receiver stores a question (no copy, no participant), declines silently if the invitee blocked the inviter, and answers at once if they are already in it. **Inbox `wave_invite_withdrawn`** `{ originWaveId, handle }` removes the question.
 - **`POST /api/users/:id/block`** works for someone on another server (`id` from `remote_users`); `GET /api/users/blocked` lists them with `nodeName`. Before v2.137.0 such a block failed its foreign key and was not saved.
 
@@ -3900,19 +3902,46 @@ Receive signed messages from other servers. This is the main entry point for fed
 | `user_profile` | User profile update | `{ user }` |
 | `heartbeat` | Connectivity test | `{}` |
 
-**Response (200 OK):**
+**Responses.** A 2xx tells the sender to stop retrying, so it is given only when the message is settled (2026-12, CORTEX-FED-001):
 
-```json
-{
-  "success": true,
-  "processed": true
-}
-```
+| Answer | Meaning | The sender |
+|---|---|---|
+| `200 { success: true, processed: true }` | Applied: its writes and its receipt committed together. Live updates, push and messages to other servers go out after the commit. A write that fails, such as one ping of a wave broadcast's history, rolls the whole message back (`500`); only a part that can never be stored, such as a malformed ping, is skipped. | stops |
+| `200 { success: true, rejected: true }` | Refused for good, such as a malformed payload, a wave the sender isn't in, or plain text into an encrypted wave. Recorded with the reason. | stops |
+| `200 { success: true, duplicate: true }` | This sender's message with this `id` was already applied. Nothing is done again. | stops |
+| `200 { success: true, duplicate: true, rejected: true }` | It was already refused. The refusal is repeated, so a sender whose first answer was lost does not take the duplicate for delivery. (v2.182.0 answered `{ success: true, duplicate: true }` here too.) | stops |
+| `500 { error }` | Not applied: everything it wrote was rolled back and nothing went out. The failure is recorded. | retries, and the retry is applied |
+| `400` | No `id` or `type`. | — |
 
 **Notes:**
 
-- Messages are idempotent (duplicate IDs return success without reprocessing)
-- Rate limit: 500 requests per minute per node
+- **Messages are known by their sender and `id` together.** The same `id` from two servers is two messages.
+- **Every try is recorded** in `federation_inbox_receipts`, with its status, attempts and last error, for 30 days. That is longer than any sender retries.
+- **Earlier messages:** those that arrived before 2026-12 and were never applied are counted in a warning at start. Their contents were never stored, so they can't be replayed.
+- **Rate limit:** 500 requests per minute per node.
+
+**How a Cortex sender treats the answer (2026-12, CORTEX-FED-002).** Every message is written to the sender's outgoing queue before it is sent, and one sender at a time claims it:
+
+| Answer | Sender |
+|---|---|
+| 2xx with `{ success: true }` | Delivered, unless `rejected: true`, which is recorded as refused. Not sent again. |
+| 2xx without it | Not an acknowledgement (a page from a proxy in the way, a body that failed or didn't parse): temporary. |
+| 401 | The servers disagree about a key (v2.147.0). Tried again without counting an attempt, until the retry window ends. |
+| 408, 409, 425, 429, 5xx, no answer | Temporary. "No answer" includes an answer whose body doesn't finish within the request's 15 s, or is larger than 16 KB. Tried again after 5, 25, then every 60 minutes. One failure holds that ally's other messages for 30 s, doubling to 15 minutes, so a server that is down is probed rather than flooded. |
+| any other 4xx (403 included) | Refused for good. Recorded, and not retried. |
+
+- **Retry window:** 7 days from when the message was written. After that it is recorded as `expired`.
+- **A suspended ally** is sent nothing. Its messages wait, without using attempts, and are sent if it is restored within the window.
+- **Blocking or removing an ally** cancels what waited for it, including if it is unblocked or paired again later.
+- **A message about a wave is checked again when it is sent.** If the ally is no longer one of the wave's servers, or the ping was deleted or has expired, it is cancelled.
+- **A wave broadcast is the wave as it is when sent.** Its audience, settings and history are rebuilt at each try under the same message `id`, never sent as the snapshot written to the queue. History leaves out deleted and expired pings.
+- **An action and its outgoing messages commit together.** The ping, edit, key change, invitation or setting is written in the same transaction as its rows in the queue, so a process that stops between them loses neither.
+  - **A row that can't be written rolls its action back** (since review round 2). `POST /api/waves/:id/invite-federated` → 500 `INVITE_NOT_SAVED`, with nobody invited. `POST /api/waves` keeps the wave and lists the people elsewhere under `notInvited`, to invite again. `PUT /api/waves/:id`, `POST /api/waves/:id/broadcast` and `/rebroadcast` → 500.
+  - **Promoting a wave** (`PUT /api/waves/:id` with `privacy: 'crossServer'`) writes its privacy, audience, origin and broadcast rows together, with a row for each ally the broadcast goes to, suspended ones included; they get it once restored.
+  - **`POST /api/waves/:id/key-grant-remote`** settles the request only when the grant's row is written. If the server it goes to can't be sent to (pending or blocked), nothing is queued and the request stays open: 409 `ALLY_UNAVAILABLE`, `stored: 0`. A grant passed on by the wave's server (inbox `wave_key_grant_relay`) is not acknowledged while the asker's server can't be sent to: the inbox answers 500 and the sending server retries it.
+  - **Accepting an encrypted invitation** (`POST /api/wave-invitations/:id/accept`) succeeds even if its key request can't be written; the device asks later (`POST /api/waves/:id/key-request`).
+  - **Every async route that writes to the outbox** answers 500 when a write fails, rather than leaving the request unanswered.
+- **The reason recorded** for a message that wasn't delivered is the status and the ally's error code, at most 160 characters. The ally's answer body is not stored.
 
 ---
 
@@ -4117,6 +4146,56 @@ Remove a federation node.
 
 ---
 
+#### GET /api/admin/federation/queue
+
+Delivery in both directions (2026-12, CORTEX-FED-001, CORTEX-FED-002). Message contents are never returned.
+
+**Authentication:** Required (Admin)
+
+**Response (200 OK):**
+
+```json
+{
+  "retryWindowDays": 7,
+  "outgoing": [{ "node": "b.example", "status": "delivered", "n": 12 }],
+  "outgoingProblems": [{ "id": "…", "targetNode": "b.example", "messageType": "new_ping", "status": "expired",
+                        "attempts": 9, "lastError": "fetch failed (gave up after the retry window)",
+                        "createdAt": "…", "finishedAt": "…" }],
+  "incoming": [{ "node": "b.example", "status": "processed", "n": 30 }],
+  "incomingProblems": [{ "sourceNode": "b.example", "envelopeId": "…", "messageType": "ping_edited", "status": "rejected",
+                        "attempts": 1, "lastError": "no copy of that wave here", "receivedAt": "…" }]
+}
+```
+
+- **Outgoing states:**
+  - `pending`: waiting;
+  - `sending`: claimed;
+  - `delivered`;
+  - `rejected`: refused by the ally;
+  - `expired`;
+  - `cancelled`;
+  - `failed`: from before 2026-12.
+- **Incoming states:**
+  - `received`: tried and not applied;
+  - `processed`;
+  - `rejected`.
+- **Kept:** undelivered and refused messages for 30 days, delivered ones for 7.
+
+---
+
+#### POST /api/admin/federation/queue/:id/retry
+
+Send again a message that `expired`, `failed` or was `cancelled`, to an ally that is active now. Its retry window starts again, and it is tried at once. It is still checked against the wave first: a ping deleted since then is not sent.
+
+**Authentication:** Required (Admin)
+
+**Responses:**
+- `200 { success: true }`;
+- `409 NOT_RETRIABLE`: a refused message, one already delivered or waiting, or an ally that isn't active;
+- `503`: the queue could not be written.
+
+---
+
 #### POST /api/admin/federation/nodes/:id/handshake
 
 Initiate handshake with a federation node to exchange public keys.
@@ -4190,8 +4269,9 @@ curl -X POST https://other-server.com/api/federation/inbox \
 | `remote_users` | Cached profiles from other servers |
 | `remote_pings` | Cached pings from federated waves |
 | `wave_federation` | Wave-to-node relationships |
-| `federation_queue` | Outbound message queue with retries |
-| `federation_inbox_log` | Inbound message deduplication |
+| `federation_queue` | The outbox: every outgoing message, claimed before sending, with its outcome (2026-12) |
+| `federation_inbox_receipts` | What the inbox did with each message, by sender and id (2026-12) |
+| `federation_inbox_log` | Inbound deduplication before 2026-12, read only |
 
 ---
 

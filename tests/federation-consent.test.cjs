@@ -110,6 +110,10 @@ async function run({ noInvitationCheck = false, noHomeBlockCheck = false, noEncr
       const check = "&& db.findRemoteWaveInvitation(wave.id, sourceNode.nodeName, handle);";
       assert.ok(src.includes(check), 'counterfactual: could not find the invitation check');
       src = src.replace(check, "&& (db.findRemoteWaveInvitation(wave.id, sourceNode.nodeName, handle) || { id: 'claimed' });");
+      // The acceptance checks again inside its transaction (review 3A round 4).
+      const recheck = '    if (!still || still.id !== invitation.id || !db.deleteRemoteWaveInvitation(invitation.id)) return false;\n';
+      assert.ok(src.includes(recheck), 'counterfactual: could not find the recheck');
+      src = src.replace(recheck, '    void still;\n');
     }
     if (noHomeBlockCheck) {
       const check = "// Blocked: declined, and the inviter is not told why.\n        if (";

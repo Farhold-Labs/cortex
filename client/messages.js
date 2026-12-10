@@ -302,6 +302,23 @@ export const FEDERATION = {
   failedToDeclineRequest: "Failed to decline docking request",
   failedToInviteTravelers: "Failed to invite travelers",
 
+  // Delivery (CORTEX-FED-001, CORTEX-FED-002)
+  deliverySection: "DELIVERY",
+  deliveryIntro: (days) => `Messages to allies are kept and retried for ${days} days. What did not arrive stays here for 30 days.`,
+  deliveryOutgoing: "Outgoing",
+  deliveryIncoming: "Incoming",
+  deliveryProblems: "Not delivered, refused or not applied",
+  deliveryNothing: "Nothing undelivered.",
+  deliveryResend: "SEND AGAIN",
+  deliveryResent: "Queued to send again",
+  deliveryResendFailed: "Could not send it again",
+  deliveryLoadFailed: "Could not load delivery status",
+  deliveryStates: {
+    pending: "waiting", sending: "sending", delivered: "delivered", rejected: "refused by the ally",
+    expired: "gave up", cancelled: "cancelled", failed: "failed", received: "not applied", processed: "applied",
+  },
+  deliveryStatesIn: { rejected: "refused here" },
+
   // Cover Traffic (v2.28.0)
   coverTrafficSection: "COVER TRAFFIC",
   runningDark: "RUNNING DARK",

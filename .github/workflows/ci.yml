@@ -66,6 +66,17 @@ jobs:
       - name: Verify generated schema is current
         run: node tools/generate-schema.mjs --check
 
+      # The federation lab (tests/lib/federation-lab.cjs) runs its servers in a
+      # network namespace with only loopback, and refuses to run without one:
+      # loopback alone is not isolation. bubblewrap provides the namespace;
+      # Ubuntu restricts unprivileged user namespaces, which it needs.
+      - name: Install bubblewrap for the isolated federation lab
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc true
+
       # Several suites boot a disposable Cortex against a temporary SQLite file,
       # so this exercises real HTTP, WebSocket and migration paths, not stubs.
       - name: Run tests
