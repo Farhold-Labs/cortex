@@ -516,6 +516,19 @@ db.claimFederationMessage = (id) => {
     await L.waitFor(() => L.sql('b', 'SELECT id FROM waves WHERE title = ?', title).length === 1, 'the promoted wave on b, after the ally was restored');
   });
 
+  test('[review 3A r3] leaving a copy whose notice cannot be written is refused, and the server stays up', { timeout: 120000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
+    const bobId = L.sql('b', "SELECT id FROM users WHERE handle = 'bob'")[0].id;
+    L.fault('b', 'queueFederationMessage');
+    const r = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/${bobId}`, { as: 'bob' }).catch(err => ({ status: null, error: err.message }));
+    await L.sleep(500);
+    assert.equal(L.exited('b'), false, 'b is still running');
+    assert.equal(r.status, 500, `refused: ${JSON.stringify(r)}`);
+    const stillIn = (await L.api('b', 'GET', `/api/waves/${w.copies.b}`, { as: 'bob' })).status;
+    assert.equal(stillIn, 200, 'nothing half-done: bob is still in the copy, and can leave again');
+  });
+
   // ------------------------------------------- what administrators see
 
   (process.env.CORTEX_LAB_SERVER ? test.skip : test)('administrators see what was refused or expired, and can send an expired one again', { timeout: 180000 }, async (t) => {

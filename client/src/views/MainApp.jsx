@@ -2122,6 +2122,12 @@ function MainApp({ sharePingId }) {
       if (refusedCount) {
         showToastMsg(`${refusedCount} ${refusedCount > 1 ? 'people' : 'person'} could not be added.`, 'warning');
       }
+      // The invitations to people on other servers couldn't be saved; the
+      // wave stands and they can be invited again from it.
+      const notInvited = created?.notInvited?.length || 0;
+      if (notInvited) {
+        showToastMsg(`${notInvited} ${notInvited > 1 ? 'people' : 'person'} on other servers ${notInvited > 1 ? 'were' : 'was'} not invited. Invite them again from the ${T.wave}.`, 'warning');
+      }
       loadWaves();
       loadCommunityChannels();
     } catch (err) {

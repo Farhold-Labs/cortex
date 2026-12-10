@@ -3936,7 +3936,9 @@ Receive signed messages from other servers. This is the main entry point for fed
 - **An action and its outgoing messages commit together.** The ping, edit, key change, invitation or setting is written in the same transaction as its rows in the queue, so a process that stops between them loses neither.
   - **A row that can't be written rolls its action back** (since review round 2). `POST /api/waves/:id/invite-federated` → 500 `INVITE_NOT_SAVED`, with nobody invited. `POST /api/waves` keeps the wave and lists the people elsewhere under `notInvited`, to invite again. `PUT /api/waves/:id`, `POST /api/waves/:id/broadcast` and `/rebroadcast` → 500.
   - **Promoting a wave** (`PUT /api/waves/:id` with `privacy: 'crossServer'`) writes its privacy, audience, origin and broadcast rows together, with a row for each ally the broadcast goes to, suspended ones included; they get it once restored.
-  - **`POST /api/waves/:id/key-grant-remote`** settles the request only when the grant's row is written. If the server it goes to can't be sent to (pending or blocked), nothing is queued and the request stays open: 409 `ALLY_UNAVAILABLE`, `stored: 0`. The same holds for a grant passed on by the wave's server (`wave_key_grant_relay`).
+  - **`POST /api/waves/:id/key-grant-remote`** settles the request only when the grant's row is written. If the server it goes to can't be sent to (pending or blocked), nothing is queued and the request stays open: 409 `ALLY_UNAVAILABLE`, `stored: 0`. A grant passed on by the wave's server (inbox `wave_key_grant_relay`) is not acknowledged while the asker's server can't be sent to: the inbox answers 500 and the sending server retries it.
+  - **Accepting an encrypted invitation** (`POST /api/wave-invitations/:id/accept`) succeeds even if its key request can't be written; the device asks later (`POST /api/waves/:id/key-request`).
+  - **Every async route that writes to the outbox** answers 500 when a write fails, rather than leaving the request unanswered.
 - **The reason recorded** for a message that wasn't delivered is the status and the ally's error code, at most 160 characters. The ally's answer body is not stored.
 
 ---

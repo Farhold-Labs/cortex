@@ -13872,7 +13872,7 @@ app.get('/api/admin/alerts', authenticateToken, (req, res) => {
 });
 
 // Create alert (admin only)
-app.post('/api/admin/alerts', authenticateToken, async (req, res) => {
+app.post('/api/admin/alerts', authenticateToken, guardAsyncRoute('POST /api/admin/alerts', async (req, res) => {
   const admin = db.findUserById(req.user.userId);
   if (!requireRole(admin, ROLES.ADMIN, res)) return;
 
@@ -13958,10 +13958,10 @@ app.post('/api/admin/alerts', authenticateToken, async (req, res) => {
   });
 
   res.json({ success: true, alert });
-});
+}));
 
 // Update alert (admin only)
-app.put('/api/admin/alerts/:id', authenticateToken, async (req, res) => {
+app.put('/api/admin/alerts/:id', authenticateToken, guardAsyncRoute('PUT /api/admin/alerts/:id', async (req, res) => {
   const admin = db.findUserById(req.user.userId);
   if (!requireRole(admin, ROLES.ADMIN, res)) return;
 
@@ -14054,10 +14054,10 @@ app.put('/api/admin/alerts/:id', authenticateToken, async (req, res) => {
   });
 
   res.json({ success: true, alert });
-});
+}));
 
 // Delete alert (admin only)
-app.delete('/api/admin/alerts/:id', authenticateToken, async (req, res) => {
+app.delete('/api/admin/alerts/:id', authenticateToken, guardAsyncRoute('DELETE /api/admin/alerts/:id', async (req, res) => {
   const admin = db.findUserById(req.user.userId);
   if (!requireRole(admin, ROLES.ADMIN, res)) return;
 
@@ -14092,7 +14092,7 @@ app.delete('/api/admin/alerts/:id', authenticateToken, async (req, res) => {
   console.log(`🗑️ Alert deleted: "${alert.title}" by ${admin.handle}`);
 
   res.json({ success: true });
-});
+}));
 
 // Get active alerts for current user (for crawl bar)
 app.get('/api/alerts/active', authenticateToken, (req, res) => {
@@ -14125,7 +14125,7 @@ app.get('/api/admin/alert-subscriptions', authenticateToken, (req, res) => {
 });
 
 // Subscribe to alerts from a federated node (admin only)
-app.post('/api/admin/alert-subscriptions', authenticateToken, async (req, res) => {
+app.post('/api/admin/alert-subscriptions', authenticateToken, guardAsyncRoute('POST /api/admin/alert-subscriptions', async (req, res) => {
   const admin = db.findUserById(req.user.userId);
   if (!requireRole(admin, ROLES.ADMIN, res)) return;
 
@@ -14181,7 +14181,7 @@ app.post('/api/admin/alert-subscriptions', authenticateToken, async (req, res) =
   });
 
   res.json({ success: true, subscription });
-});
+}));
 
 // Update alert subscription (admin only)
 app.put('/api/admin/alert-subscriptions/:id', authenticateToken, async (req, res) => {
@@ -14222,7 +14222,7 @@ app.put('/api/admin/alert-subscriptions/:id', authenticateToken, async (req, res
 });
 
 // Delete alert subscription (admin only)
-app.delete('/api/admin/alert-subscriptions/:id', authenticateToken, async (req, res) => {
+app.delete('/api/admin/alert-subscriptions/:id', authenticateToken, guardAsyncRoute('DELETE /api/admin/alert-subscriptions/:id', async (req, res) => {
   const admin = db.findUserById(req.user.userId);
   if (!requireRole(admin, ROLES.ADMIN, res)) return;
 
@@ -14249,7 +14249,7 @@ app.delete('/api/admin/alert-subscriptions/:id', authenticateToken, async (req, 
     db.deleteAlertSubscription(subscriptionId);
   });
   res.json({ success: true });
-});
+}));
 
 // ============ Events Calendar Endpoints (v2.40.0) ============
 
@@ -22583,8 +22583,14 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           if (!give.length) break;
           // Settled only if the grant's row was written (review round 2): an
           // asker's server that can't be sent to leaves the request open.
+          // If the asker's server can't be sent to now, this message is not
+          // applied: it fails (500, rolled back) and the sending copy, which
+          // settled its own request when it queued the relay, keeps retrying
+          // it for the 7-day window. Acknowledging it here would let that copy
+          // drop the only grant on its way (review round 3). The request here
+          // stays open meanwhile, for members' devices to answer too.
           const q = queueWaveKeysTo(remoteReq.nodeName, 'wave_key_grant', { originWaveId: ours.id, userId: remoteReq.userId, keys: give, senderPublicKey: gSender, sender });
-          if (!q.queued) { console.warn(`🔑 Grant from ${sourceNode.nodeName} for ${remoteReq.userId}@${remoteReq.nodeName} not passed on: their server can't be sent to; the request stays open`); break; }
+          if (!q.queued) throw new Error(`grant for ${remoteReq.userId}@${remoteReq.nodeName} can't be passed on yet: their server can't be sent to`);
           if (give.length === remoteReq.versions.length) {
             db.settleRemoteWaveKeyRequest(remoteReq.id, sender.userId);
             announceRequestSettled(ours.id, remoteReq.id);
@@ -22960,7 +22966,7 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
 // so a server cannot join its people to a wave by claiming they accepted.
 // Accepting makes the server one of the wave's, which is what lets it
 // receive pings and fetch the history.
-app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, authenticateFederationRequest, async (req, res) => {
+app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, authenticateFederationRequest, guardAsyncRoute('POST /api/federation/wave-invitations/answer', async (req, res) => {
   const sourceNode = req.federationNode;
   const originWaveId = typeof req.body?.originWaveId === 'string' ? req.body.originWaveId : '';
   const handle = typeof req.body?.handle === 'string' ? req.body.handle : '';
@@ -23025,7 +23031,7 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
       servers: encryptedWave ? waveServersOf(wave.id) : undefined,
     },
   });
-});
+}));
 
 // Federation catch-up/backfill (origin side): serve a page of a wave's ping
 // history to a participant node that's re-syncing. Newest-first; the caller
@@ -25443,7 +25449,7 @@ app.post('/api/waves/reserve-id', authenticateToken, (req, res) => {
   res.json(reserveWaveId(JWT_SECRET, req.user.userId));
 });
 
-app.post('/api/waves', authenticateToken, async (req, res) => {
+app.post('/api/waves', authenticateToken, guardAsyncRoute('POST /api/waves', async (req, res) => {
   const title = sanitizeInput(req.body.title);
   if (!title) return res.status(400).json({ error: 'Title is required' });
 
@@ -25681,7 +25687,7 @@ app.post('/api/waves', authenticateToken, async (req, res) => {
   if (db.logActivity) db.logActivity(req.user.userId, 'create_wave', 'wave', wave.id, { ...getRequestMeta(req), privacy, title });
 
   res.status(201).json(result);
-});
+}));
 
 // ============ Verse-Wide broadcast (v2.83.0) ============
 //
@@ -26107,7 +26113,7 @@ app.delete('/api/waves/:id/mute', authenticateToken, (req, res) => {
 // Remove someone on another server from a wave (v2.138.0): the wave's owner,
 // its admins, or its group's admins. Their server takes them off its copy and
 // says how many are left there; at none, it is sent nothing more.
-app.delete('/api/waves/:id/travellers/:address', authenticateToken, async (req, res) => {
+app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRoute('DELETE /api/waves/:id/travellers/:address', async (req, res) => {
   const wave = db.getWave(sanitizeInput(req.params.id));
   if (!wave || !canAccessWaveFromCache(wave.id, req.user.userId)) return res.status(404).json({ error: 'Wave not found' });
   const may = wave.createdBy === req.user.userId
@@ -26150,10 +26156,10 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, async (req, 
   broadcastToWave(wave.id, { type: 'wave_updated', wave: { id: wave.id } });
   if (db.logActivity) db.logActivity(req.user.userId, 'remove_traveller', 'wave', wave.id, getRequestMeta(req), { nodeName: parsed.nodeName });
   res.json({ success: true, removed: !!answer.body?.removed, remainingThere: answer.body?.remaining ?? null });
-});
+}));
 
 // Invite federated participants to an existing wave
-app.post('/api/waves/:id/invite-federated', authenticateToken, async (req, res) => {
+app.post('/api/waves/:id/invite-federated', authenticateToken, guardAsyncRoute('POST /api/waves/:id/invite-federated', async (req, res) => {
   if (!FEDERATION_ENABLED) {
     return res.status(501).json({ error: 'Federation not enabled' });
   }
@@ -26257,7 +26263,7 @@ app.post('/api/waves/:id/invite-federated', authenticateToken, async (req, res) 
     },
     results,
   });
-});
+}));
 
 app.post('/api/waves/:id/archive', authenticateToken, (req, res) => {
   const waveId = sanitizeInput(req.params.id);
@@ -27582,11 +27588,18 @@ async function acceptFederatedInvitation(req, res, invitation) {
     const own = db.getUserPublicKey(user.id);
     const missing = copyMissingKeyVersions(localWave.id, user.id);
     if (own && missing.length) {
-      // The request and its message to the wave's server commit together (CORTEX-FED-002).
-      commitWithOutbox(() => {
-        db.upsertWaveKeyRequest(localWave.id, user.id, own);
-        forwardKeyRequest(localWave, user, missing);
-      });
+      // The request and its message to the wave's server commit together
+      // (CORTEX-FED-002). If they can't be written, neither is, and the
+      // acceptance still stands: the wave's server has already recorded it.
+      // The device asks for the key itself when a ping won't open (review round 3).
+      try {
+        commitWithOutbox(() => {
+          db.upsertWaveKeyRequest(localWave.id, user.id, own);
+          forwardKeyRequest(localWave, user, missing);
+        });
+      } catch (err) {
+        console.error(`[e2ee] key request on accepting ${localWave.id} not written; the device will ask: ${err.message}`);
+      }
     }
   }
 
@@ -27602,7 +27615,7 @@ async function acceptFederatedInvitation(req, res, invitation) {
   res.json({ success: true, wave: { id: localWave.id, title: localWave.title, privacy: localWave.privacy, encrypted: origin.encrypted === true } });
 }
 
-app.post('/api/wave-invitations/:id/accept', authenticateToken, async (req, res) => {
+app.post('/api/wave-invitations/:id/accept', authenticateToken, guardAsyncRoute('POST /api/wave-invitations/:id/accept', async (req, res) => {
   const id = sanitizeInput(req.params.id);
   if (id.startsWith('finv-')) {
     const remote = db.getFederatedWaveInvitation(id);
@@ -27631,7 +27644,7 @@ app.post('/api/wave-invitations/:id/accept', authenticateToken, async (req, res)
   broadcastToUser(req.user.userId, { type: 'wave_invitations_changed' });
   if (db.logActivity) db.logActivity(req.user.userId, 'accept_wave_invitation', 'wave', wave.id, getRequestMeta(req));
   res.json({ success: true, wave: { id: wave.id, title: wave.title, privacy: wave.privacy, encrypted: !!wave.encrypted } });
-});
+}));
 
 app.post('/api/wave-invitations/:id/decline', authenticateToken, (req, res) => {
   const id = sanitizeInput(req.params.id);
@@ -27962,7 +27975,7 @@ app.post('/api/waves/:id/participants', authenticateToken, inviteLimiter, async 
 });
 
 // Remove participant from wave
-app.delete('/api/waves/:id/participants/:userId', authenticateToken, async (req, res) => {
+app.delete('/api/waves/:id/participants/:userId', authenticateToken, guardAsyncRoute('DELETE /api/waves/:id/participants/:userId', async (req, res) => {
   const waveId = sanitizeInput(req.params.id);
   const userId = sanitizeInput(req.params.userId);
 
@@ -27981,12 +27994,15 @@ app.delete('/api/waves/:id/participants/:userId', authenticateToken, async (req,
     }
     if (!participation.isParticipant(waveId, userId)) return res.status(400).json({ error: 'User is not a participant' });
     // Leaving here and the notice to the wave's server commit together (CORTEX-FED-002).
+    // The notice's row is written first: removeParticipant also changes the
+    // in-memory participation cache, which a rollback doesn't undo, so it
+    // comes last, once nothing after it can fail (review round 3).
     const remaining = commitWithOutbox(() => {
+      const me = db.findUserById(userId);
+      const left = participation.getWaveParticipants(waveId).filter(id => id !== userId).length;
+      tellOriginMemberLeft(wave, me?.handle, left);
       participation.removeParticipant(waveId, userId);
       broadcastToWave(waveId, { type: 'participant_removed', waveId, userId, removedBy: userId, wasSelf: true });
-      const me = db.findUserById(userId);
-      const left = participation.getWaveParticipants(waveId).length;
-      tellOriginMemberLeft(wave, me?.handle, left);
       return left;
     });
     if (remaining === 0) dropEmptyFederatedCopy(wave);
@@ -28094,7 +28110,7 @@ app.delete('/api/waves/:id/participants/:userId', authenticateToken, async (req,
   if (db.logActivity) db.logActivity(req.user.userId, isSelf ? 'leave_wave' : 'remove_participant', 'wave', waveId, getRequestMeta(req), { removedUserId: userId });
 
   res.json({ success: true, participants });
-});
+}));
 
 // ============ Wave E2EE Key Routes (v1.19.0) ============
 
@@ -28644,7 +28660,7 @@ function validWrappedKeys(keys, max = 1000) {
 }
 
 // A member's device gives the key to someone on another server (origin side).
-app.post('/api/waves/:id/key-grant-remote', authenticateToken, async (req, res) => {
+app.post('/api/waves/:id/key-grant-remote', authenticateToken, guardAsyncRoute('POST /api/waves/:id/key-grant-remote', async (req, res) => {
   try {
     const waveId = req.params.id;
     const granterId = req.user.userId;
@@ -28725,7 +28741,7 @@ app.post('/api/waves/:id/key-grant-remote', authenticateToken, async (req, res) 
     console.error('Remote key grant error:', err);
     res.status(500).json({ error: 'Failed to grant wave key' });
   }
-});
+}));
 
 // Rotate wave key (when participant is removed)
 app.post('/api/waves/:id/key/rotate', authenticateToken, (req, res) => {
@@ -28877,7 +28893,7 @@ app.get('/api/waves/:id/participants/keys', authenticateToken, (req, res) => {
 });
 
 // Initialize wave encryption (set wave as encrypted and create metadata)
-app.post('/api/waves/:id/encrypt', authenticateToken, async (req, res) => {
+app.post('/api/waves/:id/encrypt', authenticateToken, guardAsyncRoute('POST /api/waves/:id/encrypt', async (req, res) => {
   try {
     const waveId = req.params.id;
     const { keyDistribution } = req.body;
@@ -28977,7 +28993,7 @@ app.post('/api/waves/:id/encrypt', authenticateToken, async (req, res) => {
     console.error('Wave encryption error:', err);
     res.status(500).json({ error: 'Failed to enable wave encryption' });
   }
-});
+}));
 
 // Get wave encryption status (for legacy wave migration)
 app.get('/api/waves/:id/encryption-status', authenticateToken, (req, res) => {

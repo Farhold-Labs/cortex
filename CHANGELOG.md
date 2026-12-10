@@ -72,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **A remote key grant could settle with nothing sent.** When the asker's server couldn't be sent to, no grant was queued but the request was settled, and its settlement announced. Now it is settled only once the grant's row is written; otherwise it stays open for a device to answer later (409 `ALLY_UNAVAILABLE`). The same applies to a grant the wave's server passes on.
     - **Promotion.** Its privacy was written before, and apart from, its origin and broadcast rows. Rows were written only when an ally was active, so a wave promoted while every ally was suspended never reached them. Now all of it commits together, and the broadcast's own rule (`federationMayQueue`) decides who gets a row. The rebroadcast route's origin write is in the same transaction as its rows.
     - **Verified:** three lab scenarios marked `[review 3A r2]`, each failing against `b0f3ed9` for the reason in its name, plus a test and counterfactual for the grant in `e2ee-across-servers`.
+  - **Corrected after the third review (2026-12-10):**
+    - **A relayed key grant that couldn't be passed on was acknowledged.** The wave's server left its request open but answered the copy's server "processed", and that server, having settled its own request when it queued the relay, stopped retrying. Now the message fails (500, rolled back) while the asker's server can't be sent to, and the copy's server retries it within the 7-day window.
+    - **A failed queue write could still end the server.** Express 4 doesn't catch a rejected async handler. Every async route that reaches the outbox now answers 500 instead (`guardAsyncRoute`): alerts and alert subscriptions, wave creation, invitations sent, answered and accepted, travellers, leaving or removing participants, remote key grants and encrypting.
+    - **Accepting an encrypted invitation** still stands if its key request can't be written. The wave's server has already recorded the acceptance; the request and its message roll back together, and the device asks for the key when a ping won't open.
+    - **Leaving a copy** writes its notice before changing the participation cache, so a failed write leaves nothing half done in memory.
+    - **The app says when invitations to people on other servers couldn't be saved** (`notInvited`).
+    - **Verified:** `[review 3A r3]` in the lab (failing against `425a710`); a held relayed grant and its counterfactual in `e2ee-key-relay`; acceptance without its key request and its counterfactual in `e2ee-across-servers`.
 
 ## [2.182.0] - 2026-12-09
 

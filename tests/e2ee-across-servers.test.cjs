@@ -41,6 +41,10 @@ const COPY_BY_ORIGIN = "        const copy = typeof kWave === 'string' && db.get
 const MEMBER_CHECK = '        if (!rqId || !remoteWaveMember(ours.id, sourceNode.nodeName, rqId)) {\n';
 // CORTEX-FED-002 (review round 2): a grant settles its request only once its row is queued.
 const GRANT_SETTLE_IF_QUEUED = '      if (q.queued && give.length === request.versions.length) {\n        db.settleRemoteWaveKeyRequest(request.id, granterId);\n        announceRequestSettled';
+// Review round 3: a key request that can't be written on accepting doesn't undo the acceptance.
+const ACCEPT_KEY_REQUEST = '          forwardKeyRequest(localWave, user, missing);\n';
+const ACCEPT_KEY_REQUEST_TRY = '      try {\n        commitWithOutbox(() => {\n          db.upsertWaveKeyRequest(localWave.id, user.id, own);';
+const ACCEPT_KEY_REQUEST_CATCH = '      } catch (err) {\n        console.error(`[e2ee] key request on accepting';
 const GRANT_REFUSE_UNQUEUED = '\n    if (!sending.queued) {\n';
 
 function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {
@@ -87,7 +91,7 @@ async function fakePeer() {
   return peer;
 }
 
-async function run({ copyByIdAlone = false, noMemberCheck = false, settleUnqueued = false } = {}) {
+async function run({ copyByIdAlone = false, noMemberCheck = false, settleUnqueued = false, acceptKeyRequestFails = false, noAcceptCatch = false } = {}) {
   const c = await import(path.join(root, 'client/crypto.js'));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-across-'));
   const peer = await fakePeer();
@@ -111,6 +115,16 @@ async function run({ copyByIdAlone = false, noMemberCheck = false, settleUnqueue
       assert.ok(src.includes(GRANT_SETTLE_IF_QUEUED) && src.includes(GRANT_REFUSE_UNQUEUED), 'counterfactual: grant queue check not found');
       src = src.split(GRANT_SETTLE_IF_QUEUED).join('      if (give.length === request.versions.length) {\n        db.settleRemoteWaveKeyRequest(request.id, granterId);\n        announceRequestSettled');
       src = src.split(GRANT_REFUSE_UNQUEUED).join('\n    if (false) {\n');
+    }
+    if (acceptKeyRequestFails) {
+      // The message to the wave's server can't be written (stands in for any outbox failure).
+      assert.ok(src.includes(ACCEPT_KEY_REQUEST), 'accept key request not found');
+      src = src.split(ACCEPT_KEY_REQUEST).join("          forwardKeyRequest(localWave, user, missing); throw new Error('injected: outbox write failed');\n");
+    }
+    if (noAcceptCatch) {
+      assert.ok(src.includes(ACCEPT_KEY_REQUEST_TRY) && src.includes(ACCEPT_KEY_REQUEST_CATCH), 'counterfactual: accept catch not found');
+      src = src.split(ACCEPT_KEY_REQUEST_TRY).join('      {\n        commitWithOutbox(() => {\n          db.upsertWaveKeyRequest(localWave.id, user.id, own);');
+      src = src.split(ACCEPT_KEY_REQUEST_CATCH).join('      } if (false) { const err = new Error();\n        console.error(`[e2ee] key request on accepting');
     }
     if (noMemberCheck) {
       assert.ok(src.includes(MEMBER_CHECK), 'counterfactual: member check not found');
@@ -271,6 +285,14 @@ async function run({ copyByIdAlone = false, noMemberCheck = false, settleUnqueue
     const acc = await api('POST', `/api/wave-invitations/${inv.id}/accept`, { token: bob });
     await settle();
     r.askedAtAccept = peer.of('wave_key_request').map(p => `${p.user?.id}:${(p.versions || []).join(',')}`);
+    if (acceptKeyRequestFails) {
+      const copyRow = raw("SELECT id FROM waves WHERE origin_wave_id = 'their-wave'")[0];
+      r.acceptWithoutRequest = { status: acc.status, copy: !!copyRow,
+        inCopy: copyRow ? raw('SELECT COUNT(*) AS n FROM wave_participants WHERE wave_id = ?', copyRow.id)[0].n : 0,
+        requestRows: copyRow ? raw('SELECT COUNT(*) AS n FROM wave_key_requests WHERE wave_id = ?', copyRow.id)[0].n : 0,
+        alive: (await api('GET', '/api/health')).status === 200 };
+      return r;
+    }
     const copyId = acc.body?.wave?.id;
     r.copy = { status: acc.status, encrypted: acc.body?.wave?.encrypted,
       version: raw('SELECT current_key_version AS v FROM wave_key_metadata WHERE wave_id = ?', copyId)[0]?.v,
@@ -359,4 +381,16 @@ test('counterfactual: without the membership check, a request for someone not in
 test('counterfactual: settling a grant without checking its row was queued closes the request with nothing sent', { timeout: 180000 }, async () => {
   const r = await run({ settleUnqueued: true });
   assert.deepEqual(r.unqueued, { status: 200, code: null, open: 0, rows: 0 }, 'with the check stripped, the request is settled and no grant is queued');
+});
+
+test('accepting an encrypted invitation stands when its key request can\'t be written', { timeout: 180000 }, async () => {
+  const r = await run({ acceptKeyRequestFails: true });
+  assert.deepEqual(r.acceptWithoutRequest, { status: 200, copy: true, inCopy: 1, requestRows: 0, alive: true },
+    'accepted, with no half-written request; the device asks when a ping won\'t open');
+});
+
+test('counterfactual: without the catch, the acceptance is committed and the answer is a failure', { timeout: 180000 }, async () => {
+  const r = await run({ acceptKeyRequestFails: true, noAcceptCatch: true });
+  assert.equal(r.acceptWithoutRequest.status, 500, 'told it failed');
+  assert.equal(r.acceptWithoutRequest.inCopy, 1, 'though the acceptance is committed');
 });
