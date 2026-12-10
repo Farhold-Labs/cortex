@@ -465,6 +465,57 @@ db.claimFederationMessage = (id) => {
     assert.ok(onA === 0 || onB === 1, `on a: ${onA}, on b: ${onB} (committed here, never sent)`);
   });
 
+  // ------------------------------------------- review 3A, round 2
+  // An enqueue that fails inside a helper must reach the transaction, and a
+  // promotion must queue for whoever the broadcast itself would.
+
+  test('[review 3A r2] an invitation whose outbox row cannot be written is not kept without it', { timeout: 120000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
+    const title = `Lab invite ${Date.now()}`;
+    L.fault('a', 'queueFederationMessage');
+    const made = await L.api('a', 'POST', '/api/waves', { as: 'alice', body: { title, privacy: 'private', participants: ['@bob@b.example'] } }).catch(() => null);
+    const waveId = made?.body?.id || L.sql('a', 'SELECT id FROM waves WHERE title = ?', title)[0]?.id;
+    assert.ok(waveId, 'the wave itself is made');
+    await L.sleep(500);
+    if (L.exited('a')) await L.start('a');
+    await passTime(L, [6, 26]);
+    const kept = L.sql('a', "SELECT id FROM remote_wave_invitations WHERE wave_id = ?", waveId).length;
+    const onB = (await L.api('b', 'GET', '/api/wave-invitations', { as: 'bob' })).body?.invitations?.length || 0;
+    // Either nobody was invited (and the answer says so), or bob's server has the question.
+    assert.ok(kept === 0 || onB === 1, `kept on a: ${kept}, on b: ${onB} (a question nobody will ever be asked)`);
+    if (kept === 0) assert.deepEqual(made?.body?.notInvited, ['@bob@b.example'], 'the answer says who was not invited');
+  });
+
+  test('[review 3A r2] a settings change whose broadcast row cannot be written rolls back', { timeout: 120000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
+    L.fault('a', 'queueFederationMessage');
+    const r = await L.api('a', 'PUT', `/api/waves/${w.id}`, { as: 'alice', body: { pingTtl: 3600 } }).catch(() => null);
+    await L.sleep(500);
+    if (L.exited('a')) await L.start('a');
+    await passTime(L, [6, 26]);
+    const onA = L.sql('a', 'SELECT ping_ttl FROM waves WHERE id = ?', w.id)[0]?.ping_ttl ?? null;
+    const onB = L.sql('b', 'SELECT ping_ttl FROM waves WHERE id = ?', w.copies.b)[0]?.ping_ttl ?? null;
+    assert.equal(onA, onB, `timer on a: ${onA}, on b: ${onB} (changed here, never sent)`);
+    if (onA === null) assert.equal(r?.status, 500, 'the change is refused, not left hanging');
+  });
+
+  test('[review 3A r2] a wave promoted while its only ally is suspended reaches it once restored', { timeout: 120000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
+    const set = (status) => L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', body: { status } });
+    const title = `Lab promoted ${Date.now()}`;
+    const made = await L.api('a', 'POST', '/api/waves', { as: 'admin', body: { title, privacy: 'private' } });
+    assert.ok(made.body?.id, `wave not made: ${made.status}`);
+    assert.equal((await set('suspended')).status, 200);
+    const promoted = await L.api('a', 'PUT', `/api/waves/${made.body.id}`, { as: 'admin', body: { privacy: 'crossServer' } });
+    assert.equal(promoted.status, 200, JSON.stringify(promoted.body));
+    await passTime(L, [6, 26]);
+    assert.equal(L.link('a', 'b').inbox('wave_broadcast').length, 0, 'nothing is sent to a suspended ally');
+    assert.equal((await set('active')).status, 200);
+    await passTime(L, [1, 6]);
+    await L.waitFor(() => L.sql('b', 'SELECT id FROM waves WHERE title = ?', title).length === 1, 'the promoted wave on b, after the ally was restored');
+  });
+
   // ------------------------------------------- what administrators see
 
   (process.env.CORTEX_LAB_SERVER ? test.skip : test)('administrators see what was refused or expired, and can send an expired one again', { timeout: 180000 }, async (t) => {

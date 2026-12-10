@@ -39,6 +39,9 @@ const root = path.resolve(__dirname, '..');
 const password = 'AcrossServers-1!';
 const COPY_BY_ORIGIN = "        const copy = typeof kWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, kWave);\n";
 const MEMBER_CHECK = '        if (!rqId || !remoteWaveMember(ours.id, sourceNode.nodeName, rqId)) {\n';
+// CORTEX-FED-002 (review round 2): a grant settles its request only once its row is queued.
+const GRANT_SETTLE_IF_QUEUED = '      if (q.queued && give.length === request.versions.length) {\n        db.settleRemoteWaveKeyRequest(request.id, granterId);\n        announceRequestSettled';
+const GRANT_REFUSE_UNQUEUED = '\n    if (!sending.queued) {\n';
 
 function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {
   const bodyString = JSON.stringify(body);
@@ -84,7 +87,7 @@ async function fakePeer() {
   return peer;
 }
 
-async function run({ copyByIdAlone = false, noMemberCheck = false } = {}) {
+async function run({ copyByIdAlone = false, noMemberCheck = false, settleUnqueued = false } = {}) {
   const c = await import(path.join(root, 'client/crypto.js'));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-across-'));
   const peer = await fakePeer();
@@ -103,6 +106,11 @@ async function run({ copyByIdAlone = false, noMemberCheck = false } = {}) {
     if (copyByIdAlone) {
       assert.ok(src.includes(COPY_BY_ORIGIN), 'counterfactual: copy lookup not found');
       src = src.split(COPY_BY_ORIGIN).join("        const anyCopy = typeof kWave === 'string' && db.db.prepare('SELECT id FROM waves WHERE origin_wave_id = ?').get(kWave);\n        const copy = anyCopy && db.getWave(anyCopy.id);\n");
+    }
+    if (settleUnqueued) {
+      assert.ok(src.includes(GRANT_SETTLE_IF_QUEUED) && src.includes(GRANT_REFUSE_UNQUEUED), 'counterfactual: grant queue check not found');
+      src = src.split(GRANT_SETTLE_IF_QUEUED).join('      if (give.length === request.versions.length) {\n        db.settleRemoteWaveKeyRequest(request.id, granterId);\n        announceRequestSettled');
+      src = src.split(GRANT_REFUSE_UNQUEUED).join('\n    if (false) {\n');
     }
     if (noMemberCheck) {
       assert.ok(src.includes(MEMBER_CHECK), 'counterfactual: member check not found');
@@ -198,6 +206,18 @@ async function run({ copyByIdAlone = false, noMemberCheck = false } = {}) {
     r.yanKept = raw("SELECT COUNT(*) AS n FROM remote_wave_key_requests WHERE user_id = 'u-yan'")[0].n;
     r.offered = offered.filter(q => q.remote).map(q => `${q.remote.userId}@${q.remote.nodeName}:${q.versions.join(',')}`).sort();
     const zedRequest = offered.find(q => q.remote?.userId === 'u-zed');
+
+    // While zed's server can't be sent to, a grant queues nothing, so the
+    // request stays open for a device to answer later (CORTEX-FED-002).
+    raw("UPDATE federation_nodes SET status = 'pending' WHERE node_name = 'peer.example'");
+    const unq = await api('POST', `/api/waves/${waveId}/key-grant-remote`, { token: alice, body: {
+      requestId: zedRequest.requestId, senderPublicKey: aliceEnc.publicKey, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }],
+    } });
+    r.unqueued = { status: unq.status, code: unq.body?.code || null,
+      open: (await api('GET', '/api/e2ee/key-requests', { token: alice })).body.requests.filter(q => q.remote?.userId === 'u-zed').length,
+      rows: raw("SELECT COUNT(*) AS n FROM federation_queue WHERE message_type = 'wave_key_grant'")[0].n };
+    raw("UPDATE federation_nodes SET status = 'active' WHERE node_name = 'peer.example'");
+    if (settleUnqueued) return r;
 
     // alice's device grants it
     peer.got.length = 0;
@@ -305,6 +325,7 @@ test('phase 3: encrypted waves with people on other servers, keys through the wa
   assert.deepEqual(r.answer, { status: 200, encrypted: true, keyVersion: 1, seal: 'host.example' });
   assert.deepEqual(r.offered, ['u-zed@peer.example:1'], 'only zed, who is in the wave, from his own server, at versions that exist');
   assert.equal(r.yanKept, 0, 'a request for someone not in the wave is not kept');
+  assert.deepEqual(r.unqueued, { status: 409, code: 'ALLY_UNAVAILABLE', open: 1, rows: 0 }, 'nothing queued, so the request stays open');
   assert.deepEqual(r.granted, { status: 200, to: 'u-zed', versions: [1], sender: 'u-alice', senderNode: 'host.example', settled: 0 });
   assert.equal(r.wrongSender, 'SENDER_KEY_MISMATCH');
   assert.deepEqual(r.rotation, { badRemote: 'BAD_REMOTE_KEY', stale: 'KEY_MEMBERS_CHANGED', status: 200, version: 2, to: ['u-zed'] });
@@ -333,4 +354,9 @@ test('counterfactual: finding the copy by wave id alone, a server that isn\'t th
 test('counterfactual: without the membership check, a request for someone not in the wave is kept', { timeout: 180000 }, async () => {
   const r = await run({ noMemberCheck: true });
   assert.equal(r.yanKept, 1, 'with the check stripped, the request is kept (offering re-checks, a second line)');
+});
+
+test('counterfactual: settling a grant without checking its row was queued closes the request with nothing sent', { timeout: 180000 }, async () => {
+  const r = await run({ settleUnqueued: true });
+  assert.deepEqual(r.unqueued, { status: 200, code: null, open: 0, rows: 0 }, 'with the check stripped, the request is settled and no grant is queued');
 });

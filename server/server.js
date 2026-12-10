@@ -5170,6 +5170,19 @@ function commitWithOutbox(fn) {
   return result;
 }
 
+/**
+ * Express 4 does not catch a rejected async handler: the request hangs and
+ * the rejection is unhandled. Routes whose commitWithOutbox can now throw
+ * (an outbox row that could not be written rolls its action back) answer 500
+ * through this instead (CORTEX-FED-002, review round 2).
+ */
+function guardAsyncRoute(what, handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch((err) => {
+    console.error(`${what} failed: ${err.message}`);
+    if (!res.headersSent) res.status(500).json({ error: `Failed: ${what}` });
+  });
+}
+
 // Session tracking on SQLite needs its table. A table that is missing or can't
 // be read means revocation can't be enforced, so the server does not start.
 if (USE_SQLITE && SESSION_TRACKING_ENABLED) {
@@ -20192,7 +20205,12 @@ async function readBoundedBody(response, limit, controller) {
 // Helper to send wave invite to a federated server
 // Called when creating a wave with federated participants or adding federated participants to an existing wave
 // Uses optimistic send (try immediately) with queue fallback on failure
-async function sendWaveInvite(targetNode, wave, participants, invitedUserHandle, inviter = null) {
+// Not async (CORTEX-FED-002, review round 2): the envelope and its outbox row
+// are made before it returns, so a failure there throws into the caller's
+// transaction and rolls back the invitation with it. An async function would
+// have turned that throw into a rejected promise the transaction never saw.
+// The promise it returns settles once the first try is over.
+function sendWaveInvite(targetNode, wave, participants, invitedUserHandle, inviter = null) {
   const messageId = `wave-invite-${uuidv4()}`;
   const ourIdentity = db.getServerIdentity();
 
@@ -20230,10 +20248,11 @@ async function sendWaveInvite(targetNode, wave, participants, invitedUserHandle,
   // Written to the outbox, then tried (CORTEX-FED-002). True once it arrived;
   // false if it waits for a retry or was refused.
   const { result } = sendFederation(targetNode.nodeName, 'wave_invite', payload);
-  const r = await result;
-  if (r.outcome === 'delivered') console.log(`✅ Wave invite sent to ${targetNode.nodeName} for @${invitedUserHandle}`);
-  else console.warn(`[federation] wave invite to ${targetNode.nodeName}: ${r.outcome}${r.error ? ` (${r.error})` : ''}`);
-  return r.outcome === 'delivered';
+  return result.then((r) => {
+    if (r.outcome === 'delivered') console.log(`✅ Wave invite sent to ${targetNode.nodeName} for @${invitedUserHandle}`);
+    else console.warn(`[federation] wave invite to ${targetNode.nodeName}: ${r.outcome}${r.error ? ` (${r.error})` : ''}`);
+    return r.outcome === 'delivered';
+  });
 }
 
 /**
@@ -20311,7 +20330,8 @@ function inviteRemotePeople(wave, inviterId, federatedParticipants) {
   const participants = db.getWaveParticipants(wave.id);
   const outcome = { invited: [], refused: [], sends: [] };
   // Each question and its message to their server commit together
-  // (CORTEX-FED-002). sendWaveInvite writes its row before its first await.
+  // (CORTEX-FED-002). sendWaveInvite writes its row before it returns, and a
+  // failure there throws here, rolling back every question in this call.
   commitWithOutbox(() => {
     for (const fp of federatedParticipants) {
       const address = `@${fp.handle}@${fp.nodeName}`;
@@ -22561,7 +22581,10 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           const give = gKeys.filter(k => k.keyVersion <= current && asked.has(k.keyVersion))
             .map(k => ({ keyVersion: k.keyVersion, encryptedWaveKey: k.encryptedWaveKey, format: k.format === 2 ? 2 : 1 }));
           if (!give.length) break;
-          sendWaveKeysTo(remoteReq.nodeName, 'wave_key_grant', { originWaveId: ours.id, userId: remoteReq.userId, keys: give, senderPublicKey: gSender, sender });
+          // Settled only if the grant's row was written (review round 2): an
+          // asker's server that can't be sent to leaves the request open.
+          const q = queueWaveKeysTo(remoteReq.nodeName, 'wave_key_grant', { originWaveId: ours.id, userId: remoteReq.userId, keys: give, senderPublicKey: gSender, sender });
+          if (!q.queued) { console.warn(`🔑 Grant from ${sourceNode.nodeName} for ${remoteReq.userId}@${remoteReq.nodeName} not passed on: their server can't be sent to; the request stays open`); break; }
           if (give.length === remoteReq.versions.length) {
             db.settleRemoteWaveKeyRequest(remoteReq.id, sender.userId);
             announceRequestSettled(ours.id, remoteReq.id);
@@ -25625,9 +25648,16 @@ app.post('/api/waves', authenticateToken, async (req, res) => {
     // v2.136.1: a conversation with people on other servers is theirs, not a broadcast.
     db.setWaveFederationAudience(wave.id, 'people');
     // v2.137.0: they are asked. Sent without waiting; their servers answer later.
-    const remote = inviteRemotePeople(db.getWave(wave.id), req.user.userId, federatedParticipants);
-    joined.invited.push(...remote.invited);
-    joined.refused.push(...remote.refused);
+    // If the questions or their outbox rows can't be written, none of them
+    // is (CORTEX-FED-002): the wave stands, and they can be invited again.
+    try {
+      const remote = inviteRemotePeople(db.getWave(wave.id), req.user.userId, federatedParticipants);
+      joined.invited.push(...remote.invited);
+      joined.refused.push(...remote.refused);
+    } catch (err) {
+      console.error(`Wave ${wave.id}: invitations to other servers not written: ${err.message}`);
+      joined.notInvited = federatedParticipants.map(fp => `@${fp.handle}@${fp.nodeName}`);
+    }
   }
 
   const result = {
@@ -25639,6 +25669,7 @@ app.post('/api/waves', authenticateToken, async (req, res) => {
     ...(wave.groupId ? { crew_name: db.getGroup(wave.groupId)?.name, group: groupInfo(wave) } : {}),
     invited: joined.invited,
     refused: joined.refused,
+    ...(joined.notInvited ? { notInvited: joined.notInvited } : {}),
     federationState: hasFederatedParticipants ? 'origin' : 'local',
     // v2.137.0: none until someone there accepts.
     federatedNodes: [],
@@ -25746,7 +25777,11 @@ function buildWaveBroadcastPayload(wave) {
  * re-broadcast waits, because "did it arrive?" is the entire point of pressing
  * the button. Reporting success without knowing would make the action useless.
  */
-async function broadcastWaveToAlliedNodes(wave, { awaitResults = false } = {}) {
+//
+// Not async (CORTEX-FED-002, review round 2): every row is written before it
+// returns, and a failure throws into the caller's transaction. It returns the
+// list at once without `awaitResults`, and a promise of the results with it.
+function broadcastWaveToAlliedNodes(wave, { awaitResults = false } = {}) {
   // v2.136.1: a broadcast goes to every allied server; a wave kept to its
   // people only to the servers its people are on. Settings syncs used to
   // send an invited conversation to every allied server, readable by all.
@@ -25754,7 +25789,7 @@ async function broadcastWaveToAlliedNodes(wave, { awaitResults = false } = {}) {
   const allies = db.getFederationNodes().filter(n => federationMayQueue(n));
   const joined = new Set((db.getWaveFederationNodes(wave.id) || []).map(n => n.nodeName || n.node_name || n));
   const nodes = wave.federationAudience === 'everyone' ? allies : allies.filter(n => joined.has(n.nodeName));
-  if (!nodes.length) return [];
+  if (!nodes.length) return awaitResults ? Promise.resolve([]) : [];
 
   const payload = buildWaveBroadcastPayload(wave);
   // Through the outbox (CORTEX-FED-002): one that fails is retried, and the
@@ -25769,11 +25804,12 @@ async function broadcastWaveToAlliedNodes(wave, { awaitResults = false } = {}) {
       return { node: node.nodeName, ok, status: r.status || null, error: ok ? null : (r.error || r.outcome) };
     });
 
-  if (!awaitResults) { nodes.forEach(send); return nodes.map(n => ({ node: n.nodeName, ok: null })); }
-  return Promise.all(nodes.map(send));
+  const sends = nodes.map(send); // every row written here, synchronously
+  if (!awaitResults) return nodes.map(n => ({ node: n.nodeName, ok: null }));
+  return Promise.all(sends);
 }
 
-app.put('/api/waves/:id', authenticateToken, async (req, res) => {
+app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', async (req, res) => {
   const waveId = sanitizeInput(req.params.id);
   let wave = db.getWave(waveId);
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
@@ -25795,6 +25831,9 @@ app.put('/api/waves/:id', authenticateToken, async (req, res) => {
   const privacy = req.body.privacy;
   const wasLocal = wave.federationState === 'local' || !wave.federationState;
   const changingToCrossServer = privacy === 'crossServer' && wave.privacy !== 'crossServer';
+  // Promoting a wave: its privacy, audience and origin and the broadcast rows
+  // are written together further down (CORTEX-FED-002, review round 2).
+  const promoting = FEDERATION_ENABLED && changingToCrossServer && wasLocal;
 
   // v2.134.0: in a Community channel, who sees a wave is chosen through
   // PUT /api/waves/:id/audience, by the Community's owners and admins. A
@@ -25828,8 +25867,10 @@ app.put('/api/waves/:id', authenticateToken, async (req, res) => {
         return res.status(403).json({ error: 'Must be group member' });
       }
     }
-    db.updateWavePrivacy(waveId, privacy, groupId);
-    if (changingToCrossServer) db.setWaveFederationAudience(waveId, 'everyone');
+    if (!promoting) {
+      db.updateWavePrivacy(waveId, privacy, groupId);
+      if (changingToCrossServer) db.setWaveFederationAudience(waveId, 'everyone');
+    }
   }
 
   if (req.body.title) {
@@ -25901,16 +25942,20 @@ app.put('/api/waves/:id', authenticateToken, async (req, res) => {
   }
 
   // If wave is being promoted to crossServer and federation is enabled, broadcast to all trusted nodes
-  if (FEDERATION_ENABLED && changingToCrossServer && wasLocal) {
-    // Promoted, and the outbox rows for every ally, together (CORTEX-FED-002).
-    const nodeCount = commitWithOutbox(() => {
+  if (promoting) {
+    // The privacy change, the audience, the origin and the outbox rows for
+    // every ally commit together (CORTEX-FED-002). Until review round 2 the
+    // privacy was written first, on its own, and the rows were written only
+    // when an ally was active, so with every ally suspended the promotion
+    // committed with nothing waiting for them. Who gets a row is
+    // broadcastWaveToAlliedNodes's decision alone (federationMayQueue).
+    const queued = commitWithOutbox(() => {
+      db.updateWavePrivacy(waveId, 'crossServer', null);
+      db.setWaveFederationAudience(waveId, 'everyone');
       db.setWaveAsOrigin(waveId);
-      const promoted = db.getWave(waveId);
-      const count = db.getFederationNodes().filter(n => n.status === 'active').length;
-      if (count > 0) broadcastWaveToAlliedNodes(promoted);
-      return count;
+      return broadcastWaveToAlliedNodes(db.getWave(waveId));
     });
-    if (nodeCount > 0) console.log(`📢 Broadcasting wave ${waveId} to ${nodeCount} federated nodes`);
+    if (queued.length > 0) console.log(`📢 Broadcasting wave ${waveId} to ${queued.length} federated nodes`);
   }
 
   // Re-fetch wave to get updated state
@@ -25918,7 +25963,7 @@ app.put('/api/waves/:id', authenticateToken, async (req, res) => {
 
   broadcastToWave(waveId, { type: 'wave_updated', wave });
   res.json(wave);
-});
+}));
 
 // Re-broadcast a Verse-Wide wave to every allied port (v2.83.0).
 //
@@ -25939,7 +25984,7 @@ app.put('/api/waves/:id', authenticateToken, async (req, res) => {
 // every allied server may read it) or keeps it to its people again. Turning
 // it back tells the servers that have it, which then keep it to the people
 // who are in it there.
-app.post('/api/waves/:id/broadcast', authenticateToken, async (req, res) => {
+app.post('/api/waves/:id/broadcast', authenticateToken, guardAsyncRoute('broadcast', async (req, res) => {
   if (!FEDERATION_ENABLED) return res.status(501).json({ error: 'Federation not enabled on this server' });
   const actor = db.findUserById(req.user.userId);
   if (!hasRole(actor, ROLES.ADMIN)) {
@@ -25975,9 +26020,9 @@ app.post('/api/waves/:id/broadcast', authenticateToken, async (req, res) => {
   if (db.logActivity) db.logActivity(req.user.userId, everyone ? 'broadcast_wave' : 'unbroadcast_wave', 'wave', waveId, getRequestMeta(req));
   broadcastToWave(waveId, { type: 'wave_updated', wave: updated });
   res.json({ wave: updated, everyone, delivered: results.filter(r => r.ok).length, attempted: results.length });
-});
+}));
 
-app.post('/api/waves/:id/rebroadcast', authenticateToken, async (req, res) => {
+app.post('/api/waves/:id/rebroadcast', authenticateToken, guardAsyncRoute('rebroadcast', async (req, res) => {
   if (!FEDERATION_ENABLED) {
     return res.status(501).json({ error: 'Federation not enabled on this server' });
   }
@@ -26010,10 +26055,15 @@ app.post('/api/waves/:id/rebroadcast', authenticateToken, async (req, res) => {
   }
 
   // A wave promoted before this endpoint existed may still be 'local'; make it
-  // an origin so replies federate back to it afterwards.
-  if (wave.federationState !== 'origin') db.setWaveAsOrigin(waveId);
-
-  const results = await broadcastWaveToAlliedNodes(db.getWave(waveId), { awaitResults: true });
+  // an origin so replies federate back to it afterwards. That and the rows
+  // commit together (CORTEX-FED-002, review round 2).
+  // (A transaction function may not return a promise, so it is kept aside.)
+  let sending;
+  commitWithOutbox(() => {
+    if (wave.federationState !== 'origin') db.setWaveAsOrigin(waveId);
+    sending = broadcastWaveToAlliedNodes(db.getWave(waveId), { awaitResults: true });
+  });
+  const results = await sending;
   const delivered = results.filter(r => r.ok).length;
 
   if (db.logActivity) {
@@ -26027,7 +26077,7 @@ app.post('/api/waves/:id/rebroadcast', authenticateToken, async (req, res) => {
     attempted: results.length,
     results,
   });
-});
+}));
 
 // Per-wave mute (v2.84.0). Silences notifications for this wave without
 // hiding it: the wave stays in the list and still accrues unread counts.
@@ -26177,7 +26227,14 @@ app.post('/api/waves/:id/invite-federated', authenticateToken, async (req, res) 
 
   // v2.137.0: asked, not added; see inviteRemotePeople. Waiting for the
   // send lets the answer say whether their server has the question yet.
-  const outcome = inviteRemotePeople(wave, req.user.userId, federatedParticipants);
+  let outcome;
+  try {
+    outcome = inviteRemotePeople(wave, req.user.userId, federatedParticipants);
+  } catch (err) {
+    // Nothing was written: the questions and their outbox rows roll back together (CORTEX-FED-002).
+    console.error(`Wave ${waveId}: invitations to other servers not written: ${err.message}`);
+    return res.status(500).json({ error: 'The invitations could not be saved; nobody was invited', code: 'INVITE_NOT_SAVED' });
+  }
   const sends = await Promise.all(outcome.sends);
   const results = {
     invited: sends.filter(x => x.sent).map(x => x.address),
@@ -28549,17 +28606,34 @@ function announceRequestSettled(waveId, requestId) {
   for (const n of db.getWaveFederationNodes(waveId)) sendWaveKeysTo(n.nodeName, 'wave_key_request_settled', { originWaveId: waveId, requestId });
 }
 
-/** Send keys to one server for its own people in a wave (grant or rotation). */
-async function sendWaveKeysTo(nodeName, type, payload) {
+/**
+ * Queue keys (or a key notice) for one server's own people in a wave.
+ *
+ * Synchronous (CORTEX-FED-002, review round 2): the row is written before it
+ * returns, and a failure to write it throws into the caller's transaction, so
+ * the action it belongs to rolls back too. `queued` is false when the server
+ * is not an ally that can be sent to and nothing was written; a caller that
+ * settles a request on the strength of the message must check it. `result`
+ * settles once the first try is over: true if it arrived.
+ */
+function queueWaveKeysTo(nodeName, type, payload) {
   const node = db.getFederationNodeByName(nodeName);
-  if (!federationMayQueue(node)) return false;
+  if (!federationMayQueue(node)) return { queued: false, result: Promise.resolve(false) };
   const envelope = createFederationEnvelope(`${type}-${uuidv4()}`, type, payload);
-  // Through the outbox (CORTEX-FED-002). Inside a transaction the row is
-  // written with it and tried after the commit; the result settles then.
+  // Inside a transaction the row is written with it and tried after the commit.
   const { result } = sendFederation(nodeName, type, envelope);
-  const r = await result;
-  if (r.outcome !== 'delivered') console.warn(`[e2ee] ${type} to ${nodeName}: ${r.outcome}${r.error ? ` (${r.error})` : ''}`);
-  return r.outcome === 'delivered';
+  return {
+    queued: true,
+    result: result.then((r) => {
+      if (r.outcome !== 'delivered') console.warn(`[e2ee] ${type} to ${nodeName}: ${r.outcome}${r.error ? ` (${r.error})` : ''}`);
+      return r.outcome === 'delivered';
+    }),
+  };
+}
+
+/** Send keys to one server for its own people in a wave (grant or rotation). Not async: see queueWaveKeysTo. */
+function sendWaveKeysTo(nodeName, type, payload) {
+  return queueWaveKeysTo(nodeName, type, payload).result;
 }
 
 function validWrappedKeys(keys, max = 1000) {
@@ -28596,16 +28670,23 @@ app.post('/api/waves/:id/key-grant-remote', authenticateToken, async (req, res) 
       const give = keys.filter(k => k.keyVersion <= copyVersion && asked.has(k.keyVersion) && db.hasWaveKeyRow(waveId, granterId, k.keyVersion))
         .map(k => ({ keyVersion: k.keyVersion, encryptedWaveKey: k.encryptedWaveKey, format: k.format === 2 ? 2 : 1 }));
       if (!give.length) return res.json({ success: true, stored: 0 });
-      // The message and the settlement commit together (CORTEX-FED-002).
-      let sending;
-      commitWithOutbox(() => {
-        sending = sendWaveKeysTo(wave.originNode, 'wave_key_grant_relay', {
+      // The message and the settlement commit together (CORTEX-FED-002). The
+      // request is settled only once the grant's row is written: if the
+      // wave's server can't be sent to, nothing is queued and it stays open,
+      // for a device to answer later (review round 2).
+      const sending = commitWithOutbox(() => {
+        const q = queueWaveKeysTo(wave.originNode, 'wave_key_grant_relay', {
           originWaveId: wave.originWaveId, requestId: request.originRequestId, keys: give, senderPublicKey,
           sender: { userId: granterId },
         });
-        if (give.length === request.versions.length) db.settleRemoteWaveKeyRequest(request.id, granterId);
+        if (q.queued && give.length === request.versions.length) db.settleRemoteWaveKeyRequest(request.id, granterId);
+        return q;
       });
-      const sent = await sending;
+      if (!sending.queued) {
+        return res.status(409).json({ success: false, stored: 0, code: 'ALLY_UNAVAILABLE',
+          error: `The ${T_WAVE()}'s server can't be sent to now; the request stays open` });
+      }
+      const sent = await sending.result;
       console.log(`Wave key granted through ${wave.originNode}: ${give.length} version(s) of ${waveId} to ${request.userId}@${request.nodeName}`);
       return res.json({ success: true, stored: give.length, sent });
     }
@@ -28619,18 +28700,25 @@ app.post('/api/waves/:id/key-grant-remote', authenticateToken, async (req, res) 
       .map(k => ({ keyVersion: k.keyVersion, encryptedWaveKey: k.encryptedWaveKey, format: k.format === 2 ? 2 : 1 }));
     if (!give.length) return res.json({ success: true, stored: 0 });
     // The grant, the settlement and its notice commit together (CORTEX-FED-002).
-    let sending;
-    commitWithOutbox(() => {
-      sending = sendWaveKeysTo(request.nodeName, 'wave_key_grant', {
+    // Settled, and announced, only once the grant's row is written; an asker's
+    // server that can't be sent to gets nothing queued and the request stays
+    // open (review round 2).
+    const sending = commitWithOutbox(() => {
+      const q = queueWaveKeysTo(request.nodeName, 'wave_key_grant', {
         originWaveId: waveId, userId: request.userId, keys: give, senderPublicKey,
         sender: { userId: granterId, nodeName: sealNodeName() || null },
       });
-      if (give.length === request.versions.length) {
+      if (q.queued && give.length === request.versions.length) {
         db.settleRemoteWaveKeyRequest(request.id, granterId);
         announceRequestSettled(waveId, request.id); // v2.154.0
       }
+      return q;
     });
-    const sent = await sending;
+    if (!sending.queued) {
+      return res.status(409).json({ success: false, stored: 0, code: 'ALLY_UNAVAILABLE',
+        error: `Their server can't be sent to now; the request stays open` });
+    }
+    const sent = await sending.result;
     console.log(`Wave key granted across servers: ${give.length} version(s) of ${waveId} to ${request.userId}@${request.nodeName}`);
     res.json({ success: true, stored: give.length, sent });
   } catch (err) {

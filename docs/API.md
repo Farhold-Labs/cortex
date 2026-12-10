@@ -3934,6 +3934,9 @@ Receive signed messages from other servers. This is the main entry point for fed
 - **A message about a wave is checked again when it is sent.** If the ally is no longer one of the wave's servers, or the ping was deleted or has expired, it is cancelled.
 - **A wave broadcast is the wave as it is when sent.** Its audience, settings and history are rebuilt at each try under the same message `id`, never sent as the snapshot written to the queue. History leaves out deleted and expired pings.
 - **An action and its outgoing messages commit together.** The ping, edit, key change, invitation or setting is written in the same transaction as its rows in the queue, so a process that stops between them loses neither.
+  - **A row that can't be written rolls its action back** (since review round 2). `POST /api/waves/:id/invite-federated` → 500 `INVITE_NOT_SAVED`, with nobody invited. `POST /api/waves` keeps the wave and lists the people elsewhere under `notInvited`, to invite again. `PUT /api/waves/:id`, `POST /api/waves/:id/broadcast` and `/rebroadcast` → 500.
+  - **Promoting a wave** (`PUT /api/waves/:id` with `privacy: 'crossServer'`) writes its privacy, audience, origin and broadcast rows together, with a row for each ally the broadcast goes to, suspended ones included; they get it once restored.
+  - **`POST /api/waves/:id/key-grant-remote`** settles the request only when the grant's row is written. If the server it goes to can't be sent to (pending or blocked), nothing is queued and the request stays open: 409 `ALLY_UNAVAILABLE`, `stored: 0`. The same holds for a grant passed on by the wave's server (`wave_key_grant_relay`).
 - **The reason recorded** for a message that wasn't delivered is the status and the ally's error code, at most 160 characters. The ally's answer body is not stored.
 
 ---
