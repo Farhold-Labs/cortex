@@ -317,6 +317,7 @@ export const FEDERATION = {
     pending: "waiting", sending: "sending", delivered: "delivered", rejected: "refused by the ally",
     expired: "gave up", cancelled: "cancelled", failed: "failed", received: "not applied", processed: "applied",
   },
+  deliveryStatesIn: { rejected: "refused here" },
 
   // Cover Traffic (v2.28.0)
   coverTrafficSection: "COVER TRAFFIC",

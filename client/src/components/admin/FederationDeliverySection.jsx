@@ -7,15 +7,18 @@ import { FEDERATION, formatError } from '../../../messages.js';
 
 const when = (iso) => (iso ? new Date(iso).toLocaleString() : '—');
 
-const Counts = ({ rows }) => {
+// A refusal on an incoming message was this server's, not the ally's.
+const stateLabel = (status, dir) => (dir === 'in' && FEDERATION.deliveryStatesIn[status]) || FEDERATION.deliveryStates[status] || status;
+
+const Counts = ({ rows, dir }) => {
   const byNode = {};
   for (const r of rows || []) (byNode[r.node] = byNode[r.node] || []).push(r);
   const nodes = Object.keys(byNode).sort();
   if (!nodes.length) return <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>—</div>;
   return nodes.map(n => (
-    <div key={n} style={{ fontSize: '0.75rem', marginBottom: '4px', wordBreak: 'break-all' }}>
+    <div key={n} style={{ fontSize: '0.75rem', marginBottom: '4px', overflowWrap: 'anywhere' }}>
       <span style={{ color: 'var(--text-secondary)' }}>{n}</span>{': '}
-      {byNode[n].map(r => `${r.n} ${FEDERATION.deliveryStates[r.status] || r.status}`).join(', ')}
+      {byNode[n].map(r => `${r.n} ${stateLabel(r.status, dir)}`).join(', ')}
     </div>
   ));
 };
@@ -57,9 +60,9 @@ const FederationDeliverySection = ({ fetchAPI, showToast, isMobile }) => {
         {FEDERATION.deliveryIntro(report.retryWindowDays)}
       </div>
       <div style={label}>{FEDERATION.deliveryOutgoing}</div>
-      <Counts rows={report.outgoing} />
+      <Counts rows={report.outgoing} dir="out" />
       <div style={label}>{FEDERATION.deliveryIncoming}</div>
-      <Counts rows={report.incoming} />
+      <Counts rows={report.incoming} dir="in" />
       <div style={{ ...label, marginTop: '16px' }}>{FEDERATION.deliveryProblems}</div>
       {problems.length === 0 ? (
         <div style={{ color: 'var(--accent-green)', fontSize: '0.8rem' }}>{FEDERATION.deliveryNothing}</div>
@@ -72,7 +75,7 @@ const FederationDeliverySection = ({ fetchAPI, showToast, isMobile }) => {
               {p.dir === 'out' ? `→ ${p.targetNode}` : `← ${p.sourceNode}`} · {p.messageType}
             </span>
             <span style={{ color: p.status === 'rejected' || p.status === 'received' ? 'var(--accent-orange)' : 'var(--accent-amber)' }}>
-              {FEDERATION.deliveryStates[p.status] || p.status}
+              {stateLabel(p.status, p.dir)}
             </span>
           </div>
           <div style={{ color: 'var(--text-dim)', marginTop: '4px' }}>

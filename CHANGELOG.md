@@ -82,6 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Corrected after the fourth review (2026-12-10):**
     - **A failed acceptance used the invitation up.** The wave's server deleted the invitation before writing the acceptance, so when a row couldn't be written the acceptance rolled back but the invitation stayed deleted, and trying again was answered `INVITATION_GONE` as if it had been withdrawn. Now it is consumed in the acceptance's own transaction, looked up again there because the protocol check before it waits, and the list change is sent only after the commit. Declining, and refusing a server that can't take part in an encrypted wave, still consume it at once.
     - **Verified:** a failed acceptance, its retry and its counterfactual in `e2ee-across-servers`.
+  - **The DELIVERY panel, checked in a browser (2026-12-10):** headless Chrome against a disposable server with synthetic rows in every state, at desktop and phone sizes. SEND AGAIN puts a message that gave up back to waiting. Two fixes:
+    - **An incoming message this server refused said "refused by the ally".** It now says "refused here".
+    - **The counts broke inside words on a phone** ("refused by t / he ally"); they now wrap between words, and only a long server name breaks.
 
 ## [2.182.0] - 2026-12-09
 
