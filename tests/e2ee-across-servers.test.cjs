@@ -39,6 +39,18 @@ const root = path.resolve(__dirname, '..');
 const password = 'AcrossServers-1!';
 const COPY_BY_ORIGIN = "        const copy = typeof kWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, kWave);\n";
 const MEMBER_CHECK = '        if (!rqId || !remoteWaveMember(ours.id, sourceNode.nodeName, rqId)) {\n';
+// CORTEX-FED-002 (review round 2): a grant settles its request only once its row is queued.
+const GRANT_SETTLE_IF_QUEUED = '      if (q.queued && give.length === request.versions.length) {\n        db.settleRemoteWaveKeyRequest(request.id, granterId);\n        announceRequestSettled';
+// Review round 3: a key request that can't be written on accepting doesn't undo the acceptance.
+const ACCEPT_KEY_REQUEST = '          forwardKeyRequest(localWave, user, missing);\n';
+// The origin's acceptance: the servers notice is its last outbox write, and
+// the invitation is consumed inside the same transaction (review 3A round 3).
+const ANSWER_LAST_WRITE = '    if (encryptedWave) announceWaveServers(wave.id);\n    return true;\n';
+const ANSWER_CONSUME_IN_TX = '    if (!still || still.id !== invitation.id || !db.deleteRemoteWaveInvitation(invitation.id)) return false;\n';
+const ANSWER_REFUSAL_CHECK = '  const encryptedWave = db.isWaveEncrypted(wave.id);\n';
+const ACCEPT_KEY_REQUEST_TRY = '      try {\n        commitWithOutbox(() => {\n          db.upsertWaveKeyRequest(localWave.id, user.id, own);';
+const ACCEPT_KEY_REQUEST_CATCH = '      } catch (err) {\n        console.error(`[e2ee] key request on accepting';
+const GRANT_REFUSE_UNQUEUED = '\n    if (!sending.queued) {\n';
 
 function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {
   const bodyString = JSON.stringify(body);
@@ -84,7 +96,7 @@ async function fakePeer() {
   return peer;
 }
 
-async function run({ copyByIdAlone = false, noMemberCheck = false } = {}) {
+async function run({ copyByIdAlone = false, noMemberCheck = false, settleUnqueued = false, acceptKeyRequestFails = false, noAcceptCatch = false, answerFailsOnce = false, consumeBeforeTx = false } = {}) {
   const c = await import(path.join(root, 'client/crypto.js'));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-across-'));
   const peer = await fakePeer();
@@ -103,6 +115,32 @@ async function run({ copyByIdAlone = false, noMemberCheck = false } = {}) {
     if (copyByIdAlone) {
       assert.ok(src.includes(COPY_BY_ORIGIN), 'counterfactual: copy lookup not found');
       src = src.split(COPY_BY_ORIGIN).join("        const anyCopy = typeof kWave === 'string' && db.db.prepare('SELECT id FROM waves WHERE origin_wave_id = ?').get(kWave);\n        const copy = anyCopy && db.getWave(anyCopy.id);\n");
+    }
+    if (settleUnqueued) {
+      assert.ok(src.includes(GRANT_SETTLE_IF_QUEUED) && src.includes(GRANT_REFUSE_UNQUEUED), 'counterfactual: grant queue check not found');
+      src = src.split(GRANT_SETTLE_IF_QUEUED).join('      if (give.length === request.versions.length) {\n        db.settleRemoteWaveKeyRequest(request.id, granterId);\n        announceRequestSettled');
+      src = src.split(GRANT_REFUSE_UNQUEUED).join('\n    if (false) {\n');
+    }
+    if (acceptKeyRequestFails) {
+      // The message to the wave's server can't be written (stands in for any outbox failure).
+      assert.ok(src.includes(ACCEPT_KEY_REQUEST), 'accept key request not found');
+      src = src.split(ACCEPT_KEY_REQUEST).join("          forwardKeyRequest(localWave, user, missing); throw new Error('injected: outbox write failed');\n");
+    }
+    if (noAcceptCatch) {
+      assert.ok(src.includes(ACCEPT_KEY_REQUEST_TRY) && src.includes(ACCEPT_KEY_REQUEST_CATCH), 'counterfactual: accept catch not found');
+      src = src.split(ACCEPT_KEY_REQUEST_TRY).join('      {\n        commitWithOutbox(() => {\n          db.upsertWaveKeyRequest(localWave.id, user.id, own);');
+      src = src.split(ACCEPT_KEY_REQUEST_CATCH).join('      } if (false) { const err = new Error();\n        console.error(`[e2ee] key request on accepting');
+    }
+    if (answerFailsOnce) {
+      // The first acceptance's last outbox write fails (stands in for any outbox failure).
+      assert.ok(src.includes(ANSWER_LAST_WRITE), 'answer last write not found');
+      src = src.split(ANSWER_LAST_WRITE).join("    if (encryptedWave) announceWaveServers(wave.id);\n    if (!globalThis.__answerFailed) { globalThis.__answerFailed = true; throw new Error('injected: outbox write failed'); }\n    return true;\n");
+    }
+    if (consumeBeforeTx) {
+      // As before the correction: consumed before the transaction, not in it.
+      assert.ok(src.includes(ANSWER_CONSUME_IN_TX) && src.includes(ANSWER_REFUSAL_CHECK), 'counterfactual: consumption not found');
+      src = src.split(ANSWER_CONSUME_IN_TX).join('    void still;\n');
+      src = src.split(ANSWER_REFUSAL_CHECK).join('  db.deleteRemoteWaveInvitation(invitation.id);\n' + ANSWER_REFUSAL_CHECK);
     }
     if (noMemberCheck) {
       assert.ok(src.includes(MEMBER_CHECK), 'counterfactual: member check not found');
@@ -187,7 +225,25 @@ async function run({ copyByIdAlone = false, noMemberCheck = false } = {}) {
     const waveId = w.body.id;
     await settle();
     r.invitedEncrypted = peer.of('wave_invite')[0]?.wave?.encrypted;
+    if (answerFailsOnce) {
+      // The acceptance can't be written in full: everything rolls back, and
+      // the same answer, sent again, is accepted.
+      const failed = await signed('peer.example', '/api/federation/wave-invitations/answer', { originWaveId: waveId, handle: 'zed', accepted: true, user: { id: 'u-zed', displayName: 'Zed' } });
+      r.failedAnswer = { status: failed.status,
+        invitation: raw("SELECT COUNT(*) AS n FROM remote_wave_invitations WHERE wave_id = ? AND node_name = 'peer.example'", waveId)[0].n,
+        server: raw("SELECT COUNT(*) AS n FROM wave_federation WHERE wave_id = ? AND node_name = 'peer.example'", waveId)[0].n,
+        rows: raw("SELECT COUNT(*) AS n FROM federation_queue WHERE message_type = 'wave_servers'")[0].n,
+        alive: (await api('GET', '/api/health')).status === 200 };
+    }
     const accepted = await signed('peer.example', '/api/federation/wave-invitations/answer', { originWaveId: waveId, handle: 'zed', accepted: true, user: { id: 'u-zed', displayName: 'Zed' } });
+    if (answerFailsOnce) {
+      r.retriedAnswer = { status: accepted.status, code: accepted.body?.code || null,
+        invitation: raw("SELECT COUNT(*) AS n FROM remote_wave_invitations WHERE wave_id = ? AND node_name = 'peer.example'", waveId)[0].n,
+        server: raw("SELECT COUNT(*) AS n FROM wave_federation WHERE wave_id = ? AND node_name = 'peer.example'", waveId)[0].n };
+      const again = await signed('peer.example', '/api/federation/wave-invitations/answer', { originWaveId: waveId, handle: 'zed', accepted: true, user: { id: 'u-zed', displayName: 'Zed' } });
+      r.answeredTwice = { status: again.status, code: again.body?.code || null };
+      return r;
+    }
     r.answer = { status: accepted.status, encrypted: accepted.body?.wave?.encrypted, keyVersion: accepted.body?.wave?.keyVersion, seal: accepted.body?.wave?.sealNodeName };
 
     // A key request for zed (in the wave), and one for someone who isn't
@@ -198,6 +254,18 @@ async function run({ copyByIdAlone = false, noMemberCheck = false } = {}) {
     r.yanKept = raw("SELECT COUNT(*) AS n FROM remote_wave_key_requests WHERE user_id = 'u-yan'")[0].n;
     r.offered = offered.filter(q => q.remote).map(q => `${q.remote.userId}@${q.remote.nodeName}:${q.versions.join(',')}`).sort();
     const zedRequest = offered.find(q => q.remote?.userId === 'u-zed');
+
+    // While zed's server can't be sent to, a grant queues nothing, so the
+    // request stays open for a device to answer later (CORTEX-FED-002).
+    raw("UPDATE federation_nodes SET status = 'pending' WHERE node_name = 'peer.example'");
+    const unq = await api('POST', `/api/waves/${waveId}/key-grant-remote`, { token: alice, body: {
+      requestId: zedRequest.requestId, senderPublicKey: aliceEnc.publicKey, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }],
+    } });
+    r.unqueued = { status: unq.status, code: unq.body?.code || null,
+      open: (await api('GET', '/api/e2ee/key-requests', { token: alice })).body.requests.filter(q => q.remote?.userId === 'u-zed').length,
+      rows: raw("SELECT COUNT(*) AS n FROM federation_queue WHERE message_type = 'wave_key_grant'")[0].n };
+    raw("UPDATE federation_nodes SET status = 'active' WHERE node_name = 'peer.example'");
+    if (settleUnqueued) return r;
 
     // alice's device grants it
     peer.got.length = 0;
@@ -251,6 +319,14 @@ async function run({ copyByIdAlone = false, noMemberCheck = false } = {}) {
     const acc = await api('POST', `/api/wave-invitations/${inv.id}/accept`, { token: bob });
     await settle();
     r.askedAtAccept = peer.of('wave_key_request').map(p => `${p.user?.id}:${(p.versions || []).join(',')}`);
+    if (acceptKeyRequestFails) {
+      const copyRow = raw("SELECT id FROM waves WHERE origin_wave_id = 'their-wave'")[0];
+      r.acceptWithoutRequest = { status: acc.status, copy: !!copyRow,
+        inCopy: copyRow ? raw('SELECT COUNT(*) AS n FROM wave_participants WHERE wave_id = ?', copyRow.id)[0].n : 0,
+        requestRows: copyRow ? raw('SELECT COUNT(*) AS n FROM wave_key_requests WHERE wave_id = ?', copyRow.id)[0].n : 0,
+        alive: (await api('GET', '/api/health')).status === 200 };
+      return r;
+    }
     const copyId = acc.body?.wave?.id;
     r.copy = { status: acc.status, encrypted: acc.body?.wave?.encrypted,
       version: raw('SELECT current_key_version AS v FROM wave_key_metadata WHERE wave_id = ?', copyId)[0]?.v,
@@ -305,6 +381,7 @@ test('phase 3: encrypted waves with people on other servers, keys through the wa
   assert.deepEqual(r.answer, { status: 200, encrypted: true, keyVersion: 1, seal: 'host.example' });
   assert.deepEqual(r.offered, ['u-zed@peer.example:1'], 'only zed, who is in the wave, from his own server, at versions that exist');
   assert.equal(r.yanKept, 0, 'a request for someone not in the wave is not kept');
+  assert.deepEqual(r.unqueued, { status: 409, code: 'ALLY_UNAVAILABLE', open: 1, rows: 0 }, 'nothing queued, so the request stays open');
   assert.deepEqual(r.granted, { status: 200, to: 'u-zed', versions: [1], sender: 'u-alice', senderNode: 'host.example', settled: 0 });
   assert.equal(r.wrongSender, 'SENDER_KEY_MISMATCH');
   assert.deepEqual(r.rotation, { badRemote: 'BAD_REMOTE_KEY', stale: 'KEY_MEMBERS_CHANGED', status: 200, version: 2, to: ['u-zed'] });
@@ -330,7 +407,39 @@ test('counterfactual: finding the copy by wave id alone, a server that isn\'t th
   assert.equal(r.fromFar, 2, 'with the origin check stripped, far.example\'s keys are stored');
 });
 
+test('an acceptance that can\'t be written in full leaves the invitation to be answered again', { timeout: 180000 }, async () => {
+  const r = await run({ answerFailsOnce: true });
+  assert.deepEqual(r.failedAnswer, { status: 500, invitation: 1, server: 0, rows: 0, alive: true },
+    'nothing of the acceptance is kept, the invitation included');
+  assert.deepEqual(r.retriedAnswer, { status: 200, code: null, invitation: 0, server: 1 }, 'the same answer, sent again, is accepted');
+  assert.deepEqual(r.answeredTwice, { status: 404, code: 'INVITATION_GONE' }, 'and consumes the invitation');
+});
+
+test('counterfactual: consuming the invitation before the transaction loses it when the acceptance fails', { timeout: 180000 }, async () => {
+  const r = await run({ answerFailsOnce: true, consumeBeforeTx: true });
+  assert.equal(r.failedAnswer.status, 500);
+  assert.equal(r.failedAnswer.invitation, 0, 'consumed although nothing else was kept');
+  assert.deepEqual(r.retriedAnswer, { status: 404, code: 'INVITATION_GONE', invitation: 0, server: 0 }, 'the retry is told it was withdrawn');
+});
+
 test('counterfactual: without the membership check, a request for someone not in the wave is kept', { timeout: 180000 }, async () => {
   const r = await run({ noMemberCheck: true });
   assert.equal(r.yanKept, 1, 'with the check stripped, the request is kept (offering re-checks, a second line)');
+});
+
+test('counterfactual: settling a grant without checking its row was queued closes the request with nothing sent', { timeout: 180000 }, async () => {
+  const r = await run({ settleUnqueued: true });
+  assert.deepEqual(r.unqueued, { status: 200, code: null, open: 0, rows: 0 }, 'with the check stripped, the request is settled and no grant is queued');
+});
+
+test('accepting an encrypted invitation stands when its key request can\'t be written', { timeout: 180000 }, async () => {
+  const r = await run({ acceptKeyRequestFails: true });
+  assert.deepEqual(r.acceptWithoutRequest, { status: 200, copy: true, inCopy: 1, requestRows: 0, alive: true },
+    'accepted, with no half-written request; the device asks when a ping won\'t open');
+});
+
+test('counterfactual: without the catch, the acceptance is committed and the answer is a failure', { timeout: 180000 }, async () => {
+  const r = await run({ acceptKeyRequestFails: true, noAcceptCatch: true });
+  assert.equal(r.acceptWithoutRequest.status, 500, 'told it failed');
+  assert.equal(r.acceptWithoutRequest.inCopy, 1, 'though the acceptance is committed');
 });

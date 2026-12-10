@@ -41,7 +41,10 @@ const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const password = 'KeyRelay-1!';
-const IN_WAVE_CHECK = "        if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) break;\n        if (typeof gId !== 'string'";
+// Since CORTEX-FED-001 a refusal is recorded (reject) before the break.
+const IN_WAVE_CHECK = "        if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) { reject('sender is not in this wave'); break; }\n        if (typeof gId !== 'string'";
+// CORTEX-FED-002 (review round 3): a relayed grant that can't be passed on is not acknowledged.
+const RELAY_UNQUEUED = "          if (!q.queued) throw new Error(`grant for ${remoteReq.userId}@${remoteReq.nodeName} can't be passed on yet: their server can't be sent to`);\n";
 const RELAY_COPY = "        const copy = typeof rWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, rWave);\n";
 
 function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {
@@ -85,7 +88,7 @@ async function fakeServer(answer) {
   return peer;
 }
 
-async function run({ noInWaveCheck = false, relayCopyByIdAlone = false } = {}) {
+async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnqueuedRelay = false } = {}) {
   const c = await import(path.join(root, 'client/crypto.js'));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-relay-'));
   const peer = await fakeServer({ ok: true, accepted: true, wave: { title: 'Their wave', audience: 'people', encrypted: true, keyVersion: 1, servers: ['peer.example', 'third.example', 'host.example'] } });
@@ -107,6 +110,10 @@ async function run({ noInWaveCheck = false, relayCopyByIdAlone = false } = {}) {
     if (noInWaveCheck) {
       assert.ok(src.includes(IN_WAVE_CHECK), 'counterfactual: in-the-wave check not found');
       src = src.split(IN_WAVE_CHECK).join("        if (typeof gId !== 'string'");
+    }
+    if (ackUnqueuedRelay) {
+      assert.ok(src.includes(RELAY_UNQUEUED), 'counterfactual: relayed grant queue check not found');
+      src = src.split(RELAY_UNQUEUED).join('          if (!q.queued) break;\n');
     }
     if (relayCopyByIdAlone) {
       assert.ok(src.includes(RELAY_COPY), 'counterfactual: relay copy lookup not found');
@@ -215,7 +222,20 @@ async function run({ noInWaveCheck = false, relayCopyByIdAlone = false } = {}) {
     // zed (peer) answers it: third gets the key, wrapped by zed@peer; settled everywhere
     clear();
     const zedKey = p384();
-    await inbox('peer.example', 'wave_key_grant_relay', { originWaveId: waveId, requestId: relayed?.requestId, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }, { keyVersion: 7, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: zedKey, sender: { userId: 'u-zed', nodeName: 'host.example' } });
+    const zedGrant = { id: `env-${crypto.randomUUID()}`, type: 'wave_key_grant_relay', protocolVersion: 3, payload: { originWaveId: waveId, requestId: relayed?.requestId, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }, { keyVersion: 7, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: zedKey, sender: { userId: 'u-zed', nodeName: 'host.example' } } };
+    // First while third can't be sent to: not acknowledged, so peer keeps
+    // it and retries; the request stays open here (CORTEX-FED-002).
+    raw("UPDATE federation_nodes SET status = 'pending' WHERE node_name = 'third.example'");
+    const held = await signed('peer.example', '/api/federation/inbox', zedGrant);
+    await settle();
+    r.heldRelay = { status: held.status, rejected: held.body?.rejected === true,
+      receipt: raw('SELECT status FROM federation_inbox_receipts WHERE envelope_id = ?', zedGrant.id)[0]?.status || null,
+      toThird: third.of('wave_key_grant').length, rows: raw("SELECT COUNT(*) AS n FROM federation_queue WHERE message_type = 'wave_key_grant'")[0].n,
+      offered: (await api('GET', '/api/e2ee/key-requests', { token: alice })).body.requests.filter(q => q.remote?.userId === 'u-yan').length };
+    raw("UPDATE federation_nodes SET status = 'active' WHERE node_name = 'third.example'");
+    if (ackUnqueuedRelay) return r;
+    // peer's retry of the same message, now that third can be sent to.
+    await signed('peer.example', '/api/federation/inbox', zedGrant);
     await settle();
     const g = third.of('wave_key_grant')[0];
     r.grant = g && { to: g.userId, versions: g.keys.map(k => k.keyVersion), sender: `${g.sender?.userId}@${g.sender?.nodeName}`, key: g.senderPublicKey === zedKey };
@@ -283,7 +303,9 @@ test('key requests are relayed to every server in the wave, and answered through
     'the newcomer\'s server is answered with the wave\'s servers; the others are told');
   assert.deepEqual(r.relay, { toPeer: { user: 'u-yan', node: 'third.example', versions: [1], servers: 3 }, toThird: 0, toFar: 0 }, 'passed to the other server in the wave only');
   assert.equal(r.fromFar, 0, 'a grant from a server not in the wave goes nowhere');
-  assert.deepEqual(r.grant, { to: 'u-yan', versions: [1], sender: 'u-zed@peer.example', key: true }, 'third gets it wrapped by zed, named by his own server, only versions asked');
+  assert.deepEqual(r.heldRelay, { status: 500, rejected: false, receipt: 'received', toThird: 0, rows: 0, offered: 1 },
+    'a grant that can\'t be passed on yet is not acknowledged, and the request stays open');
+  assert.deepEqual(r.grant, { to: 'u-yan', versions: [1], sender: 'u-zed@peer.example', key: true }, 'the retry of the same message: third gets it wrapped by zed, named by his own server, only versions asked');
   assert.deepEqual(r.settled, { peer: 1, third: 1, offered: 0 }, 'settled everywhere');
   assert.deepEqual(r.localRelay, { status: 200, node: 'host.example', user: 'u-bob', third: 1 }, 'a newcomer here is offered elsewhere too');
   assert.deepEqual(r.localStored, ['1:2:u-zed@peer.example'], 'stored with who wrapped it');
@@ -304,4 +326,10 @@ test('counterfactual: without the in-the-wave check, a grant from a server not i
 test('counterfactual: finding the copy by wave id alone, a relayed request from a server that isn\'t the wave\'s is offered', { timeout: 180000 }, async () => {
   const r = await run({ relayCopyByIdAlone: true });
   assert.ok(r.copyOffered.includes('u-fay@far.example:1'), JSON.stringify(r.copyOffered));
+});
+
+test('counterfactual: acknowledging a relayed grant that could not be passed on loses it', { timeout: 180000 }, async () => {
+  const r = await run({ ackUnqueuedRelay: true });
+  assert.deepEqual(r.heldRelay, { status: 200, rejected: false, receipt: 'processed', toThird: 0, rows: 0, offered: 1 },
+    'with the check stripped, peer is told it arrived, and nothing goes on to third');
 });

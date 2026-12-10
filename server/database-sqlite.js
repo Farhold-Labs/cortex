@@ -4261,6 +4261,48 @@ export class DatabaseSQLite {
       }
     }
 
+    // 2026-12 (CORTEX-FED-001): what the inbox did with each message, keyed by
+    // the server that signed it and its envelope id. Before, one row per id
+    // alone was written on arrival and taken as "done" by any retry, so a
+    // message whose handling failed was acknowledged as a duplicate and lost;
+    // and one ally could suppress another's message by guessing its id.
+    // 'received' = tried and not applied (last_error says why), 'processed' =
+    // applied and committed, 'rejected' = refused for good (last_error).
+    // federation_inbox_log is kept, read only, for messages from before.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS federation_inbox_receipts (
+        source_node  TEXT NOT NULL,
+        envelope_id  TEXT NOT NULL,
+        message_type TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'received',
+        attempts     INTEGER NOT NULL DEFAULT 0,
+        last_error   TEXT,
+        received_at  TEXT NOT NULL,
+        processed_at TEXT,
+        PRIMARY KEY (source_node, envelope_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_federation_inbox_receipts_status ON federation_inbox_receipts(status, received_at);
+    `);
+
+    // 2026-12 (CORTEX-FED-002): the outgoing queue is the outbox. Every
+    // message to an ally is written here before it is sent, and a sender
+    // claims a row (status 'sending', claimed_until) before sending it, so two
+    // runs never send it at once and one that died mid-send is picked up again
+    // once its claim runs out. Outcomes: 'delivered'; 'rejected' (the ally
+    // refused it for good: not retried); 'expired' (undelivered after the
+    // retry window); 'cancelled' (the ally was blocked or removed, or is no
+    // longer in the wave the message is about). 'failed' is the old terminal
+    // state, kept for rows from before.
+    {
+      const qcols = this.db.prepare('PRAGMA table_info(federation_queue)').all().map(c => c.name);
+      if (qcols.length && !qcols.includes('claimed_until')) {
+        this.db.exec('ALTER TABLE federation_queue ADD COLUMN claimed_until TEXT');
+      }
+      if (qcols.length && !qcols.includes('finished_at')) {
+        this.db.exec('ALTER TABLE federation_queue ADD COLUMN finished_at TEXT');
+      }
+    }
+
     // v2.151.0 — the server name in this server's people's addresses in
     // signed (format-2) pings, fixed when the first one is sent, so a later
     // rename can't make them unreadable.
@@ -10905,6 +10947,12 @@ export class DatabaseSQLite {
         this.revokeCrossPortLoginsForNode(before.nodeName,
           after.status === 'active' ? 'cross-port-node-restored' : 'cross-port-withdrawn');
       }
+      // A blocked ally gets nothing that was waiting for it, even if it is
+      // unblocked later. A suspended one keeps its messages waiting
+      // (owner decision 2026-12-09: sent on restore if under 7 days old).
+      if (before && after && after.status === 'blocked' && before.status !== 'blocked') {
+        this.cancelFederationMessagesFor(before.nodeName, 'the ally was blocked');
+      }
       return after;
     })();
   }
@@ -10954,6 +11002,8 @@ export class DatabaseSQLite {
     return this.db.transaction(() => {
       const node = this.getFederationNode(nodeId);
       if (node) this.revokeCrossPortLoginsForNode(node.nodeName, 'cross-port-withdrawn');
+      // Nothing waiting for it is sent if it is ever paired again (CORTEX-FED-002).
+      if (node) this.cancelFederationMessagesFor(node.nodeName, 'the ally was removed');
       // Foreign keys are not enforced on every connection; an unpaired ally must
       // stop holding a key replacement open either way.
       this.db.prepare('DELETE FROM federation_key_handovers WHERE node_id = ?').run(nodeId);
@@ -11555,12 +11605,161 @@ export class DatabaseSQLite {
     }
   }
 
+  // ---- The outbox (CORTEX-FED-002) ----
+
+  /** Take a row to send it: only one sender at a time, and a dead sender's claim runs out. */
+  claimFederationMessage(messageId, claimMs) {
+    const now = new Date();
+    const r = this.db.prepare(`
+      UPDATE federation_queue SET status = 'sending', claimed_until = ?
+      WHERE id = ? AND (status = 'pending' OR (status = 'sending' AND claimed_until < ?))
+    `).run(new Date(now.getTime() + claimMs).toISOString(), messageId, now.toISOString());
+    if (r.changes !== 1) return null;
+    const row = this.db.prepare('SELECT * FROM federation_queue WHERE id = ?').get(messageId);
+    return row ? {
+      id: row.id, targetNode: row.target_node, messageType: row.message_type, payload: JSON.parse(row.payload),
+      attempts: row.attempts, createdAt: row.created_at, lastError: row.last_error,
+    } : null;
+  }
+
+  /** Put a claimed row back to wait, without using an attempt. */
+  releaseFederationMessage(messageId, notBefore = null, error = undefined) {
+    this.db.prepare(`
+      UPDATE federation_queue SET status = 'pending', claimed_until = NULL,
+        next_retry_at = COALESCE(?, next_retry_at), last_error = COALESCE(?, last_error)
+      WHERE id = ? AND status = 'sending'
+    `).run(notBefore, error === undefined ? null : error, messageId);
+  }
+
+  /** A temporary failure: count it and try again after the delay. */
+  retryFederationMessage(messageId, delayMs, error, { countAttempt = true } = {}) {
+    this.db.prepare(`
+      UPDATE federation_queue SET status = 'pending', claimed_until = NULL, next_retry_at = ?,
+        last_error = ?, attempts = attempts + ?
+      WHERE id = ? AND status = 'sending'
+    `).run(new Date(Date.now() + delayMs).toISOString(), error, countAttempt ? 1 : 0, messageId);
+  }
+
+  /**
+   * delivered, rejected, expired or cancelled: the row is done. A refused
+   * message is never sent again, so its contents are not kept.
+   */
+  finishFederationMessage(messageId, status, error = null) {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      UPDATE federation_queue SET status = ?, claimed_until = NULL, finished_at = ?,
+        payload = CASE WHEN ? = 'rejected' THEN '{}' ELSE payload END,
+        delivered_at = CASE WHEN ? = 'delivered' THEN ? ELSE delivered_at END,
+        last_error = COALESCE(?, last_error)
+      WHERE id = ? AND status IN ('pending', 'sending')
+    `).run(status, now, status, status, now, error, messageId);
+  }
+
+  /**
+   * Rows ready to send now: due, to an active ally, and not claimed by a
+   * live sender. Rows for a suspended ally wait without being picked, so
+   * they neither use attempts nor hold up others.
+   */
+  getDueFederationMessages(limit = 50) {
+    const now = new Date().toISOString();
+    return this.db.prepare(`
+      SELECT q.id FROM federation_queue q
+      JOIN federation_nodes n ON n.node_name = q.target_node AND n.status = 'active'
+      WHERE (q.status = 'pending' AND (q.next_retry_at IS NULL OR q.next_retry_at <= ?))
+         OR (q.status = 'sending' AND q.claimed_until < ?)
+      ORDER BY q.created_at ASC
+      LIMIT ?
+    `).all(now, now, limit).map(r => r.id);
+  }
+
+  /**
+   * Close rows that can no longer be sent: their ally was removed or blocked,
+   * or they waited longer than the retry window. Returns how many of each.
+   */
+  sweepFederationQueue(windowMs) {
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - windowMs).toISOString();
+    const at = now.toISOString();
+    const open = "status IN ('pending', 'sending')";
+    const removed = this.db.prepare(`
+      UPDATE federation_queue SET status = 'cancelled', claimed_until = NULL, finished_at = ?, last_error = 'the ally was removed'
+      WHERE ${open} AND target_node NOT IN (SELECT node_name FROM federation_nodes)
+    `).run(at).changes;
+    const blocked = this.db.prepare(`
+      UPDATE federation_queue SET status = 'cancelled', claimed_until = NULL, finished_at = ?, last_error = 'the ally was blocked'
+      WHERE ${open} AND target_node IN (SELECT node_name FROM federation_nodes WHERE status = 'blocked')
+    `).run(at).changes;
+    const expired = this.db.prepare(`
+      UPDATE federation_queue SET status = 'expired', claimed_until = NULL, finished_at = ?,
+        last_error = COALESCE(last_error, 'not delivered') || ' (gave up after the retry window)'
+      WHERE ${open} AND created_at < ? AND NOT (status = 'sending' AND claimed_until >= ?)
+    `).run(at, cutoff, at).changes;
+    return { removed, blocked, expired };
+  }
+
+  /** Close an ally's open rows now (unpaired or blocked), in the caller's transaction. */
+  cancelFederationMessagesFor(nodeName, reason) {
+    return this.db.prepare(`
+      UPDATE federation_queue SET status = 'cancelled', claimed_until = NULL, finished_at = ?, last_error = ?
+      WHERE target_node = ? AND status IN ('pending', 'sending')
+    `).run(new Date().toISOString(), reason, nodeName).changes;
+  }
+
+  /** For administrators: counts by state and ally, and the latest that did not arrive. */
+  federationQueueReport({ limit = 50 } = {}) {
+    const counts = this.db.prepare(`
+      SELECT target_node AS node, status, COUNT(*) AS n FROM federation_queue GROUP BY target_node, status
+    `).all();
+    const problems = this.db.prepare(`
+      SELECT id, target_node, message_type, status, attempts, last_error, created_at, finished_at
+      FROM federation_queue WHERE status IN ('rejected', 'expired', 'cancelled', 'failed')
+      ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?
+    `).all(limit).map(r => ({
+      id: r.id, targetNode: r.target_node, messageType: r.message_type, status: r.status,
+      attempts: r.attempts, lastError: r.last_error, createdAt: r.created_at, finishedAt: r.finished_at,
+    }));
+    const inbox = this.db.prepare(`
+      SELECT source_node AS node, status, COUNT(*) AS n FROM federation_inbox_receipts GROUP BY source_node, status
+    `).all();
+    const inboxProblems = this.db.prepare(`
+      SELECT source_node, envelope_id, message_type, status, attempts, last_error, received_at
+      FROM federation_inbox_receipts WHERE status IN ('received', 'rejected')
+      ORDER BY received_at DESC LIMIT ?
+    `).all(limit).map(r => ({
+      sourceNode: r.source_node, envelopeId: r.envelope_id, messageType: r.message_type, status: r.status,
+      attempts: r.attempts, lastError: r.last_error, receivedAt: r.received_at,
+    }));
+    return { outgoing: counts, outgoingProblems: problems, incoming: inbox, incomingProblems: inboxProblems };
+  }
+
+  /**
+   * An administrator sends an expired, failed or cancelled row again (not a
+   * refused one). Returns the ally's name, or null if it can't be.
+   */
+  requeueFederationMessage(messageId) {
+    const now = new Date().toISOString();
+    const target = this.db.prepare('SELECT target_node FROM federation_queue WHERE id = ?').get(messageId)?.target_node || null;
+    return this.db.prepare(`
+      UPDATE federation_queue SET status = 'pending', next_retry_at = ?, created_at = ?, claimed_until = NULL,
+        finished_at = NULL, attempts = 0
+      WHERE id = ? AND status IN ('expired', 'failed', 'cancelled')
+        AND target_node IN (SELECT node_name FROM federation_nodes WHERE status = 'active')
+    `).run(now, now, messageId).changes === 1 ? target : null;
+  }
+
   cleanupOldFederationMessages(daysOld = 7) {
     const cutoff = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1000).toISOString();
 
     const result = this.db.prepare(`
-      DELETE FROM federation_queue WHERE (status = 'delivered' OR status = 'failed') AND created_at < ?
+      DELETE FROM federation_queue WHERE status = 'delivered' AND created_at < ?
     `).run(cutoff);
+    // What did not arrive stays visible to administrators for 30 days
+    // (CORTEX-FED-002); it used to go after 7, unseen.
+    const keep = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    result.changes += this.db.prepare(`
+      DELETE FROM federation_queue WHERE status IN ('failed', 'rejected', 'expired', 'cancelled')
+        AND COALESCE(finished_at, created_at) < ?
+    `).run(keep).changes;
 
     return result.changes;
   }
@@ -11588,14 +11787,65 @@ export class DatabaseSQLite {
     `).run(now, messageId);
   }
 
+  // ---- CORTEX-FED-001: receipts keyed by (sender, envelope id) ----
+
+  /**
+   * What this server did with a message from `sourceNode` with envelope `id`:
+   * 'processed', 'rejected', 'received' (tried, not applied) or null (never
+   * seen). A row from before the receipts table counts only if that same
+   * server sent it, and only once it was processed: a pre-upgrade row left at
+   * 'received' was a failure, and a retry of it is applied now.
+   */
+  federationInboxStatus(sourceNode, id) {
+    const row = this.db.prepare('SELECT status FROM federation_inbox_receipts WHERE source_node = ? AND envelope_id = ?').get(sourceNode, id);
+    if (row) return row.status;
+    const legacy = this.db.prepare('SELECT status FROM federation_inbox_log WHERE id = ? AND source_node = ?').get(id, sourceNode);
+    return legacy?.status === 'processed' || legacy?.status === 'rejected' ? legacy.status : null;
+  }
+
+  /** A try at applying a message is starting: the row exists, its count goes up. Committed on its own. */
+  recordFederationInboxAttempt({ sourceNode, id, messageType }) {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT INTO federation_inbox_receipts (source_node, envelope_id, message_type, status, attempts, received_at)
+      VALUES (?, ?, ?, 'received', 1, ?)
+      ON CONFLICT(source_node, envelope_id) DO UPDATE SET attempts = attempts + 1
+    `).run(sourceNode, id, String(messageType).slice(0, 100), now);
+  }
+
+  /** Applied ('processed') or refused for good ('rejected', with why). Runs inside the message's transaction. */
+  finishFederationInbox(sourceNode, id, status, reason = null) {
+    if (status !== 'processed' && status !== 'rejected') throw new Error('finishFederationInbox: bad status');
+    const r = this.db.prepare(`
+      UPDATE federation_inbox_receipts SET status = ?, processed_at = ?, last_error = ?
+      WHERE source_node = ? AND envelope_id = ? AND status = 'received'
+    `).run(status, new Date().toISOString(), reason ? String(reason).slice(0, 300) : null, sourceNode, id);
+    if (r.changes !== 1) throw new Error('finishFederationInbox: the receipt is not waiting');
+  }
+
+  /** The try failed and was rolled back: say why, so it can be seen. The row stays 'received'. */
+  failFederationInbox(sourceNode, id, reason) {
+    this.db.prepare(`
+      UPDATE federation_inbox_receipts SET last_error = ? WHERE source_node = ? AND envelope_id = ? AND status = 'received'
+    `).run(String(reason || 'failed').slice(0, 300), sourceNode, id);
+  }
+
+  /** Messages that arrived before the receipts table and were never applied: past losses, reported once at boot. */
+  countLegacyUnprocessedInbox() {
+    return this.db.prepare("SELECT COUNT(*) AS n FROM federation_inbox_log WHERE status = 'received'").get().n;
+  }
+
   cleanupOldInboxLog(daysOld = 30) {
     const cutoff = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1000).toISOString();
 
     const result = this.db.prepare(`
       DELETE FROM federation_inbox_log WHERE received_at < ?
     `).run(cutoff);
+    // Receipts are kept as long, well past any sender's retries (about 13
+    // hours, or 7 days after a refused signature).
+    const receipts = this.db.prepare('DELETE FROM federation_inbox_receipts WHERE received_at < ?').run(cutoff);
 
-    return result.changes;
+    return result.changes + receipts.changes;
   }
 
   // ============ Account Invitations (v2.67.0) ============
