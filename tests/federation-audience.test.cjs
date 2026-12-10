@@ -106,9 +106,14 @@ async function run({ oldRule = false, oldTargets = false } = {}) {
     if (oldTargets) {
       const f = path.join(serverDir, 'server.js');
       let s = fs.readFileSync(f, 'utf8');
-      const targets = "wave.federationAudience === 'everyone' ? allActive : allActive.filter(n => joined.has(n.nodeName));";
+      const targets = "wave.federationAudience === 'everyone' ? allies : allies.filter(n => joined.has(n.nodeName));";
       assert.ok(s.includes(targets), 'counterfactual: could not find the broadcast targets');
-      s = s.replace(targets, 'allActive;');
+      s = s.replace(targets, 'allies;');
+      // Since CORTEX-FED-002 the outbox checks the audience again when it
+      // sends; remove that second check too, or this shows nothing.
+      const recheck = "    if (wave.federationAudience !== 'everyone') {";
+      assert.ok(s.includes(recheck), 'counterfactual: could not find the outbox audience check');
+      s = s.replace(recheck, '    if (false) {');
       fs.writeFileSync(f, s);
     }
 

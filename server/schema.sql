@@ -669,7 +669,7 @@ CREATE TABLE IF NOT EXISTS federation_queue (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     delivered_at TEXT,
     last_error TEXT
-);
+, claimed_until TEXT, finished_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_federation_queue_status ON federation_queue(status, next_retry_at);
 CREATE INDEX IF NOT EXISTS idx_federation_queue_node ON federation_queue(target_node);
 
@@ -1811,6 +1811,19 @@ CREATE TABLE IF NOT EXISTS table_gm_keys (
         created_at         TEXT NOT NULL,
         PRIMARY KEY (wave_id, user_id, key_version)
       );
+
+CREATE TABLE IF NOT EXISTS federation_inbox_receipts (
+        source_node  TEXT NOT NULL,
+        envelope_id  TEXT NOT NULL,
+        message_type TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'received',
+        attempts     INTEGER NOT NULL DEFAULT 0,
+        last_error   TEXT,
+        received_at  TEXT NOT NULL,
+        processed_at TEXT,
+        PRIMARY KEY (source_node, envelope_id)
+      );
+CREATE INDEX IF NOT EXISTS idx_federation_inbox_receipts_status ON federation_inbox_receipts(status, received_at);
 
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN
