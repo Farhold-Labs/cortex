@@ -5,7 +5,7 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.183.0] - 2026-12-10
 
 ### Security
 - **[SECURITY] A message from an allied server is acknowledged only once it is applied (CORTEX-FED-001).**
@@ -85,6 +85,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **The DELIVERY panel, checked in a browser (2026-12-10):** headless Chrome against a disposable server with synthetic rows in every state, at desktop and phone sizes. SEND AGAIN puts a message that gave up back to waiting. Two fixes:
     - **An incoming message this server refused said "refused by the ally".** It now says "refused here".
     - **The counts broke inside words on a phone** ("refused by t / he ally"); they now wrap between words, and only a long server name breaks.
+
+### Documentation
+- **`docs/API.md`: a stale bot-key confirmation answers 200 with `retiredOld: false`, not 409.** The behaviour was right; the receipt paragraph promised 409 for every kind. Found by the independent v2.182.0 integration inspection.
+
+### Upgrading
+- **This release migrates:** it adds `federation_inbox_receipts` and the `federation_queue` columns `claimed_until` and `finished_at`, at boot and idempotently. Take a verified database backup first (`tools/backup-release-db.sh 2.183.0`).
+- **Allies on older versions keep working.** When this server can't apply a message it answers 500, and older senders retry that as before, within their own shorter window (about 13 hours). The full guarantees hold between servers that are both on 2.183.0 or later.
 
 ## [2.182.0] - 2026-12-09
 
