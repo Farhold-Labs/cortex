@@ -188,7 +188,8 @@ const leftBody = (envelopeId, waveId) => ({ id: envelopeId, type: 'wave_member_l
 
 // The fix, in pieces, for the counterfactuals.
 const ACK_ON_SEEN = [
-  ["    if (seen === 'processed' || seen === 'rejected') {", '    if (seen) {'],
+  ["    if (seen === 'processed' || seen === 'rejected') return res.json(inboxDuplicateAnswer(seen));",
+   "    if (seen) return res.json({ success: true, duplicate: true });"],
 ];
 const NO_TRANSACTION = [
   ['  return db.db?.transaction ? db.db.transaction(fn)() : fn();', '  return fn();'],
@@ -204,7 +205,7 @@ const INJECT_AWAIT = [
    '    await new Promise(r => setTimeout(r, 400));\n    db.recordFederationInboxAttempt({ sourceNode: from, id, messageType: type });'],
 ];
 const NO_INNER_GUARDS = [
-  ["      if (now === 'processed' || now === 'rejected') return { duplicate: true };", ''],
+  ["      if (now === 'processed' || now === 'rejected') return { duplicate: now };", ''],
 ];
 // ... and without the receipt's own guard (it finishes only a waiting receipt).
 const NO_FINISH_GUARD_HOOK = `
@@ -370,6 +371,9 @@ test('a message that can never be applied is refused, recorded with why, and not
   assert.equal(s.read("SELECT id FROM remote_pings WHERE id = 'p-stranger'").length, 0);
   const again = await s.send('stranger.example', pingBody(env, s.plain.id, 'p-stranger', 'stranger.example'));
   assert.equal(again.body.duplicate, true);
+  // Review of 3A: the duplicate repeats the refusal, so a sender whose first
+  // answer was lost does not take it for delivery.
+  assert.equal(again.body.rejected, true, 'the duplicate says it was refused');
 });
 
 // --- Scenario 6: two copies at once (owner direction: don't rely on no await) --

@@ -43,9 +43,12 @@ function swap(source, from, to, label) {
 // ============ 1. Server ============
 
 // What registration did until v2.179.1.
-const oldRegister = (s) => swap(s, 'const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true && !db.getIdentity(req.user.userId) });',
+// (Since Batch 3A the write sits inside commitWithOutbox, with its notice to allies.)
+const oldRegister = (s) => swap(s, `const result = commitWithOutbox(() => {
+      const registered = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true && !db.getIdentity(req.user.userId) });`,
   `if (db.hasUserEncryptionKeys(req.user.userId) && db.getIdentity(req.user.userId)) return res.status(409).json({ code: 'USE_REPLACE_KEYS' });
-    const result = db.createUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);`, 'register');
+    const result = commitWithOutbox(() => {
+      const registered = db.createUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt);`, 'register');
 
 async function startServer(t, patch = null) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-keysafe-'));

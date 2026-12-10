@@ -356,6 +356,115 @@ db.claimFederationMessage = (id) => {
     assert.equal(rows.length, 1, 'the deleted text arrives on b');
   });
 
+  // --------------------------------- review of 3A (Codex, 2026-12-09)
+  //
+  // Five ways d518824 could still lose or misreport a message. Each test
+  // fails against d518824's server (CORTEX_LAB_SERVER=<d518824>/server) for
+  // the reason in its name, and passes on the correction.
+
+  test('[review 3A] a broadcast whose history fails part-way is retried whole, not half-applied', { timeout: 120000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
+    const made = await L.api('a', 'POST', '/api/waves', { as: 'alice', body: { title: 'Broadcast history', privacy: 'private' } });
+    assert.ok(made.body?.id, JSON.stringify(made.body));
+    await post(L, 'a', 'alice', made.body.id, 'history one');
+    await post(L, 'a', 'alice', made.body.id, 'history two');
+    L.fault('b', 'cacheRemotePing');   // the first history ping fails to store
+    const r = await L.api('a', 'POST', `/api/waves/${made.body.id}/broadcast`, { as: 'admin', body: { everyone: true } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    await L.waitFor(() => L.link('a', 'b').inbox('wave_broadcast').length >= 1, 'the first try');
+    await passTime(L, [6, 26]);
+    await L.waitFor(() => pingOn(L, 'b', 'history ').length === 2, 'both history pings on b', 10000);
+  });
+
+  test('[review 3A] a refusal whose answer was lost stays a refusal when the retry is a duplicate', { timeout: 120000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
+    // a believes b subscribed to its alerts; b has no such subscription, so
+    // it refuses them for good.
+    L.sql('a', "INSERT INTO alert_subscribers (id, subscriber_node, categories, created_at) VALUES ('lab-sub', 'b.example', '[\"system\"]', datetime('now'))");
+    L.link('a', 'b').set('ambiguous');   // b records the refusal; a never hears it
+    const now = Date.now();
+    const made = await L.api('a', 'POST', '/api/admin/alerts', { as: 'admin', body: {
+      title: 'Lab alert', content: 'refused there', priority: 'info', category: 'system', scope: 'federated',
+      startTime: new Date(now - MIN).toISOString(), endTime: new Date(now + 60 * MIN).toISOString(),
+    } });
+    assert.equal(made.status, 200, JSON.stringify(made.body));
+    await L.waitFor(() => L.link('a', 'b').inbox('alert_broadcast').some(e => /^lost/.test(String(e.status))), 'the lost answer');
+    L.link('a', 'b').set('pass');
+    await passTime(L, [6]);
+    await L.waitFor(() => L.link('a', 'b').inbox('alert_broadcast').length >= 2, 'the retry');
+    await L.sleep(1000);
+    const rows = L.sql('a', "SELECT status FROM federation_queue WHERE message_type = 'alert_broadcast'");
+    assert.deepEqual(rows.map(r => r.status), ['rejected'], 'recorded as refused, not delivered');
+  });
+
+  test('[review 3A] an answer whose body stalls does not hold the queue', { timeout: 180000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b', 'c'], users: { a: ['alice'], b: ['bob'], c: ['carol'] } });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['c', 'carol']] });
+    // A first try reaches a link only after the post has answered: wait for
+    // each, so no mode changes under one and nothing is in flight when the
+    // clock moves.
+    const tried = (to, ping) => L.link('a', to).inbox('new_ping').some(e => e.id?.includes(ping.body.id) && e.status !== null);
+    L.link('a', 'b').set('down');
+    const first = await post(L, 'a', 'alice', w.id, 'first for b');   // the oldest row, b's
+    await L.waitFor(() => tried('b', first) && tried('c', first), 'the first tries of the first ping');
+    assert.equal(pingOn(L, 'c', 'first for b').length, 1);
+    L.link('a', 'c').set('down');
+    const second = await post(L, 'a', 'alice', w.id, 'second for both');
+    await L.waitFor(() => tried('c', second), 'the first try to c');
+    await L.sleep(500);   // b's is held, not tried: b failed a moment ago
+    L.link('a', 'b').set('stall');
+    L.link('a', 'c').set('pass');
+    await L.advance(6 * MIN);
+    // The queue reaches b's row first; b's answer never finishes.
+    await L.waitFor(() => pingOn(L, 'c', 'second for both').length === 1, 'c served despite b', 45000);
+  });
+
+  test('[review 3A] a 2xx that is not the inbox acknowledging is not taken as delivery', { timeout: 120000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
+    L.link('a', 'b').set('not-ack');
+    await post(L, 'a', 'alice', w.id, 'behind a page');
+    await L.waitFor(() => L.link('a', 'b').inbox('new_ping').length >= 1, 'the first try');
+    await L.sleep(500);
+    const row = L.sql('a', "SELECT status, last_error FROM federation_queue WHERE message_type = 'new_ping'")[0];
+    assert.notEqual(row.status, 'delivered', 'a page is not an acknowledgement');
+    assert.equal(/<|script|page in the way/.test(row.last_error || ''), false, `the stored reason is not the raw body: ${row.last_error}`);
+    L.link('a', 'b').set('pass');
+    await passTime(L, [6, 26]);
+    await L.waitFor(() => pingOn(L, 'b', 'behind a page').length === 1, 'the ping on b', 10000);
+  });
+
+  test('[review 3A] a broadcast that waited is sent as the wave is now, not as it was', { timeout: 120000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
+    const made = await L.api('a', 'POST', '/api/waves', { as: 'alice', body: { title: 'Waiting broadcast', privacy: 'private' } });
+    assert.ok(made.body?.id, JSON.stringify(made.body));
+    await post(L, 'a', 'alice', made.body.id, 'still here');
+    const gone = await post(L, 'a', 'alice', made.body.id, 'deleted meanwhile');
+    L.link('a', 'b').set('down');
+    assert.equal((await L.api('a', 'POST', `/api/waves/${made.body.id}/broadcast`, { as: 'admin', body: { everyone: true } })).status, 200);
+    await L.waitFor(() => L.link('a', 'b').inbox('wave_broadcast').length >= 1, 'the first try');
+    // b is not yet one of the wave's servers, so the deletion is not sent to it.
+    assert.ok((await L.api('a', 'DELETE', `/api/pings/${gone.body.id}`, { as: 'alice' })).status < 300);
+    L.link('a', 'b').set('pass');
+    await passTime(L, [6, 26]);
+    await L.waitFor(() => pingOn(L, 'b', 'still here').length === 1, 'the wave on b', 10000);
+    assert.equal(pingOn(L, 'b', 'deleted meanwhile').filter(r => !r.deleted).length, 0, 'the deleted ping does not arrive with it');
+  });
+
+  test('[review 3A] a ping and its outbox rows commit together: a crash between them loses nothing', { timeout: 120000 }, async (t) => {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
+    L.crashIn('a', 'queueFederationMessage');
+    await L.api('a', 'POST', '/api/pings', { as: 'alice', body: { wave_id: w.id, content: 'crash between' } }).catch(() => null);
+    await L.waitExit('a');
+    await L.start('a');
+    await passTime(L, [6, 26]);
+    const onA = L.sql('a', "SELECT id FROM pings WHERE content LIKE '%crash between%' AND deleted = 0").length;
+    const onB = pingOn(L, 'b', 'crash between').length;
+    // Either the ping never happened (and the poster saw it fail), or it reached b.
+    assert.ok(onA === 0 || onB === 1, `on a: ${onA}, on b: ${onB} (committed here, never sent)`);
+  });
+
   // ------------------------------------------- what administrators see
 
   (process.env.CORTEX_LAB_SERVER ? test.skip : test)('administrators see what was refused or expired, and can send an expired one again', { timeout: 180000 }, async (t) => {

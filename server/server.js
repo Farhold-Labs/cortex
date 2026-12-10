@@ -5144,6 +5144,32 @@ function afterInboxCommit(fn) {
   return false;
 }
 
+/**
+ * CORTEX-FED-002: an action here and the outbox rows for its messages to
+ * allies commit together, or not at all. Until then the action committed
+ * first and its rows were written after, so a process that died (or code
+ * that threw) in between lost the messages with no row to retry or report.
+ *
+ * `fn` runs inside one transaction; it must be synchronous (better-sqlite3
+ * refuses a function that returns a promise). As in the inbox, anything that
+ * reaches outside the database (sockets, push, the first try of each row) is
+ * held until the commit, and dropped if it rolls back. Inside the inbox's own
+ * transaction it simply joins that one.
+ */
+function commitWithOutbox(fn) {
+  if (inboxEffects) return fn();
+  const effects = [];
+  let result;
+  inboxEffects = effects;
+  try {
+    result = inboxTransaction(fn);
+  } finally {
+    inboxEffects = null;
+  }
+  runInboxEffects(effects, 'action', 'this server');
+  return result;
+}
+
 // Session tracking on SQLite needs its table. A table that is missing or can't
 // be read means revocation can't be enforced, so the server does not start.
 if (USE_SQLITE && SESSION_TRACKING_ENABLED) {
@@ -8124,14 +8150,18 @@ app.post('/api/e2ee/keys/register', authenticateToken, (req, res) => {
     // whenever it is next opened (2026-12).
     // Not for an account that already has an identity (it started over after
     // a reset): that one is kept with its recovery key, from Settings.
-    const result = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true && !db.getIdentity(req.user.userId) });
+    // The keys and the allies' notice of them commit together (CORTEX-FED-002).
+    const result = commitWithOutbox(() => {
+      const registered = db.registerUserEncryptionKeys(req.user.userId, publicKey, encryptedPrivateKey, salt, { enrollmentPending: enrollmentPending === true && !db.getIdentity(req.user.userId) });
+      if (registered) announceKeyChange(req.user.userId); // v2.152.0
+      return registered;
+    });
     if (!result) {
       return res.status(409).json({
         error: 'This account already has encryption keys, and they were not changed. Reload the app, then unlock with your password or recovery key.',
         code: 'KEYS_EXIST',
       });
     }
-    announceKeyChange(req.user.userId); // v2.152.0
 
     // Log E2EE setup activity
     if (db.logActivity) {
@@ -8303,13 +8333,17 @@ app.post('/api/e2ee/keys/rotate/confirm', authenticateToken, (req, res) => {
       return res.status(409).json({ error: 'Replace your keys from Settings → Security instead.', code: 'USE_REPLACE_KEYS' });
     }
     // Only the keypair the device made, named by its revision (2026-12).
-    const done = db.promoteHandover('e2ee-keypair', req.user.userId, req.body?.revision, (pending) => {
-      if (!pending?.publicKey) throw new Error('waiting keypair is unreadable');
-      return db.createUserEncryptionKeys(req.user.userId, pending.publicKey, pending.encryptedPrivateKey, pending.salt);
+    // The keys and the allies' notice of them commit together (CORTEX-FED-002).
+    const done = commitWithOutbox(() => {
+      const promoted = db.promoteHandover('e2ee-keypair', req.user.userId, req.body?.revision, (pending) => {
+        if (!pending?.publicKey) throw new Error('waiting keypair is unreadable');
+        return db.createUserEncryptionKeys(req.user.userId, pending.publicKey, pending.encryptedPrivateKey, pending.salt);
+      });
+      if (promoted) announceKeyChange(req.user.userId); // v2.152.0
+      return promoted;
     });
     if (!done) return res.status(409).json({ confirmed: false, code: 'KEYPAIR_STALE', error: 'That keypair is no longer the one waiting. Your current keys still work.' });
     const result = done.result;
-    announceKeyChange(req.user.userId); // v2.152.0
     if (db.logActivity) {
       db.logActivity(req.user.userId, 'e2ee_key_rotation', 'user', req.user.userId, {
         ...getRequestMeta(req),
@@ -8602,15 +8636,18 @@ app.post('/api/e2ee/keys/reset', authenticateToken, (req, res) => {
     const userId = req.user.userId;
     const sharing = e2eeSharingNodesFor(userId); // before its wave keys go
 
-    db.db.prepare('DELETE FROM user_encryption_keys WHERE user_id = ?').run(userId);
-    db.db.prepare('DELETE FROM user_recovery_keys WHERE user_id = ?').run(userId);
-    // A waiting recovery key or keypair wraps the keys being wiped (v2.146.1).
-    db.db.prepare("DELETE FROM credential_handovers WHERE subject_id = ? AND kind IN ('e2ee-recovery-key', 'e2ee-keypair')").run(userId);
-    db.db.prepare('DELETE FROM wave_encryption_keys WHERE user_id = ?').run(userId);
+    // The wipe and the allies' notice of it commit together (CORTEX-FED-002).
+    commitWithOutbox(() => {
+      db.db.prepare('DELETE FROM user_encryption_keys WHERE user_id = ?').run(userId);
+      db.db.prepare('DELETE FROM user_recovery_keys WHERE user_id = ?').run(userId);
+      // A waiting recovery key or keypair wraps the keys being wiped (v2.146.1).
+      db.db.prepare("DELETE FROM credential_handovers WHERE subject_id = ? AND kind IN ('e2ee-recovery-key', 'e2ee-keypair')").run(userId);
+      db.db.prepare('DELETE FROM wave_encryption_keys WHERE user_id = ?').run(userId);
+      announceKeyChange(userId, sharing);
+    });
 
     if (db.logActivity) db.logActivity(userId, 'e2ee_keys_self_reset', 'user', userId, getRequestMeta(req));
 
-    announceKeyChange(userId, sharing);
     console.log(`User ${userId} self-reset their E2EE keys`);
     res.json({ success: true, message: 'Encryption keys reset' });
   } catch (err) {
@@ -8724,16 +8761,20 @@ app.post('/api/e2ee/identity', authenticateToken, (req, res) => {
     if (recovery === false || (mode !== 'create' && !recovery)) return res.status(400).json({ error: 'A new recovery key is required' });
     const checked = checkedStatement(userId, req.body, idKey, keys.publicKey);
     if (checked.error) return res.status(checked.status || 400).json({ error: checked.error, code: checked.code });
-    const result = db.applyKeyStatement(userId, {
-      statement: checked.statement,
-      signing: checked.signing,
-      identity: { identityKey: idKey, wrappedIdentity, identitySalt },
-      recovery,
+    // The statement and the allies' notice of it commit together (CORTEX-FED-002).
+    const result = commitWithOutbox(() => {
+      const applied = db.applyKeyStatement(userId, {
+        statement: checked.statement,
+        signing: checked.signing,
+        identity: { identityKey: idKey, wrappedIdentity, identitySalt },
+        recovery,
+      });
+      if (applied.ok) announceKeyChange(userId);
+      return applied;
     });
     if (result.ok && db.logActivity) {
       db.logActivity(userId, `e2ee_identity_${mode === 'create' ? 'created' : mode === 'replace' ? 'replaced' : 'kept'}`, 'user', userId, { ...getRequestMeta(req), seq: result.seq });
     }
-    if (result.ok) announceKeyChange(userId);
     return sendApplied(res, result);
   } catch (err) {
     console.error('E2EE identity error:', err);
@@ -8780,19 +8821,23 @@ app.post('/api/e2ee/keys/replace', authenticateToken, (req, res) => {
     if (records === false || contactList === false) return res.status(400).json({ error: 'Invalid re-encrypted data' });
     const checked = checkedStatement(userId, req.body, identity.identityKey, publicKey);
     if (checked.error) return res.status(checked.status || 400).json({ error: checked.error, code: checked.code });
-    const result = db.applyKeyStatement(userId, {
-      statement: checked.statement,
-      signing: checked.signing,
-      keys: { publicKey, encryptedPrivateKey, salt },
-      recovery,
-      waveKeys,
-      keyRecords: records,
-      contacts: contactList,
+    // The new keys and the allies' notice of them commit together (CORTEX-FED-002).
+    const result = commitWithOutbox(() => {
+      const applied = db.applyKeyStatement(userId, {
+        statement: checked.statement,
+        signing: checked.signing,
+        keys: { publicKey, encryptedPrivateKey, salt },
+        recovery,
+        waveKeys,
+        keyRecords: records,
+        contacts: contactList,
+      });
+      if (applied.ok) announceKeyChange(userId);
+      return applied;
     });
     if (result.ok && db.logActivity) {
       db.logActivity(userId, 'e2ee_keys_replaced', 'user', userId, { ...getRequestMeta(req), seq: result.seq, waveKeys: waveKeys.length });
     }
-    if (result.ok) announceKeyChange(userId);
     return sendApplied(res, result);
   } catch (err) {
     console.error('E2EE key replace error:', err);
@@ -13855,45 +13900,49 @@ app.post('/api/admin/alerts', authenticateToken, async (req, res) => {
     allowedAttributes: { a: ['href', 'target'] }
   });
 
-  const alert = db.createAlert({
-    title: title.trim(),
-    content: sanitizedContent,
-    priority,
-    category,
-    scope,
-    startTime: start.toISOString(),
-    endTime: end.toISOString(),
-    createdBy: admin.id
-  });
+  // The alert and what tells its subscribers commit together (CORTEX-FED-002).
+  const alert = commitWithOutbox(() => {
+    const alert = db.createAlert({
+      title: title.trim(),
+      content: sanitizedContent,
+      priority,
+      category,
+      scope,
+      startTime: start.toISOString(),
+      endTime: end.toISOString(),
+      createdBy: admin.id
+    });
 
-  console.log(`📢 Alert created: "${alert.title}" by ${admin.handle} (${scope}, ${priority})`);
+    console.log(`📢 Alert created: "${alert.title}" by ${admin.handle} (${scope}, ${priority})`);
 
-  // If federated, broadcast to subscribers
-  if (scope === 'federated' && FEDERATION_ENABLED) {
-    const subscribers = db.getSubscribersForCategory(category);
-    console.log(`📡 Broadcasting alert to ${subscribers.length} subscribers`);
+    // If federated, broadcast to subscribers
+    if (scope === 'federated' && FEDERATION_ENABLED) {
+      const subscribers = db.getSubscribersForCategory(category);
+      console.log(`📡 Broadcasting alert to ${subscribers.length} subscribers`);
 
-    for (const sub of subscribers) {
-      const node = db.getFederationNodeByName(sub.subscriberNode);
-      if (federationMayQueue(node)) {
-        const messageId = `alert-broadcast-${alert.id}-${uuidv4()}`;
-        const payload = createFederationEnvelope(messageId, 'alert_broadcast', {
-          alertId: alert.id,
-          title: alert.title,
-          content: alert.content,
-          priority: alert.priority,
-          category: alert.category,
-          startTime: alert.startTime,
-          endTime: alert.endTime,
-          originNode: db.getServerIdentity()?.nodeName
-        });
+      for (const sub of subscribers) {
+        const node = db.getFederationNodeByName(sub.subscriberNode);
+        if (federationMayQueue(node)) {
+          const messageId = `alert-broadcast-${alert.id}-${uuidv4()}`;
+          const payload = createFederationEnvelope(messageId, 'alert_broadcast', {
+            alertId: alert.id,
+            title: alert.title,
+            content: alert.content,
+            priority: alert.priority,
+            category: alert.category,
+            startTime: alert.startTime,
+            endTime: alert.endTime,
+            originNode: db.getServerIdentity()?.nodeName
+          });
 
-        // Through the outbox (CORTEX-FED-002): a refusal or error answer
-        // used to count as delivered; only a thrown request was queued.
-        sendFederation(sub.subscriberNode, 'alert_broadcast', payload);
+          // Through the outbox (CORTEX-FED-002): a refusal or error answer
+          // used to count as delivered; only a thrown request was queued.
+          sendFederation(sub.subscriberNode, 'alert_broadcast', payload);
+        }
       }
     }
-  }
+    return alert;
+  });
 
   res.json({ success: true, alert });
 });
@@ -13960,33 +14009,36 @@ app.put('/api/admin/alerts/:id', authenticateToken, async (req, res) => {
     updates.endTime = end.toISOString();
   }
 
-  const alert = db.updateAlert(alertId, updates);
-  console.log(`📝 Alert updated: "${alert.title}" by ${admin.handle}`);
+  const alert = commitWithOutbox(() => {
+    const alert = db.updateAlert(alertId, updates);
+    console.log(`📝 Alert updated: "${alert.title}" by ${admin.handle}`);
 
-  // If federated, broadcast update to subscribers
-  if (alert.scope === 'federated' && FEDERATION_ENABLED) {
-    const subscribers = db.getSubscribersForCategory(alert.category);
-    for (const sub of subscribers) {
-      const node = db.getFederationNodeByName(sub.subscriberNode);
-      if (federationMayQueue(node)) {
-        const messageId = `alert-update-${alert.id}-${uuidv4()}`;
-        const payload = createFederationEnvelope(messageId, 'alert_update', {
-          alertId: alert.id,
-          originNode: db.getServerIdentity()?.nodeName,
-          updates: {
-            title: alert.title,
-            content: alert.content,
-            priority: alert.priority,
-            category: alert.category,
-            startTime: alert.startTime,
-            endTime: alert.endTime
-          }
-        });
+    // If federated, broadcast update to subscribers
+    if (alert.scope === 'federated' && FEDERATION_ENABLED) {
+      const subscribers = db.getSubscribersForCategory(alert.category);
+      for (const sub of subscribers) {
+        const node = db.getFederationNodeByName(sub.subscriberNode);
+        if (federationMayQueue(node)) {
+          const messageId = `alert-update-${alert.id}-${uuidv4()}`;
+          const payload = createFederationEnvelope(messageId, 'alert_update', {
+            alertId: alert.id,
+            originNode: db.getServerIdentity()?.nodeName,
+            updates: {
+              title: alert.title,
+              content: alert.content,
+              priority: alert.priority,
+              category: alert.category,
+              startTime: alert.startTime,
+              endTime: alert.endTime
+            }
+          });
 
-        sendFederation(sub.subscriberNode, 'alert_update', payload);
+          sendFederation(sub.subscriberNode, 'alert_update', payload);
+        }
       }
     }
-  }
+    return alert;
+  });
 
   res.json({ success: true, alert });
 });
@@ -14002,26 +14054,28 @@ app.delete('/api/admin/alerts/:id', authenticateToken, async (req, res) => {
     return res.status(404).json({ error: 'Alert not found' });
   }
 
-  // If federated, notify subscribers before deletion
-  if (alert.scope === 'federated' && FEDERATION_ENABLED) {
-    const subscribers = db.getSubscribersForCategory(alert.category);
-    for (const sub of subscribers) {
-      const node = db.getFederationNodeByName(sub.subscriberNode);
-      if (federationMayQueue(node)) {
-        const messageId = `alert-delete-${alert.id}-${uuidv4()}`;
-        const payload = createFederationEnvelope(messageId, 'alert_delete', {
-          alertId: alert.id,
-          originNode: db.getServerIdentity()?.nodeName
-        });
+  commitWithOutbox(() => {
+    // If federated, notify subscribers before deletion
+    if (alert.scope === 'federated' && FEDERATION_ENABLED) {
+      const subscribers = db.getSubscribersForCategory(alert.category);
+      for (const sub of subscribers) {
+        const node = db.getFederationNodeByName(sub.subscriberNode);
+        if (federationMayQueue(node)) {
+          const messageId = `alert-delete-${alert.id}-${uuidv4()}`;
+          const payload = createFederationEnvelope(messageId, 'alert_delete', {
+            alertId: alert.id,
+            originNode: db.getServerIdentity()?.nodeName
+          });
 
-        // Queued like the rest (CORTEX-FED-002): an alert withdrawn early
-        // used to stay up on an ally that missed this, until it expired.
-        sendFederation(sub.subscriberNode, 'alert_delete', payload);
+          // Queued like the rest (CORTEX-FED-002): an alert withdrawn early
+          // used to stay up on an ally that missed this, until it expired.
+          sendFederation(sub.subscriberNode, 'alert_delete', payload);
+        }
       }
     }
-  }
 
-  db.deleteAlert(alertId);
+    db.deleteAlert(alertId);
+  });
   console.log(`🗑️ Alert deleted: "${alert.title}" by ${admin.handle}`);
 
   res.json({ success: true });
@@ -14091,24 +14145,27 @@ app.post('/api/admin/alert-subscriptions', authenticateToken, async (req, res) =
     return res.status(400).json({ error: 'Node is not an active federation partner' });
   }
 
-  const subscription = db.createAlertSubscription({
-    sourceNode,
-    categories,
-    createdBy: admin.id
-  });
-
-  // Notify the source node that we're subscribing
-  if (FEDERATION_ENABLED) {
-    const messageId = `alert-subscribe-${uuidv4()}`;
-    const payload = createFederationEnvelope(messageId, 'alert_subscribe', {
-      subscriberNode: db.getServerIdentity()?.nodeName,
-      categories
+  const subscription = commitWithOutbox(() => {
+    const subscription = db.createAlertSubscription({
+      sourceNode,
+      categories,
+      createdBy: admin.id
     });
 
-    // The subscription is ours; telling the ally goes through the outbox, so
-    // it arrives even if the ally is briefly unreachable (CORTEX-FED-002).
-    sendFederation(node.nodeName, 'alert_subscribe', payload);
-  }
+    // Notify the source node that we're subscribing
+    if (FEDERATION_ENABLED) {
+      const messageId = `alert-subscribe-${uuidv4()}`;
+      const payload = createFederationEnvelope(messageId, 'alert_subscribe', {
+        subscriberNode: db.getServerIdentity()?.nodeName,
+        categories
+      });
+
+      // The subscription is ours; telling the ally goes through the outbox, so
+      // it arrives even if the ally is briefly unreachable (CORTEX-FED-002).
+      sendFederation(node.nodeName, 'alert_subscribe', payload);
+    }
+    return subscription;
+  });
 
   res.json({ success: true, subscription });
 });
@@ -14162,20 +14219,22 @@ app.delete('/api/admin/alert-subscriptions/:id', authenticateToken, async (req, 
     return res.status(404).json({ error: 'Subscription not found' });
   }
 
-  // Notify the source node that we're unsubscribing
-  if (FEDERATION_ENABLED) {
-    const node = db.getFederationNodeByName(subscription.sourceNode);
-    if (federationMayQueue(node)) {
-      const messageId = `alert-unsubscribe-${uuidv4()}`;
-      const payload = createFederationEnvelope(messageId, 'alert_unsubscribe', {
-        subscriberNode: db.getServerIdentity()?.nodeName
-      });
+  commitWithOutbox(() => {
+    // Notify the source node that we're unsubscribing
+    if (FEDERATION_ENABLED) {
+      const node = db.getFederationNodeByName(subscription.sourceNode);
+      if (federationMayQueue(node)) {
+        const messageId = `alert-unsubscribe-${uuidv4()}`;
+        const payload = createFederationEnvelope(messageId, 'alert_unsubscribe', {
+          subscriberNode: db.getServerIdentity()?.nodeName
+        });
 
-      sendFederation(node.nodeName, 'alert_unsubscribe', payload);
+        sendFederation(node.nodeName, 'alert_unsubscribe', payload);
+      }
     }
-  }
 
-  db.deleteAlertSubscription(subscriptionId);
+    db.deleteAlertSubscription(subscriptionId);
+  });
   res.json({ success: true });
 });
 
@@ -15610,76 +15669,81 @@ app.post('/api/bot/ping', authenticateBotToken, botLimiter, (req, res) => {
       return res.status(400).json({ error: 'Encrypted pings require nonce and keyVersion' });
     }
 
-    // Create ping as bot (botId is stored in pings table)
-    const ping = db.createMessage({
-      waveId,
-      parentId: req.body.parentId ? sanitizeInput(req.body.parentId) : null,
-      authorId: req.bot.owner_user_id, // Use bot owner to satisfy FK constraint
-      content,
-      privacy: wave.privacy,
-      encrypted: !!req.body.encrypted,
-      nonce: req.body.nonce || null,
-      keyVersion: req.body.keyVersion || null,
-      botId: req.bot.id, // Mark as bot ping
-    });
+    // The ping and its outbox rows commit together (CORTEX-FED-002); its
+    // live updates and pushes wait for the commit.
+    const ping = commitWithOutbox(() => {
+      // Create ping as bot (botId is stored in pings table)
+      const ping = db.createMessage({
+        waveId,
+        parentId: req.body.parentId ? sanitizeInput(req.body.parentId) : null,
+        authorId: req.bot.owner_user_id, // Use bot owner to satisfy FK constraint
+        content,
+        privacy: wave.privacy,
+        encrypted: !!req.body.encrypted,
+        nonce: req.body.nonce || null,
+        keyVersion: req.body.keyVersion || null,
+        botId: req.bot.id, // Mark as bot ping
+      });
 
-    // Update bot stats
-    db.updateBotStats(req.bot.id, 'ping');
+      // Update bot stats
+      db.updateBotStats(req.bot.id, 'ping');
 
-    // Broadcast to wave participants (ping already has bot info from createMessage)
-    broadcastToWave(waveId, { type: 'new_ping', data: ping });
-    broadcastToWave(waveId, { type: 'new_droplet', data: ping }); // Legacy
-    broadcastToWave(waveId, { type: 'new_message', data: ping }); // Legacy
+      // Broadcast to wave participants (ping already has bot info from createMessage)
+      broadcastToWave(waveId, { type: 'new_ping', data: ping });
+      broadcastToWave(waveId, { type: 'new_droplet', data: ping }); // Legacy
+      broadcastToWave(waveId, { type: 'new_message', data: ping }); // Legacy
 
-    // Trigger notifications for wave participants (mentions, replies, wave activity)
-    const botAuthor = {
-      id: req.bot.owner_user_id,
-      handle: req.bot.name,
-      displayName: req.bot.name,
-    };
-    createPingNotifications(ping, wave, botAuthor);
-
-    // Trigger outgoing webhooks (async, non-blocking)
-    triggerWaveWebhooks(waveId, { ...ping, isBot: true }, wave);
-
-    // Federation: bot pings must federate too. Previously this endpoint only
-    // broadcast to local WS clients, so bot-only waves (e.g. Cortex Updates)
-    // never propagated to participant nodes. Mirrors the /api/pings path.
-    if (FEDERATION_ENABLED && (wave.federationState === 'origin' || wave.federationState === 'participant')) {
-      const ourIdentity = db.getServerIdentity();
-      const pingPayload = {
-        ping: {
-          id: ping.id,
-          parentId: ping.parentId || ping.parent_id || null,
-          content: ping.content,
-          createdAt: ping.createdAt || ping.created_at,
-          editedAt: ping.editedAt || ping.edited_at || null,
-          reactions: ping.reactions || {},
-        },
-        originWaveId: wave.federationState === 'origin' ? waveId : wave.originWaveId,
-        author: {
-          id: ping.author_id || req.bot.owner_user_id,
-          handle: ping.sender_handle || req.bot.name,
-          displayName: ping.sender_name || `[Bot] ${req.bot.name}`,
-          avatar: ping.sender_avatar || '🤖',
-          avatarUrl: ping.sender_avatar_url || null,
-          nodeName: ourIdentity?.nodeName,
-        },
+      // Trigger notifications for wave participants (mentions, replies, wave activity)
+      const botAuthor = {
+        id: req.bot.owner_user_id,
+        handle: req.bot.name,
+        displayName: req.bot.name,
       };
-      if (wave.federationState === 'origin') {
-        sendPingToFederatedNodes(waveId, 'new_ping', pingPayload).catch(err => {
-          console.error('Federation bot-ping delivery error:', err.message);
-        });
-      } else if (wave.federationState === 'participant' && wave.originNode) {
-        const originNode = db.getFederationNodeByName(wave.originNode);
-        if (federationMayQueue(originNode)) {
-          const messageId = `new_ping-${ping.id}-${uuidv4()}`;
-          const envelope = createFederationEnvelope(messageId, 'new_ping', pingPayload);
-          // Through the outbox (CORTEX-FED-002); it was sent once and never retried.
-          sendFederation(originNode.nodeName, 'new_ping', envelope);
+      createPingNotifications(ping, wave, botAuthor);
+
+      // Federation: bot pings must federate too. Previously this endpoint only
+      // broadcast to local WS clients, so bot-only waves (e.g. Cortex Updates)
+      // never propagated to participant nodes. Mirrors the /api/pings path.
+      if (FEDERATION_ENABLED && (wave.federationState === 'origin' || wave.federationState === 'participant')) {
+        const ourIdentity = db.getServerIdentity();
+        const pingPayload = {
+          ping: {
+            id: ping.id,
+            parentId: ping.parentId || ping.parent_id || null,
+            content: ping.content,
+            createdAt: ping.createdAt || ping.created_at,
+            editedAt: ping.editedAt || ping.edited_at || null,
+            reactions: ping.reactions || {},
+          },
+          originWaveId: wave.federationState === 'origin' ? waveId : wave.originWaveId,
+          author: {
+            id: ping.author_id || req.bot.owner_user_id,
+            handle: ping.sender_handle || req.bot.name,
+            displayName: ping.sender_name || `[Bot] ${req.bot.name}`,
+            avatar: ping.sender_avatar || '🤖',
+            avatarUrl: ping.sender_avatar_url || null,
+            nodeName: ourIdentity?.nodeName,
+          },
+        };
+        if (wave.federationState === 'origin') {
+          sendPingToFederatedNodes(waveId, 'new_ping', pingPayload).catch(err => {
+            console.error('Federation bot-ping delivery error:', err.message);
+          });
+        } else if (wave.federationState === 'participant' && wave.originNode) {
+          const originNode = db.getFederationNodeByName(wave.originNode);
+          if (federationMayQueue(originNode)) {
+            const messageId = `new_ping-${ping.id}-${uuidv4()}`;
+            const envelope = createFederationEnvelope(messageId, 'new_ping', pingPayload);
+            // Through the outbox (CORTEX-FED-002); it was sent once and never retried.
+            sendFederation(originNode.nodeName, 'new_ping', envelope);
+          }
         }
       }
-    }
+      return ping;
+    });
+
+    // Trigger outgoing webhooks (async, non-blocking), once it is committed
+    triggerWaveWebhooks(waveId, { ...ping, isBot: true }, wave);
 
     // Log activity (use bot owner's user ID to satisfy FK constraint)
     if (db.logActivity) {
@@ -19214,18 +19278,21 @@ app.post('/api/admin/users/:id/reset-encryption', authenticateToken, (req, res) 
 
     const sharing = e2eeSharingNodesFor(targetUserId); // v2.152.0, before their wave keys go
 
-    // Wipe all encryption keys for the user
-    db.db.prepare('DELETE FROM user_encryption_keys WHERE user_id = ?').run(targetUserId);
-    db.db.prepare('DELETE FROM user_recovery_keys WHERE user_id = ?').run(targetUserId);
-    // A waiting recovery key or keypair wraps the keys being wiped (v2.146.1).
-    db.db.prepare("DELETE FROM credential_handovers WHERE subject_id = ? AND kind IN ('e2ee-recovery-key', 'e2ee-keypair')").run(targetUserId);
-    db.db.prepare('DELETE FROM wave_encryption_keys WHERE user_id = ?').run(targetUserId);
+    // Wipe all encryption keys for the user; the allies' notice of it commits
+    // with the wipe (CORTEX-FED-002).
+    commitWithOutbox(() => {
+      db.db.prepare('DELETE FROM user_encryption_keys WHERE user_id = ?').run(targetUserId);
+      db.db.prepare('DELETE FROM user_recovery_keys WHERE user_id = ?').run(targetUserId);
+      // A waiting recovery key or keypair wraps the keys being wiped (v2.146.1).
+      db.db.prepare("DELETE FROM credential_handovers WHERE subject_id = ? AND kind IN ('e2ee-recovery-key', 'e2ee-keypair')").run(targetUserId);
+      db.db.prepare('DELETE FROM wave_encryption_keys WHERE user_id = ?').run(targetUserId);
+      announceKeyChange(targetUserId, sharing);
+    });
 
     if (db.logModerationAction) db.logModerationAction(admin.id, 'reset_encryption', 'user', targetUserId, reason.trim());
     if (db.logActivity) db.logActivity(admin.id, 'admin_reset_encryption', 'user', targetUserId, getRequestMeta(req));
 
     broadcastToUser(targetUserId, { type: 'encryption_reset', message: 'Your encryption keys have been reset by an administrator' });
-    announceKeyChange(targetUserId, sharing);
 
     console.log(`Admin ${admin.handle} reset encryption keys for: ${targetUser.handle}`);
     res.json({ success: true, message: `Encryption keys reset for @${targetUser.handle}` });
@@ -20043,7 +20110,12 @@ function stripPadding(envelope) {
 }
 
 // Helper to send signed federation requests
-async function sendSignedFederationRequest(targetNode, method, path, body = null, { currentKey = false } = {}) {
+//
+// With `readBody` (a byte limit) the answer's body is read too, inside the same
+// deadline, and { status, ok, text } is returned instead of the response: a
+// body that stalls or runs past the limit is abandoned and throws. Without it
+// the deadline ends when the headers arrive, and the caller reads the body.
+async function sendSignedFederationRequest(targetNode, method, path, body = null, { currentKey = false, readBody = 0 } = {}) {
   const ourIdentity = db.getServerIdentity();
   if (!ourIdentity) {
     throw new Error('Server identity not configured');
@@ -20083,6 +20155,11 @@ async function sendSignedFederationRequest(targetNode, method, path, body = null
       body: bodyString || undefined,
       signal: controller.signal,
     });
+    if (readBody > 0) {
+      const text = await readBoundedBody(response, readBody, controller);
+      clearTimeout(timeout);
+      return { status: response.status, ok: response.ok, text };
+    }
     clearTimeout(timeout);
 
     return response;
@@ -20090,6 +20167,26 @@ async function sendSignedFederationRequest(targetNode, method, path, body = null
     clearTimeout(timeout);
     throw error;
   }
+}
+
+/** A response body as text, abandoned (and the request aborted) past `limit` bytes. */
+async function readBoundedBody(response, limit, controller) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      controller.abort();
+      reader.cancel().catch(() => {});
+      throw new Error(`answer larger than ${limit} bytes`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8');
 }
 
 // Helper to send wave invite to a federated server
@@ -20213,20 +20310,24 @@ function inviteRemotePeople(wave, inviterId, federatedParticipants) {
   const inviter = db.findUserById(inviterId);
   const participants = db.getWaveParticipants(wave.id);
   const outcome = { invited: [], refused: [], sends: [] };
-  for (const fp of federatedParticipants) {
-    const address = `@${fp.handle}@${fp.nodeName}`;
-    const known = db.getRemoteUserByHandle(fp.nodeName, fp.handle);
-    if (db.hasBlockedRemote(inviterId, fp.nodeName, fp.handle) || (known && db.isBlocked(inviterId, known.id))) {
-      outcome.refused.push(address);
-      continue;
+  // Each question and its message to their server commit together
+  // (CORTEX-FED-002). sendWaveInvite writes its row before its first await.
+  commitWithOutbox(() => {
+    for (const fp of federatedParticipants) {
+      const address = `@${fp.handle}@${fp.nodeName}`;
+      const known = db.getRemoteUserByHandle(fp.nodeName, fp.handle);
+      if (db.hasBlockedRemote(inviterId, fp.nodeName, fp.handle) || (known && db.isBlocked(inviterId, known.id))) {
+        outcome.refused.push(address);
+        continue;
+      }
+      db.createRemoteWaveInvitation({ waveId: wave.id, nodeName: fp.nodeName, handle: fp.handle, invitedBy: inviterId });
+      outcome.invited.push(address);
+      // Asking again is harmless: their server keeps one question per wave.
+      outcome.sends.push(sendWaveInvite(fp.node, wave, participants, fp.handle, inviter)
+        .then(sent => ({ address, sent }))
+        .catch(err => { console.error(`Failed to send wave invite to ${fp.nodeName}:`, err.message); return { address, sent: false }; }));
     }
-    db.createRemoteWaveInvitation({ waveId: wave.id, nodeName: fp.nodeName, handle: fp.handle, invitedBy: inviterId });
-    outcome.invited.push(address);
-    // Asking again is harmless: their server keeps one question per wave.
-    outcome.sends.push(sendWaveInvite(fp.node, wave, participants, fp.handle, inviter)
-      .then(sent => ({ address, sent }))
-      .catch(err => { console.error(`Failed to send wave invite to ${fp.nodeName}:`, err.message); return { address, sent: false }; }));
-  }
+  });
   if (outcome.invited.length) broadcastToWave(wave.id, { type: 'wave_invitations_changed', waveId: wave.id });
   return outcome;
 }
@@ -20244,12 +20345,16 @@ function parseFederatedIdentifier(identifier) {
 // Helper to send a ping to all federated nodes on a wave
 // Called when a ping is created, edited, or deleted on an origin wave
 // Uses optimistic send (try immediately) with queue fallback on failure
-async function sendPingToFederatedNodes(waveId, messageType, payload) {
-  if (!FEDERATION_ENABLED) return;
+//
+// Not async: the outbox rows are written before it returns, so a caller inside
+// commitWithOutbox commits them with its action. The promise settles once each
+// has had its first try.
+function sendPingToFederatedNodes(waveId, messageType, payload) {
+  if (!FEDERATION_ENABLED) return Promise.resolve();
 
   // Get all federated nodes for this wave
   const federationNodes = db.getWaveFederationNodes(waveId);
-  if (!federationNodes || federationNodes.length === 0) return;
+  if (!federationNodes || federationNodes.length === 0) return Promise.resolve();
 
   const messageId = `${messageType}-${payload.ping?.id || payload.pingId}-${uuidv4()}`;
 
@@ -20264,7 +20369,7 @@ async function sendPingToFederatedNodes(waveId, messageType, payload) {
     }
     sends.push(sendFederation(fed.nodeName, messageType, createFederationEnvelope(messageId, messageType, payload)).result);
   }
-  await Promise.all(sends);
+  return Promise.all(sends).then(() => undefined);
 }
 
 // Rate limiter for federation inbox (higher limits for server-to-server)
@@ -21745,9 +21850,10 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
   const from = sourceNode.nodeName;
   try {
     const seen = db.federationInboxStatus(from, id);
-    if (seen === 'processed' || seen === 'rejected') {
-      return res.json({ success: true, duplicate: true });
-    }
+    // A duplicate repeats what was decided: a refusal whose answer was lost
+    // must not come back looking like delivery (and, for a wave broadcast,
+    // record the ally as having the wave).
+    if (seen === 'processed' || seen === 'rejected') return res.json(inboxDuplicateAnswer(seen));
     // This try is recorded before anything else, on its own: if it fails, or
     // the process dies, the row says so and the sender's retry applies it.
     db.recordFederationInboxAttempt({ sourceNode: from, id, messageType: type });
@@ -21776,7 +21882,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
       // above: a copy of this message applied meanwhile makes this one a
       // duplicate, not a second application.
       const now = db.federationInboxStatus(from, id);
-      if (now === 'processed' || now === 'rejected') return { duplicate: true };
+      if (now === 'processed' || now === 'rejected') return { duplicate: now };
       // A message that can never be applied (malformed, or not the sender's
       // to send) is refused for good: recorded with why, and acknowledged so
       // the sender stops. Anything that throws is not refused: it is retried.
@@ -21851,23 +21957,23 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         if (!invitation) break; // asked already; the question stands
 
         const who = `${inviter.displayName || inviter.handle || 'Someone'} (${sourceNode.nodeName})`;
-        try {
-          if (shouldCreateNotification(invitedUser.id, 'wave_invitation', null)) {
-            const notification = db.createNotification({
-              userId: invitedUser.id,
-              type: 'wave_invitation',
-              title: `${who} invited you to a ${T_WAVE()}`,
-              body: invitation.wave_title,
-              groupKey: `wave_invitation:${invitation.id}`,
-            });
-            db.markNotificationPushSent?.(notification.id);
-            sendPushNotification(invitedUser.id, {
-              type: 'wave_invitation', title: notification.title, body: invitation.wave_title, url: '/?invitations=1',
-            }).catch(() => {});
-            broadcastToUser(invitedUser.id, { type: 'notification', notification });
-          }
-        } catch (err) {
-          console.error('[invitations] notify failed:', err.message);
+        // Not caught (CORTEX-FED-001): a failure to write the notice rolls
+        // the invitation back for the sender to retry, rather than leaving a
+        // question nobody was told about. The push and live update wait for
+        // the commit.
+        if (shouldCreateNotification(invitedUser.id, 'wave_invitation', null)) {
+          const notification = db.createNotification({
+            userId: invitedUser.id,
+            type: 'wave_invitation',
+            title: `${who} invited you to a ${T_WAVE()}`,
+            body: invitation.wave_title,
+            groupKey: `wave_invitation:${invitation.id}`,
+          });
+          db.markNotificationPushSent?.(notification.id);
+          sendPushNotification(invitedUser.id, {
+            type: 'wave_invitation', title: notification.title, body: invitation.wave_title, url: '/?invitations=1',
+          }).catch(() => {});
+          broadcastToUser(invitedUser.id, { type: 'notification', notification });
         }
         broadcastToUser(invitedUser.id, { type: 'wave_invitations_changed' });
         console.log(`📨 Invitation from ${sourceNode.nodeName} put to a local account`);
@@ -21999,47 +22105,51 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
             console.log(`📥 Caching ${broadcastMessages.length} existing pings from wave broadcast`);
             let cachedCount = 0, failedCount = 0;
             for (const d of broadcastMessages) {
-              // Per-ping guard: a single bad author/ping must not abort the whole
-              // history sync (previously one throw left the wave partially synced).
-              try {
-                // Cache the ping author if remote
-                if (d.author && d.author.nodeName) {
-                  db.cacheRemoteUser({
-                    id: d.author.id,
-                    nodeName: d.author.nodeName,
-                    handle: d.author.handle,
-                    displayName: d.author.displayName,
-                    avatar: d.author.avatar,
-                    avatarUrl: d.author.avatarUrl,
-                  });
-                }
-
-                // Ensure reactions is an object (may be string if corrupted)
-                let reactions = d.reactions || {};
-                if (typeof reactions === 'string') {
-                  try { reactions = JSON.parse(reactions); } catch { reactions = {}; }
-                }
-
-                // Cache the ping
-                db.cacheRemotePing({
-                  id: d.id,
-                  waveId: localWave.id,
-                  originWaveId: wave.id,
-                  originNode: d.author?.nodeName || sourceNode.nodeName,
-                  authorId: d.author?.id || d.authorId,
-                  authorNode: d.author?.nodeName || sourceNode.nodeName,
-                  parentId: d.parentId,
-                  content: d.content,
-                  createdAt: d.createdAt,
-                  editedAt: d.editedAt,
-                  reactions,
-                  expiresAt: d.expiresAt,
-                });
-                cachedCount++;
-              } catch (pingErr) {
+              // A ping that can never be stored (malformed) is skipped, and
+              // counted. Anything else that fails, such as the database, is
+              // not caught here (CORTEX-FED-001): it rolls the whole message
+              // back so the sender retries it. Catching it used to commit the
+              // rest and mark the message processed, losing that history.
+              const why = broadcastPingDefect(d);
+              if (why) {
                 failedCount++;
-                console.error(`⚠️ Skipped broadcast ping ${d.id}: ${pingErr.message}`);
+                console.error(`⚠️ Skipped broadcast ping ${typeof d?.id === 'string' ? d.id.slice(0, 80) : '?'}: ${why}`);
+                continue;
               }
+              // Cache the ping author if remote
+              if (d.author && d.author.nodeName) {
+                db.cacheRemoteUser({
+                  id: d.author.id,
+                  nodeName: d.author.nodeName,
+                  handle: d.author.handle,
+                  displayName: d.author.displayName,
+                  avatar: d.author.avatar,
+                  avatarUrl: d.author.avatarUrl,
+                });
+              }
+
+              // Ensure reactions is an object (may be string if corrupted)
+              let reactions = d.reactions || {};
+              if (typeof reactions === 'string') {
+                try { reactions = JSON.parse(reactions); } catch { reactions = {}; }
+              }
+
+              // Cache the ping
+              db.cacheRemotePing({
+                id: d.id,
+                waveId: localWave.id,
+                originWaveId: wave.id,
+                originNode: d.author?.nodeName || sourceNode.nodeName,
+                authorId: d.author?.id || d.authorId,
+                authorNode: d.author?.nodeName || sourceNode.nodeName,
+                parentId: d.parentId,
+                content: d.content,
+                createdAt: d.createdAt,
+                editedAt: d.editedAt,
+                reactions,
+                expiresAt: d.expiresAt,
+              });
+              cachedCount++;
             }
             if (failedCount > 0) console.warn(`⚠️ Wave broadcast: cached ${cachedCount}, skipped ${failedCount}`);
           }
@@ -22738,7 +22848,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
     inboxEffects = null;
   }
 
-  if (outcome.duplicate) return res.json({ success: true, duplicate: true });
+  if (outcome.duplicate) return res.json(inboxDuplicateAnswer(outcome.duplicate));
   runInboxEffects(effects, type, from);
   if (outcome.refusal) {
     console.warn(`[federation] refused ${type} ${id} from ${from}: ${outcome.refusal}`);
@@ -22746,6 +22856,41 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
   }
   res.json({ success: true, processed: true });
 });
+
+/**
+ * Why a ping in a wave broadcast's history can never be stored, or null.
+ * Only the shape is judged here; a failure to write is retried, not skipped.
+ */
+function broadcastPingDefect(d) {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return 'not an object';
+  const str = (v) => typeof v === 'string' && v.length > 0;
+  const opt = (v) => v == null || typeof v === 'string';
+  if (!str(d.id) || d.id.length > 300) return 'bad id';
+  if (typeof d.content !== 'string') return 'bad content';
+  if (!str(d.createdAt)) return 'bad createdAt';
+  if (!opt(d.parentId) || !opt(d.editedAt) || !opt(d.expiresAt)) return 'bad field';
+  const a = d.author;
+  if (a != null) {
+    if (typeof a !== 'object' || Array.isArray(a)) return 'bad author';
+    if (!opt(a.nodeName) || !opt(a.handle) || !opt(a.displayName) || !opt(a.avatar) || !opt(a.avatarUrl)) return 'bad author';
+    if (a.id != null && typeof a.id !== 'string') return 'bad author';
+    // A remote author is cached by (server, handle) and id.
+    if (a.nodeName && (!str(a.id) || !str(a.handle))) return 'bad author';
+  }
+  const authorId = a?.id || d.authorId;
+  if (!str(authorId)) return 'no author';
+  if (d.reactions != null && typeof d.reactions !== 'object' && typeof d.reactions !== 'string') return 'bad reactions';
+  return null;
+}
+
+/**
+ * The answer to a message already decided. A refusal says so again: a sender
+ * whose first answer was lost must not take the duplicate for delivery.
+ * (`processed` is kept for the try that applied it.)
+ */
+function inboxDuplicateAnswer(status) {
+  return status === 'rejected' ? { success: true, duplicate: true, rejected: true } : { success: true, duplicate: true };
+}
 
 /** better-sqlite3 transactions are synchronous; the JSON store (development only) has none. */
 function inboxTransaction(fn) {
@@ -22820,16 +22965,22 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
     return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE' });
   }
 
-  db.addWaveFederationNode(wave.id, sourceNode.nodeName);
-  // v2.138.0: listed as one of the wave's people elsewhere.
-  const who = req.body.user || {};
-  db.addWaveRemoteMember(wave.id, {
-    nodeName: sourceNode.nodeName, handle,
-    remoteUserId: typeof who.id === 'string' ? who.id.slice(0, 100) : null,
-    displayName: typeof who.displayName === 'string' ? sanitizeInput(who.displayName).slice(0, 100) : null,
-    avatar: typeof who.avatar === 'string' ? who.avatar.slice(0, 8) : null,
+  // The new server, and the notice to the wave's servers that it is one of
+  // them, commit together (CORTEX-FED-002); the notice used to be written on
+  // the next turn of the event loop, after this had committed.
+  commitWithOutbox(() => {
+    db.addWaveFederationNode(wave.id, sourceNode.nodeName);
+    // v2.138.0: listed as one of the wave's people elsewhere.
+    const who = req.body.user || {};
+    db.addWaveRemoteMember(wave.id, {
+      nodeName: sourceNode.nodeName, handle,
+      remoteUserId: typeof who.id === 'string' ? who.id.slice(0, 100) : null,
+      displayName: typeof who.displayName === 'string' ? sanitizeInput(who.displayName).slice(0, 100) : null,
+      avatar: typeof who.avatar === 'string' ? who.avatar.slice(0, 8) : null,
+    });
+    broadcastToWave(wave.id, { type: 'wave_updated', wave: { id: wave.id } });
+    if (encryptedWave) announceWaveServers(wave.id);
   });
-  broadcastToWave(wave.id, { type: 'wave_updated', wave: { id: wave.id } });
   console.log(`📬 ${sourceNode.nodeName} accepted an invitation into ${wave.id}`);
   res.json({
     ok: true,
@@ -22851,7 +23002,6 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
       servers: encryptedWave ? waveServersOf(wave.id) : undefined,
     },
   });
-  if (encryptedWave) setImmediate(() => announceWaveServers(wave.id));
 });
 
 // Federation catch-up/backfill (origin side): serve a page of a wave's ping
@@ -25530,8 +25680,9 @@ function syncFederatedPingTtl(localWave, originWave) {
 function buildWaveBroadcastPayload(wave) {
   const ourNodeName = db.getServerIdentity()?.nodeName;
   const localParticipants = db.getWaveParticipants(wave.id);
-  // v2.122.0 — an expired ping is not history to hand on.
-  const allPings = (db.getPingsForWave(wave.id) || []).filter(d => !d.expired);
+  // v2.122.0 — an expired ping is not history to hand on; nor is a deleted
+  // one (2026-12, Batch 3A): it would arrive on the ally as a live ping.
+  const allPings = (db.getPingsForWave(wave.id) || []).filter(d => !d.expired && !d.deleted);
   const existingPings = allPings.length > BROADCAST_PING_LIMIT
     ? allPings.slice(-BROADCAST_PING_LIMIT)
     : allPings;
@@ -25706,7 +25857,13 @@ app.put('/api/waves/:id', authenticateToken, async (req, res) => {
   if (req.body.allowReplies !== undefined) ann.allowReplies = !!req.body.allowReplies;
   if (req.body.allowReactions !== undefined) ann.allowReactions = !!req.body.allowReactions;
   if (Object.keys(ann).length) {
-    const updated = db.updateWaveAnnouncementSettings(waveId, ann);
+    // The settings and the outbox rows that carry them to allied ports commit
+    // together (CORTEX-FED-002); see v2.83.1 below.
+    const updated = commitWithOutbox(() => {
+      const saved = db.updateWaveAnnouncementSettings(waveId, ann);
+      if (FEDERATION_ENABLED && saved && saved.federationState === 'origin') broadcastWaveToAlliedNodes(saved);
+      return saved;
+    });
     if (updated) {
       wave.postPolicy = updated.postPolicy;
       wave.allowReplies = updated.allowReplies;
@@ -25722,7 +25879,6 @@ app.put('/api/waves/:id', authenticateToken, async (req, res) => {
     // save; it is an admin toggling checkboxes, not a hot path.
     // v2.138.0: any wave sent elsewhere, group waves with travellers too.
     if (FEDERATION_ENABLED && updated && updated.federationState === 'origin') {
-      broadcastWaveToAlliedNodes(updated);
       console.log(`📢 Syncing announcement settings for ${waveId} to allied ports`);
     }
   }
@@ -25733,24 +25889,28 @@ app.put('/api/waves/:id', authenticateToken, async (req, res) => {
   if (pingTtlUpdate !== undefined) {
     const ttl = pingTtlUpdate;
     if ((wave.pingTtl || null) !== ttl) {
-      const updated = db.setWavePingTtl(waveId, ttl);
+      // With the outbox rows that carry it to allied ports (CORTEX-FED-002).
+      const updated = commitWithOutbox(() => {
+        const saved = db.setWavePingTtl(waveId, ttl);
+        if (FEDERATION_ENABLED && saved && saved.federationState === 'origin') broadcastWaveToAlliedNodes(saved);
+        return saved;
+      });
       broadcastToWave(waveId, { type: 'wave_settings_changed', waveId, pingTtl: updated?.pingTtl || null });
       if (db.logActivity) db.logActivity(req.user.userId, 'set_ping_ttl', 'wave', waveId, { ...getRequestMeta(req), pingTtl: ttl });
-      if (FEDERATION_ENABLED && updated && updated.federationState === 'origin') {
-        broadcastWaveToAlliedNodes(updated);
-      }
     }
   }
 
   // If wave is being promoted to crossServer and federation is enabled, broadcast to all trusted nodes
   if (FEDERATION_ENABLED && changingToCrossServer && wasLocal) {
-    db.setWaveAsOrigin(waveId);
-    const promoted = db.getWave(waveId);
-    const nodeCount = db.getFederationNodes().filter(n => n.status === 'active').length;
-    if (nodeCount > 0) {
-      broadcastWaveToAlliedNodes(promoted);
-      console.log(`📢 Broadcasting wave ${waveId} to ${nodeCount} federated nodes`);
-    }
+    // Promoted, and the outbox rows for every ally, together (CORTEX-FED-002).
+    const nodeCount = commitWithOutbox(() => {
+      db.setWaveAsOrigin(waveId);
+      const promoted = db.getWave(waveId);
+      const count = db.getFederationNodes().filter(n => n.status === 'active').length;
+      if (count > 0) broadcastWaveToAlliedNodes(promoted);
+      return count;
+    });
+    if (nodeCount > 0) console.log(`📢 Broadcasting wave ${waveId} to ${nodeCount} federated nodes`);
   }
 
   // Re-fetch wave to get updated state
@@ -25798,14 +25958,20 @@ app.post('/api/waves/:id/broadcast', authenticateToken, async (req, res) => {
   if (everyone && wave.encrypted) {
     return res.status(400).json({ error: 'An end-to-end encrypted wave cannot be broadcast', code: 'ENCRYPTED' });
   }
-  if (everyone && wave.privacy !== 'crossServer' && wave.privacy !== 'cross-server') db.updateWavePrivacy(waveId, 'crossServer', null);
   if (!everyone && wave.privacy !== 'crossServer' && wave.privacy !== 'cross-server') {
     return res.status(400).json({ error: 'This wave is not broadcast', code: 'NOT_VERSE_WIDE' });
   }
-  if (wave.federationState !== 'origin') db.setWaveAsOrigin(waveId);
-  db.setWaveFederationAudience(waveId, everyone ? 'everyone' : 'people');
-  const updated = db.getWave(waveId);
-  const results = await broadcastWaveToAlliedNodes(updated, { awaitResults: true });
+  // The audience and the outbox rows that carry it commit together (CORTEX-FED-002).
+  let sending;
+  const updated = commitWithOutbox(() => {
+    if (everyone && wave.privacy !== 'crossServer' && wave.privacy !== 'cross-server') db.updateWavePrivacy(waveId, 'crossServer', null);
+    if (wave.federationState !== 'origin') db.setWaveAsOrigin(waveId);
+    db.setWaveFederationAudience(waveId, everyone ? 'everyone' : 'people');
+    const saved = db.getWave(waveId);
+    sending = broadcastWaveToAlliedNodes(saved, { awaitResults: true });
+    return saved;
+  });
+  const results = await sending;
   if (db.logActivity) db.logActivity(req.user.userId, everyone ? 'broadcast_wave' : 'unbroadcast_wave', 'wave', waveId, getRequestMeta(req));
   broadcastToWave(waveId, { type: 'wave_updated', wave: updated });
   res.json({ wave: updated, everyone, delivered: results.filter(r => r.ok).length, attempted: results.length });
@@ -25924,10 +26090,13 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, async (req, 
   if (answer.status < 200 || answer.status >= 300) {
     return res.status(502).json({ error: `${parsed.nodeName} did not take the removal. Try again later.`, code: 'NODE_UNREACHABLE' });
   }
-  if (db.removeWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle) && db.isWaveEncrypted(wave.id)) {
-    db.markWaveRekeyNeeded(wave.id); notifyRekeyNeeded([wave.id]); // v2.153.0
-  }
-  if (answer.body?.remaining === 0) { db.removeWaveFederationNode(wave.id, parsed.nodeName); announceWaveServers(wave.id); }
+  // The removal here and the notice to the wave's servers commit together (CORTEX-FED-002).
+  commitWithOutbox(() => {
+    if (db.removeWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle) && db.isWaveEncrypted(wave.id)) {
+      db.markWaveRekeyNeeded(wave.id); notifyRekeyNeeded([wave.id]); // v2.153.0
+    }
+    if (answer.body?.remaining === 0) { db.removeWaveFederationNode(wave.id, parsed.nodeName); announceWaveServers(wave.id); }
+  });
   broadcastToWave(wave.id, { type: 'wave_updated', wave: { id: wave.id } });
   if (db.logActivity) db.logActivity(req.user.userId, 'remove_traveller', 'wave', wave.id, getRequestMeta(req), { nodeName: parsed.nodeName });
   res.json({ success: true, removed: !!answer.body?.removed, remainingThere: answer.body?.remaining ?? null });
@@ -27356,8 +27525,11 @@ async function acceptFederatedInvitation(req, res, invitation) {
     const own = db.getUserPublicKey(user.id);
     const missing = copyMissingKeyVersions(localWave.id, user.id);
     if (own && missing.length) {
-      db.upsertWaveKeyRequest(localWave.id, user.id, own);
-      forwardKeyRequest(localWave, user, missing);
+      // The request and its message to the wave's server commit together (CORTEX-FED-002).
+      commitWithOutbox(() => {
+        db.upsertWaveKeyRequest(localWave.id, user.id, own);
+        forwardKeyRequest(localWave, user, missing);
+      });
     }
   }
 
@@ -27450,8 +27622,11 @@ app.delete('/api/wave-invitations/:id', authenticateToken, (req, res) => {
       rWave.createdBy === req.user.userId ||
       waveRoles.getStoredRole(rWave.id, req.user.userId) === waveRoles.WAVE_ROLES.ADMIN);
     if (!may) return res.status(404).json({ error: 'Invitation not found' });
-    db.deleteRemoteWaveInvitation(remote.id);
-    sendRemoteInvitationWithdrawn(remote.node_name, rWave.id, remote.handle);
+    // Withdrawn here and the notice to their server commit together (CORTEX-FED-002).
+    commitWithOutbox(() => {
+      db.deleteRemoteWaveInvitation(remote.id);
+      sendRemoteInvitationWithdrawn(remote.node_name, rWave.id, remote.handle);
+    });
     broadcastToWave(rWave.id, { type: 'wave_invitations_changed', waveId: rWave.id });
     return res.json({ success: true });
   }
@@ -27748,11 +27923,15 @@ app.delete('/api/waves/:id/participants/:userId', authenticateToken, async (req,
       return res.status(403).json({ error: `People are removed from this ${T_WAVE()} by its owner on ${wave.originNode || 'its own server'}`, code: 'NOT_ORIGIN' });
     }
     if (!participation.isParticipant(waveId, userId)) return res.status(400).json({ error: 'User is not a participant' });
-    participation.removeParticipant(waveId, userId);
-    broadcastToWave(waveId, { type: 'participant_removed', waveId, userId, removedBy: userId, wasSelf: true });
-    const me = db.findUserById(userId);
-    const remaining = participation.getWaveParticipants(waveId).length;
-    tellOriginMemberLeft(wave, me?.handle, remaining);
+    // Leaving here and the notice to the wave's server commit together (CORTEX-FED-002).
+    const remaining = commitWithOutbox(() => {
+      participation.removeParticipant(waveId, userId);
+      broadcastToWave(waveId, { type: 'participant_removed', waveId, userId, removedBy: userId, wasSelf: true });
+      const me = db.findUserById(userId);
+      const left = participation.getWaveParticipants(waveId).length;
+      tellOriginMemberLeft(wave, me?.handle, left);
+      return left;
+    });
     if (remaining === 0) dropEmptyFederatedCopy(wave);
     if (db.logActivity) db.logActivity(userId, 'leave_wave', 'wave', waveId, getRequestMeta(req), { removedUserId: userId });
     return res.json({ success: true, participants: remaining ? db.getWaveParticipants(waveId) : [] });
@@ -28164,11 +28343,22 @@ app.post('/api/waves/:id/key-request', authenticateToken, (req, res) => {
     }
 
     const requester = db.findUserById(requesterId);
-    const requestId = db.upsertWaveKeyRequest(waveId, requesterId, requesterKeys.public_key);
+    const wave = db.getWave(waveId);
+    // The request and the messages that take it to other servers commit
+    // together (CORTEX-FED-002).
+    const requestId = commitWithOutbox(() => {
+      const id = db.upsertWaveKeyRequest(waveId, requesterId, requesterKeys.public_key);
+      // v2.153.0: to the wave's own server, whose members can give it.
+      if (wave.federationState === 'participant') forwardKeyRequest(wave, requester, missing);
+      // v2.154.0: on the wave's own server, to the other servers in it.
+      else if (wave.federationState === 'origin' && currentNodeName()) {
+        relayKeyRequest(wave, id, { id: requesterId, handle: requester?.handle || null, nodeName: currentNodeName() }, missing);
+      }
+      return id;
+    });
 
     // Notify everyone else in the wave so a device holding the keys can grant
     // them. Everyone in it, not only participant rows (a crew wave's crew).
-    const wave = db.getWave(waveId);
     for (const uid of waveMemberIds(wave)) {
       if (uid === requesterId) continue;
       broadcastToUser(uid, {
@@ -28180,13 +28370,6 @@ app.post('/api/waves/:id/key-request', authenticateToken, (req, res) => {
         requesterPublicKey: requesterKeys.public_key,
         versions: missing,
       });
-    }
-
-    // v2.153.0: and to the wave's own server, whose members can give it.
-    if (wave.federationState === 'participant') forwardKeyRequest(wave, requester, missing);
-    // v2.154.0: on the wave's own server, to the other servers in it.
-    else if (wave.federationState === 'origin' && currentNodeName()) {
-      relayKeyRequest(wave, requestId, { id: requesterId, handle: requester?.handle || null, nodeName: currentNodeName() }, missing);
     }
 
     console.log(`Wave key request: user ${requester?.handle} requesting key for wave ${waveId}`);
@@ -28250,7 +28433,9 @@ app.post('/api/waves/:id/key-grant', authenticateToken, (req, res) => {
     const currentVersion = db.getWaveKeyVersion(waveId);
     const keys = offered.length ? offered : [{ keyVersion: currentVersion, encryptedWaveKey, format: req.body.format }];
     let stored = 0;
-    db.db.transaction(() => {
+    // The keys, the settlement and the notice of it to other servers commit
+    // together (CORTEX-FED-002).
+    commitWithOutbox(() => {
       for (const k of keys) {
         if (k.keyVersion > currentVersion) continue;
         if (!db.hasWaveKeyRow(waveId, granterId, k.keyVersion)) continue;
@@ -28261,10 +28446,10 @@ app.post('/api/waves/:id/key-grant', authenticateToken, (req, res) => {
       // Settled once they lack nothing; otherwise it waits for someone who
       // holds the rest.
       if (db.missingWaveKeyVersions(waveId, request.requester_id).length === 0) db.grantWaveKeyRequest(requestId, granterId);
-    })();
+      // v2.154.0: the other servers stop offering it.
+      if (stored > 0 && db.getWave(waveId)?.federationState === 'origin' && db.getWaveKeyRequest(requestId)?.status !== 'pending') announceRequestSettled(waveId, requestId);
+    });
     if (stored === 0) return res.json({ success: true, stored: 0 });
-    // v2.154.0: the other servers stop offering it.
-    if (db.getWave(waveId)?.federationState === 'origin' && db.getWaveKeyRequest(requestId)?.status !== 'pending') announceRequestSettled(waveId, requestId);
 
     // Notify the requester they can now decrypt the wave
     broadcastToUser(request.requester_id, {
@@ -28369,11 +28554,9 @@ async function sendWaveKeysTo(nodeName, type, payload) {
   const node = db.getFederationNodeByName(nodeName);
   if (!federationMayQueue(node)) return false;
   const envelope = createFederationEnvelope(`${type}-${uuidv4()}`, type, payload);
-  // Through the outbox (CORTEX-FED-002). Inside an inbox transaction the row
-  // is written with it and sent after the commit; nothing to wait for here.
-  const inTransaction = !!inboxEffects;
+  // Through the outbox (CORTEX-FED-002). Inside a transaction the row is
+  // written with it and tried after the commit; the result settles then.
   const { result } = sendFederation(nodeName, type, envelope);
-  if (inTransaction) return false;
   const r = await result;
   if (r.outcome !== 'delivered') console.warn(`[e2ee] ${type} to ${nodeName}: ${r.outcome}${r.error ? ` (${r.error})` : ''}`);
   return r.outcome === 'delivered';
@@ -28413,11 +28596,16 @@ app.post('/api/waves/:id/key-grant-remote', authenticateToken, async (req, res) 
       const give = keys.filter(k => k.keyVersion <= copyVersion && asked.has(k.keyVersion) && db.hasWaveKeyRow(waveId, granterId, k.keyVersion))
         .map(k => ({ keyVersion: k.keyVersion, encryptedWaveKey: k.encryptedWaveKey, format: k.format === 2 ? 2 : 1 }));
       if (!give.length) return res.json({ success: true, stored: 0 });
-      const sent = await sendWaveKeysTo(wave.originNode, 'wave_key_grant_relay', {
-        originWaveId: wave.originWaveId, requestId: request.originRequestId, keys: give, senderPublicKey,
-        sender: { userId: granterId },
+      // The message and the settlement commit together (CORTEX-FED-002).
+      let sending;
+      commitWithOutbox(() => {
+        sending = sendWaveKeysTo(wave.originNode, 'wave_key_grant_relay', {
+          originWaveId: wave.originWaveId, requestId: request.originRequestId, keys: give, senderPublicKey,
+          sender: { userId: granterId },
+        });
+        if (give.length === request.versions.length) db.settleRemoteWaveKeyRequest(request.id, granterId);
       });
-      if (give.length === request.versions.length) db.settleRemoteWaveKeyRequest(request.id, granterId);
+      const sent = await sending;
       console.log(`Wave key granted through ${wave.originNode}: ${give.length} version(s) of ${waveId} to ${request.userId}@${request.nodeName}`);
       return res.json({ success: true, stored: give.length, sent });
     }
@@ -28430,14 +28618,19 @@ app.post('/api/waves/:id/key-grant-remote', authenticateToken, async (req, res) 
     const give = keys.filter(k => k.keyVersion <= current && asked.has(k.keyVersion) && db.hasWaveKeyRow(waveId, granterId, k.keyVersion))
       .map(k => ({ keyVersion: k.keyVersion, encryptedWaveKey: k.encryptedWaveKey, format: k.format === 2 ? 2 : 1 }));
     if (!give.length) return res.json({ success: true, stored: 0 });
-    const sent = await sendWaveKeysTo(request.nodeName, 'wave_key_grant', {
-      originWaveId: waveId, userId: request.userId, keys: give, senderPublicKey,
-      sender: { userId: granterId, nodeName: sealNodeName() || null },
+    // The grant, the settlement and its notice commit together (CORTEX-FED-002).
+    let sending;
+    commitWithOutbox(() => {
+      sending = sendWaveKeysTo(request.nodeName, 'wave_key_grant', {
+        originWaveId: waveId, userId: request.userId, keys: give, senderPublicKey,
+        sender: { userId: granterId, nodeName: sealNodeName() || null },
+      });
+      if (give.length === request.versions.length) {
+        db.settleRemoteWaveKeyRequest(request.id, granterId);
+        announceRequestSettled(waveId, request.id); // v2.154.0
+      }
     });
-    if (give.length === request.versions.length) {
-      db.settleRemoteWaveKeyRequest(request.id, granterId);
-      announceRequestSettled(waveId, request.id); // v2.154.0
-    }
+    const sent = await sending;
     console.log(`Wave key granted across servers: ${give.length} version(s) of ${waveId} to ${request.userId}@${request.nodeName}`);
     res.json({ success: true, stored: give.length, sent });
   } catch (err) {
@@ -28523,29 +28716,34 @@ app.post('/api/waves/:id/key/rotate', authenticateToken, (req, res) => {
       return res.status(409).json({ error: `The people in this ${T_WAVE()} changed; try again`, code: 'KEY_MEMBERS_CHANGED' });
     }
 
-    // Rotate the wave key
-    const result = db.rotateWaveKey(waveId, keyDistribution);
+    // The new key and its messages to the wave's servers commit together (CORTEX-FED-002).
+    const result = commitWithOutbox(() => {
+      // Rotate the wave key
+      const result = db.rotateWaveKey(waveId, keyDistribution);
 
-    // Broadcast key rotation to all participants
-    broadcastToWave(waveId, {
-      type: 'wave_key_rotated',
-      waveId,
-      newKeyVersion: result.newKeyVersion
-    });
+      // Broadcast key rotation to all participants
+      broadcastToWave(waveId, {
+        type: 'wave_key_rotated',
+        waveId,
+        newKeyVersion: result.newKeyVersion
+      });
 
-    // v2.153.0: every server in the wave learns the new version, with the
-    // wrapped keys for its own people (possibly none: they ask).
-    if (wave.federationState === 'origin') {
-      const senderPublicKey = db.getUserPublicKey(req.user.userId);
-      for (const fed of db.getWaveFederationNodes(waveId)) {
-        const theirs = remoteEntries.filter(e => e.nodeName === fed.nodeName)
-          .map(e => ({ userId: e.userId, encryptedWaveKey: e.encryptedWaveKey, format: e.format }));
-        sendWaveKeysTo(fed.nodeName, 'wave_key_rotated', {
-          originWaveId: waveId, keyVersion: result.newKeyVersion, keys: theirs, senderPublicKey,
-          sender: { userId: req.user.userId, nodeName: sealNodeName() || null },
-        });
+      // v2.153.0: every server in the wave learns the new version, with the
+      // wrapped keys for its own people (possibly none: they ask).
+      if (wave.federationState === 'origin') {
+        const senderPublicKey = db.getUserPublicKey(req.user.userId);
+        for (const fed of db.getWaveFederationNodes(waveId)) {
+          const theirs = remoteEntries.filter(e => e.nodeName === fed.nodeName)
+            .map(e => ({ userId: e.userId, encryptedWaveKey: e.encryptedWaveKey, format: e.format }));
+          sendWaveKeysTo(fed.nodeName, 'wave_key_rotated', {
+            originWaveId: waveId, keyVersion: result.newKeyVersion, keys: theirs, senderPublicKey,
+            sender: { userId: req.user.userId, nodeName: sealNodeName() || null },
+          });
+        }
       }
-    }
+
+      return result;
+    });
 
     // Log activity
     if (db.logActivity) {
@@ -28637,42 +28835,47 @@ app.post('/api/waves/:id/encrypt', authenticateToken, async (req, res) => {
       if (notReady) return res.status(409).json(notReady);
     }
 
-    // Create wave key metadata
-    db.createWaveKeyMetadata(waveId);
+    // The wave's encryption and the notice to its servers commit together (CORTEX-FED-002).
+    const encryptionStatus = commitWithOutbox(() => {
+      // Create wave key metadata
+      db.createWaveKeyMetadata(waveId);
 
-    // Store encrypted keys for each participant (null userId = creator's own key).
-    // v2.155.0: only for the wave's people, as at creation (v2.153.1).
-    const keyHolders = new Set([req.user.userId, ...waveMemberIds(wave)]);
-    for (const { userId, encryptedWaveKey, senderPublicKey, format } of keyDistribution) {
-      const targetUserId = userId || req.user.userId;
-      if (!keyHolders.has(targetUserId)) continue;
-      db.createWaveEncryptionKey(waveId, targetUserId, encryptedWaveKey, senderPublicKey, 1, null, format, { userId: req.user.userId });
-    }
+      // Store encrypted keys for each participant (null userId = creator's own key).
+      // v2.155.0: only for the wave's people, as at creation (v2.153.1).
+      const keyHolders = new Set([req.user.userId, ...waveMemberIds(wave)]);
+      for (const { userId, encryptedWaveKey, senderPublicKey, format } of keyDistribution) {
+        const targetUserId = userId || req.user.userId;
+        if (!keyHolders.has(targetUserId)) continue;
+        db.createWaveEncryptionKey(waveId, targetUserId, encryptedWaveKey, senderPublicKey, 1, null, format, { userId: req.user.userId });
+      }
 
-    // Check if there are existing pings that need encryption
-    const encryptionStatus = db.getWaveEncryptionStatus(waveId);
-    if (encryptionStatus.totalPings > 0) {
-      // Has existing pings - set to partial (2) until they're encrypted
-      db.setWaveEncryptionState(waveId, 2);
-    } else {
-      // No pings - fully encrypted (1)
-      db.setWaveEncryptionState(waveId, 1);
-    }
+      // Check if there are existing pings that need encryption
+      const encryptionStatus = db.getWaveEncryptionStatus(waveId);
+      if (encryptionStatus.totalPings > 0) {
+        // Has existing pings - set to partial (2) until they're encrypted
+        db.setWaveEncryptionState(waveId, 2);
+      } else {
+        // No pings - fully encrypted (1)
+        db.setWaveEncryptionState(waveId, 1);
+      }
 
-    // Broadcast encryption enabled
-    broadcastToWave(waveId, {
-      type: 'wave_encrypted',
-      waveId,
-      encryptionState: encryptionStatus.totalPings > 0 ? 2 : 1
+      // Broadcast encryption enabled
+      broadcastToWave(waveId, {
+        type: 'wave_encrypted',
+        waveId,
+        encryptionState: encryptionStatus.totalPings > 0 ? 2 : 1
+      });
+
+      // v2.155.0: the other servers make their copies encrypted, and their
+      // people ask for the key. The earlier pings follow as they are
+      // re-encrypted (pings_reencrypted).
+      if (servers.length) {
+        const list = waveServersOf(waveId);
+        for (const n of servers) sendWaveKeysTo(n, 'wave_encrypted', { originWaveId: waveId, keyVersion: 1, servers: list });
+      }
+
+      return encryptionStatus;
     });
-
-    // v2.155.0: the other servers make their copies encrypted, and their
-    // people ask for the key. The earlier pings follow as they are
-    // re-encrypted (pings_reencrypted).
-    if (servers.length) {
-      const list = waveServersOf(waveId);
-      for (const n of servers) sendWaveKeysTo(n, 'wave_encrypted', { originWaveId: waveId, keyVersion: 1, servers: list });
-    }
 
     res.json({
       success: true,
@@ -28794,27 +28997,33 @@ app.post('/api/waves/:id/encrypt-pings', authenticateToken, (req, res) => {
     // Get current key version
     const keyVersion = db.getWaveKeyVersion(waveId);
 
-    // Update each ping with encrypted content
-    let encryptedCount = 0;
-    const done = [];
-    for (const { id, content, nonce } of encryptBatch) {
-      try {
-        // Only ciphertext, as for any ping sent into an encrypted wave.
-        if (federatedCiphertextRefusal(waveId, { encrypted: true, content, nonce, keyVersion })) continue;
-        if (db.encryptPingContent(id, content, nonce, keyVersion, waveId)) {
-          encryptedCount++;
-          done.push({ id, content, nonce, keyVersion, format: 1 });
+    // The re-encrypted pings and the message carrying them to the wave's
+    // servers commit together (CORTEX-FED-002).
+    const encryptedCount = commitWithOutbox(() => {
+      // Update each ping with encrypted content
+      let encryptedCount = 0;
+      const done = [];
+      for (const { id, content, nonce } of encryptBatch) {
+        try {
+          // Only ciphertext, as for any ping sent into an encrypted wave.
+          if (federatedCiphertextRefusal(waveId, { encrypted: true, content, nonce, keyVersion })) continue;
+          if (db.encryptPingContent(id, content, nonce, keyVersion, waveId)) {
+            encryptedCount++;
+            done.push({ id, content, nonce, keyVersion, format: 1 });
+          }
+        } catch (err) {
+          console.error(`Failed to encrypt ping ${id}:`, err);
         }
-      } catch (err) {
-        console.error(`Failed to encrypt ping ${id}:`, err);
       }
-    }
 
-    // v2.155.0: the other servers replace their plain copies, their own
-    // people's included.
-    if (done.length && wave.federationState === 'origin') {
-      for (const n of db.getWaveFederationNodes(waveId)) sendWaveKeysTo(n.nodeName, 'pings_reencrypted', { originWaveId: waveId, pings: done });
-    }
+      // v2.155.0: the other servers replace their plain copies, their own
+      // people's included.
+      if (done.length && wave.federationState === 'origin') {
+        for (const n of db.getWaveFederationNodes(waveId)) sendWaveKeysTo(n.nodeName, 'pings_reencrypted', { originWaveId: waveId, pings: done });
+      }
+
+      return encryptedCount;
+    });
 
     // Check if all pings are now encrypted
     const updatedStatus = db.getWaveEncryptionStatus(waveId);
@@ -29590,93 +29799,98 @@ app.post('/api/pings', authenticateToken, (req, res) => {
     isThreadReply: !!req.body.isThreadReply,
     expiresAt: expiry.expiresAt,
   });
+  // The ping, its roll, and the outbox rows for its allies commit together
+  // (CORTEX-FED-002); live updates and pushes wait for the commit.
   let ping;
-  if (rollId) {
-    try {
-      ping = db.db.transaction(() => {
+  try {
+    ping = commitWithOutbox(() => {
+      let ping;
+      if (rollId) {
         const created = createPing();
         if (!db.claimDiceRoll(rollId, { pingId: created.id, rollerId: req.user.userId, waveId })) {
           throw Object.assign(new Error('roll unavailable'), { code: 'ROLL_UNAVAILABLE' });
         }
         db.setPingRoll(created.id, rollId);
-        return { ...created, roll_id: rollId };
-      })();
-    } catch (err) {
-      if (err.code === 'ROLL_UNAVAILABLE') {
-        return res.status(409).json({ error: 'That roll isn\'t yours to post, or is already posted', code: 'ROLL_UNAVAILABLE' });
+        ping = { ...created, roll_id: rollId };
+      } else {
+        ping = createPing();
       }
-      throw err;
+
+      // Its files go when it does.
+      if (ping.expiresAt && db.recordPingExpiryFiles) {
+        db.recordPingExpiryFiles(ping.id, req.user.userId, pingFilePaths({
+          content, encrypted: !!req.body.encrypted, mediaUrl, declared: req.body.attachments,
+        }));
+      }
+
+      // Create in-app notifications for mentions, replies, and wave activity
+      const author = db.findUserById(req.user.userId);
+      if (author) {
+        createPingNotifications(ping, wave, author);
+      }
+
+      // Broadcast to connected users via WebSocket only
+      // Push notifications are now handled by createPingNotifications() for mentions/replies
+      broadcastToWave(waveId, { type: 'new_ping', data: ping });
+      broadcastToWave(waveId, { type: 'new_droplet', data: ping }); // Legacy
+      broadcastToWave(waveId, { type: 'new_message', data: ping }); // Legacy
+
+      // Federation: Send ping to federated nodes
+      if (FEDERATION_ENABLED && (wave.federationState === 'origin' || wave.federationState === 'participant')) {
+        const ourIdentity = db.getServerIdentity();
+        const pingPayload = {
+          ping: {
+            id: ping.id,
+            parentId: ping.parentId,
+            content: ping.content,
+            createdAt: ping.createdAt,
+            editedAt: ping.editedAt,
+            reactions: ping.reactions,
+            // v2.122.0 — each node erases its own copy at this time.
+            expiresAt: ping.expiresAt || null,
+            // v2.152.0 — what a device on another server needs to open it.
+            ...encryptionFields(ping),
+          },
+          originWaveId: wave.federationState === 'origin' ? waveId : wave.originWaveId,
+          author: author ? {
+            id: author.id,
+            handle: author.handle,
+            displayName: author.displayName,
+            avatar: author.avatar,
+            avatarUrl: author.avatarUrl,
+            bio: author.bio,
+            nodeName: ourIdentity?.nodeName,
+          } : null,
+        };
+
+        if (wave.federationState === 'origin') {
+          // Origin server: send to all participant nodes
+          sendPingToFederatedNodes(waveId, 'new_ping', pingPayload).catch(err => {
+            console.error('Federation ping delivery error:', err.message);
+          });
+        } else if (wave.federationState === 'participant' && wave.originNode) {
+          // Participant server: send back to origin node
+          const originNode = db.getFederationNodeByName(wave.originNode);
+          if (federationMayQueue(originNode)) {
+            const messageId = `new_ping-${ping.id}-${uuidv4()}`;
+            const fullPayload = createFederationEnvelope(messageId, 'new_ping', pingPayload);
+            // Written to the outbox, then sent (CORTEX-FED-002).
+            sendFederation(originNode.nodeName, 'new_ping', fullPayload);
+          }
+        }
+      }
+
+      return ping;
+    });
+  } catch (err) {
+    if (err.code === 'ROLL_UNAVAILABLE') {
+      return res.status(409).json({ error: 'That roll isn\'t yours to post, or is already posted', code: 'ROLL_UNAVAILABLE' });
     }
-  } else {
-    ping = createPing();
+    throw err;
   }
 
-  // Its files go when it does.
-  if (ping.expiresAt && db.recordPingExpiryFiles) {
-    db.recordPingExpiryFiles(ping.id, req.user.userId, pingFilePaths({
-      content, encrypted: !!req.body.encrypted, mediaUrl, declared: req.body.attachments,
-    }));
-  }
-
-  // Create in-app notifications for mentions, replies, and wave activity
-  const author = db.findUserById(req.user.userId);
-  if (author) {
-    createPingNotifications(ping, wave, author);
-  }
-
-  // Broadcast to connected users via WebSocket only
-  // Push notifications are now handled by createPingNotifications() for mentions/replies
-  broadcastToWave(waveId, { type: 'new_ping', data: ping });
-  broadcastToWave(waveId, { type: 'new_droplet', data: ping }); // Legacy
-  broadcastToWave(waveId, { type: 'new_message', data: ping }); // Legacy
-
-  // Trigger outgoing webhooks (async, non-blocking)
+  // Trigger outgoing webhooks (async, non-blocking), once it is committed
   triggerWaveWebhooks(waveId, ping, wave);
-
-  // Federation: Send ping to federated nodes
-  if (FEDERATION_ENABLED && (wave.federationState === 'origin' || wave.federationState === 'participant')) {
-    const ourIdentity = db.getServerIdentity();
-    const pingPayload = {
-      ping: {
-        id: ping.id,
-        parentId: ping.parentId,
-        content: ping.content,
-        createdAt: ping.createdAt,
-        editedAt: ping.editedAt,
-        reactions: ping.reactions,
-        // v2.122.0 — each node erases its own copy at this time.
-        expiresAt: ping.expiresAt || null,
-        // v2.152.0 — what a device on another server needs to open it.
-        ...encryptionFields(ping),
-      },
-      originWaveId: wave.federationState === 'origin' ? waveId : wave.originWaveId,
-      author: author ? {
-        id: author.id,
-        handle: author.handle,
-        displayName: author.displayName,
-        avatar: author.avatar,
-        avatarUrl: author.avatarUrl,
-        bio: author.bio,
-        nodeName: ourIdentity?.nodeName,
-      } : null,
-    };
-
-    if (wave.federationState === 'origin') {
-      // Origin server: send to all participant nodes
-      sendPingToFederatedNodes(waveId, 'new_ping', pingPayload).catch(err => {
-        console.error('Federation ping delivery error:', err.message);
-      });
-    } else if (wave.federationState === 'participant' && wave.originNode) {
-      // Participant server: send back to origin node
-      const originNode = db.getFederationNodeByName(wave.originNode);
-      if (federationMayQueue(originNode)) {
-        const messageId = `new_ping-${ping.id}-${uuidv4()}`;
-        const fullPayload = createFederationEnvelope(messageId, 'new_ping', pingPayload);
-        // Written to the outbox, then sent (CORTEX-FED-002).
-        sendFederation(originNode.nodeName, 'new_ping', fullPayload);
-      }
-    }
-  }
 
   // Log activity
   if (db.logActivity) db.logActivity(req.user.userId, 'create_ping', 'ping', ping.id, { ...getRequestMeta(req), waveId });
@@ -29709,29 +29923,34 @@ app.put('/api/pings/:id', authenticateToken, (req, res) => {
   const plainRefusal = encryptedPingRefusal(ping.waveId, req.body);
   if (plainRefusal) return res.status(400).json(plainRefusal);
 
-  const updated = db.updateMessage(pingId, content, { encrypted, nonce, keyVersion, format: req.body.format });
-  // A file added in an edit expires with the ping too.
-  if (ping.expiresAt && db.recordPingExpiryFiles) {
-    db.recordPingExpiryFiles(pingId, req.user.userId, pingFilePaths({ content, encrypted, declared: req.body.attachments }));
-  }
-  broadcastToWave(ping.waveId, { type: 'ping_edited', data: updated });
-  broadcastToWave(ping.waveId, { type: 'droplet_edited', data: updated }); // Legacy
-  broadcastToWave(ping.waveId, { type: 'message_edited', data: updated }); // Legacy
+  // The edit and the outbox rows for its allies commit together (CORTEX-FED-002).
+  const updated = commitWithOutbox(() => {
+    const updated = db.updateMessage(pingId, content, { encrypted, nonce, keyVersion, format: req.body.format });
+    // A file added in an edit expires with the ping too.
+    if (ping.expiresAt && db.recordPingExpiryFiles) {
+      db.recordPingExpiryFiles(pingId, req.user.userId, pingFilePaths({ content, encrypted, declared: req.body.attachments }));
+    }
+    broadcastToWave(ping.waveId, { type: 'ping_edited', data: updated });
+    broadcastToWave(ping.waveId, { type: 'droplet_edited', data: updated }); // Legacy
+    broadcastToWave(ping.waveId, { type: 'message_edited', data: updated }); // Legacy
 
-  // Federation: If this is an origin wave, send edit to federated nodes
-  const wave = db.getWave(ping.waveId);
-  if (FEDERATION_ENABLED && wave?.federationState === 'origin') {
-    sendPingToFederatedNodes(ping.waveId, 'ping_edited', {
-      pingId: pingId,
-      originWaveId: ping.waveId,
-      content: updated.content,
-      editedAt: updated.editedAt,
-      version: updated.version,
-      ...encryptionFields(updated),
-    }).catch(err => {
-      console.error('Federation ping edit delivery error:', err.message);
-    });
-  }
+    // Federation: If this is an origin wave, send edit to federated nodes
+    const wave = db.getWave(ping.waveId);
+    if (FEDERATION_ENABLED && wave?.federationState === 'origin') {
+      sendPingToFederatedNodes(ping.waveId, 'ping_edited', {
+        pingId: pingId,
+        originWaveId: ping.waveId,
+        content: updated.content,
+        editedAt: updated.editedAt,
+        version: updated.version,
+        ...encryptionFields(updated),
+      }).catch(err => {
+        console.error('Federation ping edit delivery error:', err.message);
+      });
+    }
+
+    return updated;
+  });
 
   // Log activity
   if (db.logActivity) db.logActivity(req.user.userId, 'edit_ping', 'ping', pingId, { ...getRequestMeta(req), waveId: ping.waveId });
@@ -29759,41 +29978,47 @@ app.delete('/api/pings/:id', authenticateToken, (req, res) => {
   if (refusal) return res.status(refusal.status).json(refusal.body);
   const asStaff = !isAuthor;
 
-  const result = db.deleteMessage(pingId, req.user.userId, { asStaff });
-  if (!result.success) return res.status(400).json({ error: result.error });
-  // v2.140.0 — removed through the Community, so its log shows who did it.
-  if (asStaff && !canModerateWave(wave, req.user.userId)) {
-    const communityId = db.getChannelById(wave.channelId)?.community_id;
-    if (communityId) db.logCommunityAudit(communityId, { actorId: req.user.userId, action: 'ping.remove', targetType: 'wave', targetId: waveId, metadata: { pingId } });
-  }
+  // The deletion and the outbox rows for its allies commit together (CORTEX-FED-002).
+  const result = commitWithOutbox(() => {
+    const result = db.deleteMessage(pingId, req.user.userId, { asStaff });
+    if (!result.success) return result;
+    // v2.140.0 — removed through the Community, so its log shows who did it.
+    if (asStaff && !canModerateWave(wave, req.user.userId)) {
+      const communityId = db.getChannelById(wave.channelId)?.community_id;
+      if (communityId) db.logCommunityAudit(communityId, { actorId: req.user.userId, action: 'ping.remove', targetType: 'wave', targetId: waveId, metadata: { pingId } });
+    }
 
-  // Broadcast deletion to all participants
-  broadcastToWave(result.waveId, {
-    type: 'ping_deleted',
-    pingId: result.pingId || result.messageId,
-    waveId: result.waveId
-  });
-  // Legacy events
-  broadcastToWave(result.waveId, {
-    type: 'droplet_deleted',
-    dropletId: result.pingId || result.messageId,
-    waveId: result.waveId
-  });
-  broadcastToWave(result.waveId, {
-    type: 'message_deleted',
-    messageId: result.pingId || result.messageId,
-    waveId: result.waveId
-  });
-
-  // Federation: If this is an origin wave, send deletion to federated nodes
-  if (FEDERATION_ENABLED && wave?.federationState === 'origin') {
-    sendPingToFederatedNodes(waveId, 'ping_deleted', {
-      pingId: pingId,
-      originWaveId: waveId,
-    }).catch(err => {
-      console.error('Federation ping delete delivery error:', err.message);
+    // Broadcast deletion to all participants
+    broadcastToWave(result.waveId, {
+      type: 'ping_deleted',
+      pingId: result.pingId || result.messageId,
+      waveId: result.waveId
     });
-  }
+    // Legacy events
+    broadcastToWave(result.waveId, {
+      type: 'droplet_deleted',
+      dropletId: result.pingId || result.messageId,
+      waveId: result.waveId
+    });
+    broadcastToWave(result.waveId, {
+      type: 'message_deleted',
+      messageId: result.pingId || result.messageId,
+      waveId: result.waveId
+    });
+
+    // Federation: If this is an origin wave, send deletion to federated nodes
+    if (FEDERATION_ENABLED && wave?.federationState === 'origin') {
+      sendPingToFederatedNodes(waveId, 'ping_deleted', {
+        pingId: pingId,
+        originWaveId: waveId,
+      }).catch(err => {
+        console.error('Federation ping delete delivery error:', err.message);
+      });
+    }
+
+    return result;
+  });
+  if (!result.success) return res.status(400).json({ error: result.error });
 
   // Log activity
   if (db.logActivity) db.logActivity(req.user.userId, 'delete_ping', 'ping', pingId, { ...getRequestMeta(req), waveId });
@@ -33588,9 +33813,25 @@ function federationRowBackoffMs(attempts) {
   return Math.min(Math.pow(5, Math.max(1, attempts)) * 60 * 1000, FEDERATION_ROW_BACKOFF_CAP_MS);
 }
 
+// The inbox answers a few dozen bytes; anything much larger is not an answer.
+const FEDERATION_ANSWER_MAX_BYTES = 16 * 1024;
+
+/**
+ * Is this the inbox acknowledging a message? Every receiver since federation
+ * began answers a 2xx with { success: true } (v2.182.0 and earlier add
+ * processed or duplicate; 3A adds rejected). A 2xx without it, from a proxy
+ * or a page in the way, says nothing about the message.
+ */
+function federationAcknowledged(body) {
+  return !!body && typeof body === 'object' && !Array.isArray(body) && body.success === true;
+}
+
 /** What an ally's answer means for the message. */
 function federationAnswerKind(status, body) {
-  if (status >= 200 && status < 300) return body && body.rejected === true ? 'refused' : 'delivered';
+  if (status >= 200 && status < 300) {
+    if (!federationAcknowledged(body)) return 'temporary';
+    return body.rejected === true ? 'refused' : 'delivered';
+  }
   if (status === 401) return 'key';
   if (status === 408 || status === 409 || status === 425 || status === 429 || status >= 500) return 'temporary';
   return 'refused';
@@ -33602,6 +33843,23 @@ const FEDERATION_WAVE_SCOPED = new Set([
   'wave_key_rotated', 'wave_key_grant', 'wave_key_request_relay', 'wave_key_request_settled',
   'wave_encrypted', 'pings_reencrypted', 'wave_servers',
 ]);
+
+/**
+ * A short, plain reason for the outbox and its administrator report: the
+ * status and the ally's error code, never its raw body (which could be any
+ * page, any size, and is shown to administrators).
+ */
+function federationAnswerReason(status, body, error) {
+  const clean = (v, n) => String(v).replace(/[^\w .,:;'()/-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
+  if (!status) return clean(error || 'no answer', 160) || 'no answer';
+  let why = `HTTP ${status}`;
+  if (status >= 200 && status < 300) return federationAcknowledged(body) ? 'refused by the ally' : `${why}: not an acknowledgement`;
+  if (body && typeof body === 'object') {
+    if (typeof body.code === 'string' && /^[A-Z0-9_]{1,40}$/.test(body.code)) why += ` ${body.code}`;
+    if (typeof body.error === 'string' && body.error) why += `: ${clean(body.error, 120)}`;
+  }
+  return why;
+}
 
 /** Null if the message may still go; otherwise why not (checked at each send). */
 function federationRowStopReason(row) {
@@ -33637,6 +33895,21 @@ function federationRowStopReason(row) {
     }
   }
   return null;
+}
+
+/**
+ * The envelope to send for a row. A wave broadcast is the wave as it is now:
+ * its audience, settings and history are rebuilt at each send under the row's
+ * message id, so a broadcast that waited is never an old snapshot (an
+ * audience since narrowed, history since deleted or expired). Everything
+ * else is sent as written.
+ */
+function federationPayloadToSend(row) {
+  if (row.messageType !== 'wave_broadcast') return row.payload;
+  const wave = db.getWave(row.payload?.payload?.wave?.id);
+  if (!wave) return row.payload; // federationRowStopReason has already cancelled it
+  const fresh = buildWaveBroadcastPayload(wave);
+  return { ...fresh, id: row.payload.id };
 }
 
 /** What happens here once an ally has a message (kept from the old send paths). */
@@ -33678,16 +33951,20 @@ async function deliverFederationRow(rowId) {
   let body = null;
   let error = null;
   try {
-    const response = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', row.payload);
-    status = response.status;
-    const text = await response.text().catch(() => '');
-    try { body = JSON.parse(text); } catch { body = null; }
-    if (!response.ok) error = `HTTP ${status}: ${text.substring(0, 200)}`;
+    // The whole answer, body included, within the request's deadline and a
+    // size limit: a body that stalls must not hold the queue (or outlive the
+    // claim), and one that fails is no answer at all.
+    const answer = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', federationPayloadToSend(row),
+      { readBody: FEDERATION_ANSWER_MAX_BYTES });
+    try { body = JSON.parse(answer.text); } catch { body = null; }
+    status = answer.status;
   } catch (err) {
+    status = 0;
     error = err.message || String(err);
   }
 
   const kind = status ? federationAnswerKind(status, body) : 'temporary';
+  if (kind !== 'delivered') error = federationAnswerReason(status, body, error);
   if (kind === 'delivered' || kind === 'refused' || kind === 'key') federationAllyHolds.delete(node.nodeName);
   try {
     if (kind === 'delivered') {

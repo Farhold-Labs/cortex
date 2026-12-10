@@ -3904,9 +3904,10 @@ Receive signed messages from other servers. This is the main entry point for fed
 
 | Answer | Meaning | The sender |
 |---|---|---|
-| `200 { success: true, processed: true }` | Applied: its writes and its receipt committed together. Live updates, push and messages to other servers go out after the commit. | stops |
+| `200 { success: true, processed: true }` | Applied: its writes and its receipt committed together. Live updates, push and messages to other servers go out after the commit. A write that fails, such as one ping of a wave broadcast's history, rolls the whole message back (`500`); only a part that can never be stored, such as a malformed ping, is skipped. | stops |
 | `200 { success: true, rejected: true }` | Refused for good, such as a malformed payload, a wave the sender isn't in, or plain text into an encrypted wave. Recorded with the reason. | stops |
-| `200 { success: true, duplicate: true }` | This sender's message with this `id` was already applied or refused. Nothing is done again. | stops |
+| `200 { success: true, duplicate: true }` | This sender's message with this `id` was already applied. Nothing is done again. | stops |
+| `200 { success: true, duplicate: true, rejected: true }` | It was already refused. The refusal is repeated, so a sender whose first answer was lost does not take the duplicate for delivery. (v2.182.0 answered `{ success: true, duplicate: true }` here too.) | stops |
 | `500 { error }` | Not applied: everything it wrote was rolled back and nothing went out. The failure is recorded. | retries, and the retry is applied |
 | `400` | No `id` or `type`. | — |
 
@@ -3921,15 +3922,19 @@ Receive signed messages from other servers. This is the main entry point for fed
 
 | Answer | Sender |
 |---|---|
-| 2xx | Delivered, unless `rejected: true`, which is recorded as refused. Not sent again. |
+| 2xx with `{ success: true }` | Delivered, unless `rejected: true`, which is recorded as refused. Not sent again. |
+| 2xx without it | Not an acknowledgement (a page from a proxy in the way, a body that failed or didn't parse): temporary. |
 | 401 | The servers disagree about a key (v2.147.0). Tried again without counting an attempt, until the retry window ends. |
-| 408, 409, 425, 429, 5xx, no answer | Temporary. Tried again after 5, 25, then every 60 minutes. One failure holds that ally's other messages for 30 s, doubling to 15 minutes, so a server that is down is probed rather than flooded. |
+| 408, 409, 425, 429, 5xx, no answer | Temporary. "No answer" includes an answer whose body doesn't finish within the request's 15 s, or is larger than 16 KB. Tried again after 5, 25, then every 60 minutes. One failure holds that ally's other messages for 30 s, doubling to 15 minutes, so a server that is down is probed rather than flooded. |
 | any other 4xx (403 included) | Refused for good. Recorded, and not retried. |
 
 - **Retry window:** 7 days from when the message was written. After that it is recorded as `expired`.
 - **A suspended ally** is sent nothing. Its messages wait, without using attempts, and are sent if it is restored within the window.
 - **Blocking or removing an ally** cancels what waited for it, including if it is unblocked or paired again later.
 - **A message about a wave is checked again when it is sent.** If the ally is no longer one of the wave's servers, or the ping was deleted or has expired, it is cancelled.
+- **A wave broadcast is the wave as it is when sent.** Its audience, settings and history are rebuilt at each try under the same message `id`, never sent as the snapshot written to the queue. History leaves out deleted and expired pings.
+- **An action and its outgoing messages commit together.** The ping, edit, key change, invitation or setting is written in the same transaction as its rows in the queue, so a process that stops between them loses neither.
+- **The reason recorded** for a message that wasn't delivered is the status and the ally's error code, at most 160 characters. The ally's answer body is not stored.
 
 ---
 

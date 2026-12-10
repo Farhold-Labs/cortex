@@ -178,6 +178,8 @@ const HOOKS = `
  *   ambiguous  deliver, let the ally apply it, then drop the answer
  *   hang       accept the request and never answer or deliver it
  *   slow:N     deliver after N ms
+ *   not-ack    answer 200 with a page that is not the inbox's (a proxy in the way), delivering nothing
+ *   stall      answer 200 headers and part of a body, then nothing more, delivering nothing
  */
 async function makeLink(from, to) {
   const link = { from, to, mode: 'pass', targetPort: null, log: [] };
@@ -198,6 +200,16 @@ async function makeLink(from, to) {
         entry.status = Number(forced[1]);
         res.writeHead(entry.status, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'lab: forced answer' }));
+      }
+      if (mode === 'not-ack') {
+        entry.status = 200;
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        return res.end('<html><body>lab: a page in the way <script>x</script></body></html>');
+      }
+      if (mode === 'stall') {
+        entry.status = 'stalled';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.write('{"succ');
       }
       const slow = /^slow:(\d+)$/.exec(mode);
       const go = () => forward(req, res, body, mode, entry);

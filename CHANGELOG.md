@@ -60,6 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - the check at sending, which also keeps an administrator's "send again" from bringing back a deleted ping.
   - **`federation-audience`'s counterfactual** now removes the outbox's audience check as well as the targeting. The outbox alone already stops a broadcast to a server outside the wave.
   - **CI** installs bubblewrap for the lab.
+  - **Corrected after independent review (2026-12-09), five ways a message could still be lost or misreported:**
+    - **A wave broadcast's history could be half applied.** One ping that failed to store was caught and skipped, and the rest committed as processed, so the retry was a duplicate and that history never arrived. Now a failure to write rolls the whole message back for the sender to retry. Only a ping that can never be stored (malformed) is skipped, and counted. The same applies to an invitation's notice.
+    - **A lost refusal could become delivery.** A duplicate answered `{ duplicate: true }` whether the first copy was applied or refused. If the refusal's answer was lost, the sender took the duplicate as delivered (and, for a broadcast, recorded the ally as having the wave). A duplicate of a refused message now says `rejected: true` again.
+    - **An answer's body had no deadline.** The 15 s timeout ended when headers arrived, and the queue then waited on the body for ever. A body that stalled held every ally's messages. Any 2xx was delivery, even a page from a proxy. Now the whole answer must arrive within the 15 s and 16 KB, and only `{ success: true }` (which every receiver gives) is an acknowledgement. The reason kept for administrators is the status and the ally's error code, never its body.
+    - **A broadcast that waited went out as it was written.** Its audience and history were a snapshot, so a ping deleted meanwhile could arrive on an ally that had never been told of the deletion. Now a broadcast is rebuilt from the wave at each try, under the same id. Its history never includes deleted pings.
+    - **An action and its outgoing messages committed separately.** A ping, an edit, a key change, an invitation or a setting was committed first and its queue rows written after, so a process that stopped in between, or code that threw, lost the messages with nothing to retry or report. Now each is written in one transaction with its rows (`commitWithOutbox`, the inbox's way of holding live updates, push and first tries until the commit).
+    - **Verified:** six lab scenarios marked `[review 3A]`. Each fails against the server of the reviewed commit, `d518824`, for the reason in its name, and passes here.
 
 ## [2.182.0] - 2026-12-09
 
