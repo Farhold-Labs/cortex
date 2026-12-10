@@ -22978,9 +22978,15 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   if (!invitation) {
     return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE' });
   }
-  db.deleteRemoteWaveInvitation(invitation.id);
-  broadcastToWave(wave.id, { type: 'wave_invitations_changed', waveId: wave.id });
+  // Declining or being refused consumes the invitation at once. Accepting
+  // consumes it only inside the acceptance's own transaction, below: a
+  // failed acceptance must leave it answerable (review 3A round 3).
+  const consume = () => {
+    db.deleteRemoteWaveInvitation(invitation.id);
+    broadcastToWave(wave.id, { type: 'wave_invitations_changed', waveId: wave.id });
+  };
   if (req.body.accepted !== true) {
+    consume();
     console.log(`📭 ${sourceNode.nodeName} declined an invitation into ${wave.id}`);
     return res.json({ ok: true, accepted: false });
   }
@@ -22990,14 +22996,21 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   // which every server since v2.137.0 understands.
   const encryptedWave = db.isWaveEncrypted(wave.id);
   if (encryptedWave && await encryptedServersRefusal([sourceNode.nodeName])) {
+    consume();
     console.log(`📭 ${sourceNode.nodeName} accepted an invitation into encrypted ${wave.id} but can't take part: refused`);
     return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE' });
   }
 
   // The new server, and the notice to the wave's servers that it is one of
   // them, commit together (CORTEX-FED-002); the notice used to be written on
-  // the next turn of the event loop, after this had committed.
-  commitWithOutbox(() => {
+  // the next turn of the event loop, after this had committed. The
+  // invitation is consumed with them, so a rollback leaves it to be answered
+  // again. It is looked up again here: the check above awaited, and another
+  // answer may have consumed it, or it may have expired, meanwhile.
+  const joined = commitWithOutbox(() => {
+    const still = db.findRemoteWaveInvitation(wave.id, sourceNode.nodeName, handle);
+    if (!still || still.id !== invitation.id || !db.deleteRemoteWaveInvitation(invitation.id)) return false;
+    broadcastToWave(wave.id, { type: 'wave_invitations_changed', waveId: wave.id });
     db.addWaveFederationNode(wave.id, sourceNode.nodeName);
     // v2.138.0: listed as one of the wave's people elsewhere.
     const who = req.body.user || {};
@@ -23009,7 +23022,9 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
     });
     broadcastToWave(wave.id, { type: 'wave_updated', wave: { id: wave.id } });
     if (encryptedWave) announceWaveServers(wave.id);
+    return true;
   });
+  if (!joined) return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE' });
   console.log(`📬 ${sourceNode.nodeName} accepted an invitation into ${wave.id}`);
   res.json({
     ok: true,
