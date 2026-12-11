@@ -194,6 +194,12 @@ const HOOKS = `
 async function makeLink(from, to) {
   const link = { from, to, mode: 'pass', targetPort: null, log: [] };
   link.srv = http.createServer((req, res) => {
+    // One request per connection. With keep-alive, a sender reused a socket
+    // the link had just closed (keepAliveTimeout below) and its next request
+    // failed at the connection: "read ECONNRESET", a 502 NODE_UNREACHABLE from
+    // a call made at once (seen in setup steps of S6 and a review test, with
+    // the lab fetch error log). That is the lab's doing, not the server's.
+    res.shouldKeepAlive = false;
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
@@ -234,7 +240,8 @@ async function makeLink(from, to) {
         up.on('end', () => {
           entry.status = up.statusCode;
           if (mode === 'ambiguous') { entry.status = `lost(${up.statusCode})`; return req.socket.destroy(); }
-          res.writeHead(up.statusCode, up.headers);
+          const { connection: _c, 'keep-alive': _k, ...headers } = up.headers;
+          res.writeHead(up.statusCode, headers);
           res.end(Buffer.concat(out));
         });
       });
