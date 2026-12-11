@@ -33,8 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Before:** the wave's server listed any author it received a post from, the path kept for travellers from before v2.137.0. So a post queued before someone's removal and delivered after it (3A retries for up to 7 days), or any post their server sent in their name, put them back in the wave. Their server would then get the wave's keys at the next renewal.
     - **Now:** removals and departures are recorded (`wave_remote_member_removals`, new), by handle and by the person's id on their server. Such a post is refused, and so is an edit from someone removed. Only a new invitation that they accept brings them back.
     - **The wave's server now refuses a post from another server that doesn't say who wrote it (`author.id` and `author.handle`).** Every Cortex server sends both. The independent review found that a post without a handle skipped the check, and a post under another handle would have passed too.
-    - **Each accepted invitation has its own id** (`wave_remote_members.membership_id`, and `federated_wave_memberships` on the person's server). A leave carries it. So a leave sent before the person was removed, invited again and accepted, but arriving after, no longer ends the new membership. Found by the independent review; lab test and counterfactual.
-      - **Who gets one:** an acceptance is numbered only when the person's server says it keeps the id (`membershipIds: true` in its answer), which this release does on every acceptance, including one it answers on its own for someone already in its copy (review round 3).
+    - **Each accepted invitation has its own id** (`wave_remote_members.membership_id`). So a leave sent before the person was removed, invited again and accepted, but arriving after, no longer ends the new membership. Found by the independent review; lab test and counterfactual.
+      - **The person's server makes the id** and keeps it before it answers (`federated_membership_ids`, new), so nothing depends on the answer coming back (review round 4). Their leave names every id made for them in that wave until then, and the wave's server ends the membership if its id is among them.
+      - **An answer that is lost on the way back:** the wave's server has listed them, and the leave still names the id. Accepting by hand again sends the same id (`federated_wave_invitations.membership_id`), and the wave's server answers it as before, although the invitation is used up; so the copy is made (review round 4).
+      - **A leave that overtakes its acceptance:** someone already in the copy, invited again, is accepted by their server on its own. If they leave while that answer is on its way, and the leave arrives first, the wave's server remembers the ids it ended (`wave_remote_membership_ends`, new, kept 30 days). The acceptance then uses up the invitation and lists nobody (review round 4).
+      - **Who gets one:** an acceptance is numbered only when it names an id, which this release does on every acceptance.
       - **A numbered membership** ends only by a leave naming it. A leave with no id is from before: one a server queued before it was upgraded, and delivered afterwards. It changes nothing (review round 2).
       - **A membership without an id** (from an older server, or from before this release) ends by any leave from that server, as before. So an older server's people can still leave during the upgrade.
       - **The boundary:** a server that accepted on this release and is then rolled back sends leaves without ids. Those don't end its people's numbered memberships; the wave's owner removes them instead.
@@ -46,8 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 - **This release migrates:**
-  - four tables are added (`federated_ping_tombstones`, `wave_remote_member_removals`, `wave_servers_order` and `federated_wave_memberships`);
-  - two columns are added (`remote_pings.version` and `wave_remote_members.membership_id`).
+  - five tables are added (`federated_ping_tombstones`, `wave_remote_member_removals`, `wave_servers_order`, `federated_membership_ids` and `wave_remote_membership_ends`);
+  - three columns are added (`remote_pings.version`, `wave_remote_members.membership_id` and `federated_wave_invitations.membership_id`).
 
   All are additive and created at boot, and v2.183.0 ignores them if you roll back. **Back up the database first.**
 - **Every server must be on this release** before travellers' edits and deletes reach the wave's server. A v2.183.0 server refuses them, and the sender lists them as refused. Until every server is upgraded, copies can disagree about edits and deletes; nothing converges them during the upgrade. All current allies are upgraded together.

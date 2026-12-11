@@ -20261,35 +20261,32 @@ function sendWaveInvite(targetNode, wave, participants, invitedUserHandle, invit
  * there if that server asked this person: see the answer endpoint.
  * Resolves to { status, body }.
  */
-async function answerRemoteWaveInvitation(originNode, originWaveId, handle, accepted, user = null) {
-  if (afterInboxCommit(() => answerRemoteWaveInvitation(originNode, originWaveId, handle, accepted, user))) return;
+async function answerRemoteWaveInvitation(originNode, originWaveId, handle, accepted, user = null, { membershipId = null, stillIn = false } = {}) {
+  if (afterInboxCommit(() => answerRemoteWaveInvitation(originNode, originWaveId, handle, accepted, user, { membershipId, stillIn }))) return;
+  // Batch 3B (review round 4): this server makes the acceptance's membership
+  // id and keeps it before answering, so a leave names it whatever became
+  // of the answer: lost, or still on its way when they left. The wave's
+  // server holds the membership to it. An answer on this server's own, for
+  // someone already in its copy, is sent only while they still are: from
+  // that check to the id being kept nothing else runs, so a leave either
+  // came first (no answer) or names the id.
+  let idSent = null;
+  if (accepted === true && user?.id) {
+    if (stillIn) {
+      const copy = db.getWaveByOrigin(originNode.nodeName, originWaveId);
+      if (!copy || !participation.isParticipant(copy.id, user.id)) return { status: 0, body: null };
+    }
+    idSent = typeof membershipId === 'string' && membershipId ? membershipId : uuidv4();
+    db.addFederatedMembershipId(originNode.nodeName, originWaveId, user.id, idSent);
+  }
   // v2.138.0: an acceptance says who, so the wave's server can list them.
   const response = await sendSignedFederationRequest(originNode, 'POST', '/api/federation/wave-invitations/answer',
     { originWaveId, handle, accepted: accepted === true,
       ...(accepted === true && user ? { user: { id: user.id, displayName: user.displayName || user.handle, avatar: user.avatar || null } } : {}),
-      // Batch 3B (review round 2): this server keeps the membership id it is
-      // given and sends it with a leave, so the wave's server may hold it to it.
-      ...(accepted === true ? { membershipIds: true } : {}) });
+      ...(idSent ? { membershipId: idSent } : {}) });
   let body = null;
   try { body = await response.json(); } catch { /* none */ }
-  // Batch 3B (review round 3): having said this server keeps the membership
-  // id, it keeps it on every acceptance, including one answered on its own
-  // for someone already in the copy (wave_invite). A copy made only after
-  // this answer is handled by its caller, which keeps the id once it exists.
-  if (accepted === true && response.status >= 200 && response.status < 300) {
-    const copy = db.getWaveByOrigin(originNode.nodeName, originWaveId);
-    const local = db.findUserByHandle(handle);
-    if (copy && local && local.handle?.toLowerCase() === String(handle).toLowerCase() && participation.isParticipant(copy.id, local.id)) {
-      keepFederatedMembership(copy.id, local.id, body?.membershipId);
-    }
-  }
   return { status: response.status, body };
-}
-
-/** On a copy: the wave's server's id for this membership, or none (an older wave's server). */
-function keepFederatedMembership(copyId, userId, membershipId) {
-  if (typeof membershipId === 'string' && membershipId && membershipId.length <= 100) db.setFederatedMembership(copyId, userId, membershipId);
-  else db.clearFederatedMembership(copyId, userId);
 }
 
 /**
@@ -20297,12 +20294,12 @@ function keepFederatedMembership(copyId, userId, membershipId) {
  * (v2.138.0): tell the wave's server, so it stops listing them and, once
  * nobody here is left, stops sending the wave here. Queued if unreachable.
  */
-function tellOriginMemberLeft(copy, handle, remaining, membershipId = null) {
+function tellOriginMemberLeft(copy, handle, remaining, membershipIds = []) {
   if (!FEDERATION_ENABLED || !copy?.originNode || !handle) return;
   const node = db.getFederationNodeByName(copy.originNode);
   if (!federationMayQueue(node)) return;
   const envelope = createFederationEnvelope(`wave-member-left-${uuidv4()}`, 'wave_member_left',
-    { originWaveId: copy.originWaveId, handle, remaining, ...(membershipId ? { membershipId } : {}) });
+    { originWaveId: copy.originWaveId, handle, remaining, ...(membershipIds.length ? { membershipIds } : {}) });
   sendFederation(node.nodeName, 'wave_member_left', envelope);
 }
 
@@ -22030,7 +22027,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
             displayName: inviter.displayName, avatar: inviter.avatar, avatarUrl: inviter.avatarUrl });
         }
 
-        const answer = (accepted) => answerRemoteWaveInvitation(sourceNode, wave.id, invitedUser.handle, accepted, accepted ? invitedUser : null)
+        const answer = (accepted, opts) => answerRemoteWaveInvitation(sourceNode, wave.id, invitedUser.handle, accepted, accepted ? invitedUser : null, opts)
           .catch(err => console.warn(`[federation] answering ${sourceNode.nodeName}: ${err.message}`));
 
         // Blocked: declined, and the inviter is not told why.
@@ -22043,7 +22040,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // Already in it here (a copy someone else accepted): nothing to ask.
         const existing = db.getWaveByOrigin(sourceNode.nodeName, wave.id);
         if (existing && participation.isParticipant(existing.id, invitedUser.id)) {
-          answer(true);
+          answer(true, { stillIn: true });
           break;
         }
 
@@ -22084,7 +22081,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
       case 'wave_member_left': {
         // Someone on sourceNode left our wave (v2.138.0). Only a server in
         // the wave can say so, and only about its own people.
-        const { originWaveId, handle, remaining, membershipId } = payload || {};
+        const { originWaveId, handle, remaining } = payload || {};
+        const leftIds = Array.isArray(payload?.membershipIds)
+          ? payload.membershipIds.filter(isMembershipIdShape).slice(0, 20) : [];
         if (typeof originWaveId !== 'string' || typeof handle !== 'string') { reject('malformed payload'); break; }
         const ours = db.getWave(originWaveId);
         if (!ours || ours.federationState !== 'origin') { reject('not a wave of ours'); break; }
@@ -22095,9 +22094,12 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // membership with an id was made by a server that sends it with every
         // leave, so a leave without it is earlier too: one queued before that
         // server was upgraded (review round 2). A membership without an id
-        // takes a leave without one, as before.
+        // takes a leave without one, as before. A leave names every id its
+        // server made for them until then (round 4), including one whose
+        // acceptance hasn't arrived: remembered, so it doesn't list them again.
         const member = db.getWaveRemoteMember(ours.id, sourceNode.nodeName, handle);
-        if (member?.membership_id && membershipId !== member.membership_id) {
+        if (leftIds.length) db.recordWaveRemoteMembershipEnds(ours.id, sourceNode.nodeName, leftIds);
+        if (member?.membership_id && !leftIds.includes(member.membership_id)) {
           console.log(`ℹ️ ${type} from ${sourceNode.nodeName} is for an earlier membership in ${ours.id} — no change`);
           break;
         }
@@ -23130,8 +23132,9 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   if (!copy) return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });
   const user = db.findUserByHandle(handle);
   let removed = false;
+  // Their membership ids stay (review 3B round 4): one may belong to an
+  // acceptance still on its way, which their next leave must name.
   if (user && user.handle?.toLowerCase() === handle.toLowerCase() && participation.isParticipant(copy.id, user.id)) {
-    db.clearFederatedMembership(copy.id, user.id);
     participation.removeParticipant(copy.id, user.id);
     removed = true;
     broadcastToWave(copy.id, { type: 'participant_removed', waveId: copy.id, userId: user.id, removedBy: null, wasSelf: false });
@@ -23141,6 +23144,36 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   if (remaining === 0) dropEmptyFederatedCopy(copy);
   res.json({ ok: true, removed, remaining });
 });
+
+/** Membership ids are made by the copy's server (review 3B round 4): a uuid, or something as plain. */
+function isMembershipIdShape(v) {
+  return typeof v === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(v);
+}
+
+/** What an accepted invitation is answered with: the wave, for its new copy. */
+function acceptedInvitationAnswer(wave) {
+  const encryptedWave = db.isWaveEncrypted(wave.id);
+  return {
+    ok: true,
+    accepted: true,
+    wave: {
+      id: wave.id,
+      title: wave.title,
+      postPolicy: wave.postPolicy || 'all',
+      allowReplies: wave.allowReplies !== false,
+      allowReactions: wave.allowReactions !== false,
+      pingTtl: wave.pingTtl || null,
+      audience: wave.federationAudience === 'everyone' ? 'everyone' : 'people',
+      // v2.153.0: the copy is made encrypted, at this key version; the
+      // newcomer's device then asks for the key (wave_key_request).
+      encrypted: !!encryptedWave,
+      keyVersion: encryptedWave ? db.getWaveKeyVersion(wave.id) : null,
+      sealNodeName: sealNodeName() || null,
+      // v2.154.0: the servers in it, so allied ones answer each other's key lookups.
+      ...(encryptedWave ? waveServersList(wave.id) : {}),
+    },
+  };
+}
 
 // An answer to an invitation this server sent (v2.137.0, wave-access phase 6),
 // from the invitee's own server. Only a question this server put to that
@@ -23155,9 +23188,19 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   if (!originWaveId || !handle) return res.status(400).json({ error: 'originWaveId and handle required' });
 
   const wave = db.getWave(originWaveId);
+  // Batch 3B (review round 4): the copy's server names the membership. Only
+  // an acceptance naming one is numbered; one without (a server before 3B)
+  // takes a leave without one, as before.
+  const membershipId = req.body.accepted === true && isMembershipIdShape(req.body.membershipId) ? req.body.membershipId : null;
   const invitation = wave && wave.federationState === 'origin'
     && db.findRemoteWaveInvitation(wave.id, sourceNode.nodeName, handle);
   if (!invitation) {
+    // The same acceptance again, after its answer was lost: answered as it
+    // was. Only the server that made the id can name it.
+    if (wave && wave.federationState === 'origin' && membershipId
+        && db.getWaveRemoteMember(wave.id, sourceNode.nodeName, handle)?.membership_id === membershipId) {
+      return res.json(acceptedInvitationAnswer(wave));
+    }
     return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE' });
   }
   // Declining or being refused consumes the invitation at once. Accepting
@@ -23189,15 +23232,14 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   // invitation is consumed with them, so a rollback leaves it to be answered
   // again. It is looked up again here: the check above awaited, and another
   // answer may have consumed it, or it may have expired, meanwhile.
-  // Batch 3B (review): only a server that says it sends the id back with a
-  // leave gets one. A membership without one (a server before 3B, or from
-  // before) takes a leave without one, as before; a membership with one
-  // takes only a leave naming it (review round 2).
-  const membershipId = req.body.membershipIds === true ? uuidv4() : null;
+  // Batch 3B (review round 4): an acceptance whose membership a leave from
+  // its server has already ended was sent before that leave. It is used up,
+  // and lists nobody.
   const joined = commitWithOutbox(() => {
     const still = db.findRemoteWaveInvitation(wave.id, sourceNode.nodeName, handle);
     if (!still || still.id !== invitation.id || !db.deleteRemoteWaveInvitation(invitation.id)) return false;
     broadcastToWave(wave.id, { type: 'wave_invitations_changed', waveId: wave.id });
+    if (membershipId && db.isWaveRemoteMembershipEnded(wave.id, sourceNode.nodeName, membershipId)) return 'ended';
     db.addWaveFederationNode(wave.id, sourceNode.nodeName);
     // v2.138.0: listed as one of the wave's people elsewhere. Batch 3B: an
     // invitation asked and accepted is the one thing that brings back
@@ -23210,36 +23252,20 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
       displayName: typeof who.displayName === 'string' ? sanitizeInput(who.displayName).slice(0, 100) : null,
       avatar: typeof who.avatar === 'string' ? who.avatar.slice(0, 8) : null,
     });
-    // Review 3B: this acceptance's own id; their server sends it with a
-    // leave, so a late leave from an earlier membership can be told apart.
+    // Review 3B: this acceptance's own id, made by their server, which names
+    // it in a leave, so a late leave from an earlier membership can be told apart.
     db.setWaveRemoteMembershipId(wave.id, sourceNode.nodeName, handle, membershipId);
     broadcastToWave(wave.id, { type: 'wave_updated', wave: { id: wave.id } });
     if (encryptedWave) announceWaveServers(wave.id);
     return true;
   });
   if (!joined) return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE' });
+  if (joined === 'ended') {
+    console.log(`📭 ${sourceNode.nodeName} accepted an invitation into ${wave.id} for a membership its leave had ended`);
+    return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE', ended: true });
+  }
   console.log(`📬 ${sourceNode.nodeName} accepted an invitation into ${wave.id}`);
-  res.json({
-    ok: true,
-    accepted: true,
-    ...(membershipId ? { membershipId } : {}),
-    wave: {
-      id: wave.id,
-      title: wave.title,
-      postPolicy: wave.postPolicy || 'all',
-      allowReplies: wave.allowReplies !== false,
-      allowReactions: wave.allowReactions !== false,
-      pingTtl: wave.pingTtl || null,
-      audience: wave.federationAudience === 'everyone' ? 'everyone' : 'people',
-      // v2.153.0: the copy is made encrypted, at this key version; the
-      // newcomer's device then asks for the key (wave_key_request).
-      encrypted: !!encryptedWave,
-      keyVersion: encryptedWave ? db.getWaveKeyVersion(wave.id) : null,
-      sealNodeName: sealNodeName() || null,
-      // v2.154.0: the servers in it, so allied ones answer each other's key lookups.
-      ...(encryptedWave ? waveServersList(wave.id) : {}),
-    },
-  });
+  res.json(acceptedInvitationAnswer(wave));
 }));
 
 // Federation catch-up/backfill (origin side): serve a page of a wave's ping
@@ -27750,7 +27776,10 @@ async function acceptFederatedInvitation(req, res, invitation) {
 
   let answer;
   try {
-    answer = await answerRemoteWaveInvitation(originNode, invitation.origin_wave_id, user.handle, true, user);
+    // Review 3B round 4: the same id each time this invitation is accepted,
+    // so asking again after a lost answer is the same acceptance.
+    const membershipId = db.federatedInvitationMembershipId(invitation.id, uuidv4);
+    answer = await answerRemoteWaveInvitation(originNode, invitation.origin_wave_id, user.handle, true, user, { membershipId });
   } catch (err) {
     console.warn(`[federation] accepting at ${originNode.nodeName}: ${err.message}`);
     return res.status(502).json({ error: `${invitation.origin_node} can't be reached right now. Try again later.`, code: 'ORIGIN_UNREACHABLE' });
@@ -27792,8 +27821,6 @@ async function acceptFederatedInvitation(req, res, invitation) {
   }
   participation.addParticipant(localWave.id, user.id);
   db.addWaveFederationNode(localWave.id, originNode.nodeName);
-  // Review 3B: sent with a leave, so the wave's server knows which membership it ends.
-  keepFederatedMembership(localWave.id, user.id, answer.body?.membershipId);
   if (origin.encrypted === true) storeWaveServers(localWave, originNode.nodeName, origin.servers, origin.serversSeq); // v2.154.0
   db.deleteFederatedWaveInvitation(invitation.id);
   broadcastToUser(user.id, { type: 'wave_invitations_changed' });
@@ -28218,8 +28245,9 @@ app.delete('/api/waves/:id/participants/:userId', authenticateToken, guardAsyncR
     const remaining = commitWithOutbox(() => {
       const me = db.findUserById(userId);
       const left = participation.getWaveParticipants(waveId).filter(id => id !== userId).length;
-      tellOriginMemberLeft(wave, me?.handle, left, db.getFederatedMembership(waveId, userId));
-      db.clearFederatedMembership(waveId, userId);
+      // Review 3B round 4: every membership id made for them here, including
+      // one whose acceptance is still on its way.
+      tellOriginMemberLeft(wave, me?.handle, left, db.takeFederatedMembershipIds(wave.originNode, wave.originWaveId, userId));
       participation.removeParticipant(waveId, userId);
       broadcastToWave(waveId, { type: 'participant_removed', waveId, userId, removedBy: userId, wasSelf: true });
       return left;

@@ -444,7 +444,7 @@ if (lab.isolate(__filename)) {
   });
   cf('[3B review] counterfactual: without the membership id, the old leave ends the new membership', { timeout: 300000 }, async (t) => {
     const { listed } = await staleLeave(t, { patches: { a: [[
-      'if (member?.membership_id && membershipId !== member.membership_id) {',
+      'if (member?.membership_id && !leftIds.includes(member.membership_id)) {',
       'if (false) {']] } });
     assert.equal(listed, false);
   });
@@ -474,16 +474,16 @@ if (lab.isolate(__filename)) {
   });
   cf('[3B review r2] counterfactual: taking a leave without an id as legacy ends the new membership', { timeout: 240000 }, async (t) => {
     const { listed } = await unnumberedLeave(t, { patches: { a: [[
-      'if (member?.membership_id && membershipId !== member.membership_id) {',
-      "if (member?.membership_id && typeof membershipId === 'string' && membershipId !== member.membership_id) {"]] } });
+      'if (member?.membership_id && !leftIds.includes(member.membership_id)) {',
+      'if (member?.membership_id && leftIds.length && !leftIds.includes(member.membership_id)) {']] } });
     assert.equal(listed, false);
   });
 
-  // b as a server before 3B: it doesn't say it keeps membership ids, and
-  // ignores one it is given, so its leaves never carry one.
+  // b as a server before 3B: its acceptances name no membership, and its
+  // leaves carry none.
   const OLD_COPY = { b: [
-    ['      ...(accepted === true ? { membershipIds: true } : {}) });', '      });'],
-    ['function keepFederatedMembership(copyId, userId, membershipId) {\n', 'function keepFederatedMembership(copyId, userId, membershipId) {\n  membershipId = undefined;\n'],
+    ['      ...(idSent ? { membershipId: idSent } : {}) });', '      });'],
+    ['remaining, ...(membershipIds.length ? { membershipIds } : {}) });', 'remaining });'],
   ] };
   async function oldPeerLeave(t, opts = {}) {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts,
@@ -503,44 +503,135 @@ if (lab.isolate(__filename)) {
     assert.equal(listed, false, 'bob\'s leave from an older server was not taken');
   });
   cf('[3B review r2] counterfactual: numbering every acceptance strands an older server\'s leaves', { timeout: 240000 }, async (t) => {
-    const { listed } = await oldPeerLeave(t, { patches: { a: [['req.body.membershipIds === true ? uuidv4() : null', 'uuidv4()']] } });
+    const { listed } = await oldPeerLeave(t, { patches: { a: [['? req.body.membershipId : null;', '? req.body.membershipId : uuidv4();']] } });
     assert.equal(listed, true);
   });
 
   // Round 3: an acceptance the copy answers on its own (an invitation for
   // someone already in the copy, here after the wave's server lost track of
-  // him) keeps the id it is given, so his later leave names it and ends the
-  // membership.
-  async function autoAccepted(t, opts = {}) {
+  // him). Since round 4 the copy makes the id and keeps it before it
+  // answers, so his later leave names it and ends the membership.
+  const KEEP_ID_LINE = '    db.addFederatedMembershipId(originNode.nodeName, originWaveId, user.id, idSent);\n';
+  async function autoAccepted(t, opts = {}, { link = null, beforeLeave = null } = {}) {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
     const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
     const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
-    const kept = () => L.sql('b', 'SELECT membership_id FROM federated_wave_memberships WHERE wave_id = ? AND user_id = ?', w.copies.b, 'u-bob-b')[0]?.membership_id || null;
+    const kept = () => L.sql('b', 'SELECT membership_id FROM federated_membership_ids WHERE origin_wave_id = ? AND user_id = ?', w.id, 'u-bob-b').map(r => r.membership_id);
     const before = member()?.membership_id;
     // The two servers disagree: a no longer lists bob; b still has him.
     L.sql('a', 'DELETE FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob');
+    // Only the answer to this invitation (the setup accepted two before).
+    const allAnswers = () => L.link('b', 'a').log.filter(e => e.path === '/api/federation/wave-invitations/answer');
+    const earlier = allAnswers().length;
+    const answers = () => allAnswers().slice(earlier);
+    if (link) L.link('b', 'a').set(link);
     const r = await L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
     assert.ok(r.status < 300, JSON.stringify(r.body));
-    // b answers on its own: he is already in its copy.
-    await L.waitFor(() => member()?.membership_id && member().membership_id !== before, 'bob listed again on a, with a new id');
-    const now = member().membership_id;
-    const keptIt = await L.waitFor(() => kept() === now, 'b keeping the new id', 10000).then(() => true, () => false);
+    let now = null;
+    let keptIt = null;
+    if (beforeLeave) {
+      await beforeLeave(L, answers);
+    } else {
+      // b answers on its own: he is already in its copy.
+      await L.waitFor(() => member()?.membership_id && member().membership_id !== before, 'bob listed again on a, with a new id');
+      now = member().membership_id;
+      keptIt = kept().includes(now);
+      L.link('b', 'a').set('pass');
+    }
     const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
     assert.ok(left.status < 300, JSON.stringify(left.body));
     await L.waitFor(() => L.link('b', 'a').inbox('wave_member_left').some(e => e.status === 200), 'his leave taken');
+    // Every answer on its way has arrived.
+    await L.waitFor(() => answers().length && answers().every(e => e.status !== null), 'the answers settled', 20000);
     await tick(L);
-    return { keptIt, listed: !!member() };
+    return { L, w, now, keptIt, answers: answers().map(e => e.status), listed: !!member(), keptAfter: kept() };
   }
   test('[3B review r3] a membership accepted on its own by the copy ends when the person leaves', { timeout: 240000 }, async (t) => {
-    const { keptIt, listed } = await autoAccepted(t);
-    assert.equal(keptIt, true, 'b did not keep the id it was given');
+    const { keptIt, listed, keptAfter } = await autoAccepted(t);
+    assert.equal(keptIt, true, 'b did not keep the id it sent');
+    assert.equal(listed, false, 'bob is still listed on a after leaving');
+    assert.deepEqual(keptAfter, [], 'the ids are forgotten once his leave names them');
+  });
+  cf('[3B review r3] counterfactual: an automatic acceptance whose id is not kept strands the leave', { timeout: 240000 }, async (t) => {
+    const { keptIt, listed } = await autoAccepted(t, { patches: { b: [[KEEP_ID_LINE, '']] } });
+    assert.equal(keptIt, false);
+    assert.equal(listed, true, 'the leave was taken although it named no id');
+  });
+
+  // Round 4: the wave's server commits the acceptance, and its answer is
+  // lost on the way back. b kept the id before asking, so bob's leave still
+  // names it.
+  test('[3B review r4] an automatic acceptance whose answer is lost still ends when the person leaves', { timeout: 240000 }, async (t) => {
+    const { keptIt, listed, answers } = await autoAccepted(t, {}, { link: 'ambiguous' });
+    assert.ok(answers.every(s => String(s).startsWith('lost(')), `the answer was lost: ${JSON.stringify(answers)}`);
+    assert.equal(keptIt, true);
     assert.equal(listed, false, 'bob is still listed on a after leaving');
   });
-  cf('[3B review r3] counterfactual: discarding the id from an automatic acceptance strands the leave', { timeout: 240000 }, async (t) => {
-    const { keptIt, listed } = await autoAccepted(t, { patches: { b: [[
-      '      keepFederatedMembership(copy.id, local.id, body?.membershipId);\n', '']] } });
-    assert.equal(keptIt, false);
-    assert.equal(listed, true, 'the leave was taken although its id was discarded');
+  cf('[3B review r4] counterfactual: an id learned only from the answer is lost with it', { timeout: 240000 }, async (t) => {
+    const { listed, answers } = await autoAccepted(t, { patches: { b: [[KEEP_ID_LINE, '']] } }, { link: 'ambiguous' });
+    assert.ok(answers.every(s => String(s).startsWith('lost(')), JSON.stringify(answers));
+    assert.equal(listed, true);
+  });
+
+  // Round 4: bob leaves while b's automatic acceptance is still on its way,
+  // and his leave reaches a first. The acceptance it preceded arrives after
+  // and lists nobody.
+  const leaveFirst = (L, answers) => L.waitFor(() => answers().length && answers().every(e => e.status === null), 'b\'s answer on its way')
+    .then(() => L.link('b', 'a').set('pass'));
+  test('[3B review r4] a leave that overtakes the acceptance it followed is not undone by it', { timeout: 240000 }, async (t) => {
+    const { L, w, listed, answers } = await autoAccepted(t, {}, { link: 'slow:8000', beforeLeave: leaveFirst });
+    assert.deepEqual(answers, [404], 'the late acceptance was answered as used up');
+    assert.equal(listed, false, 'the late acceptance listed bob again after his leave');
+    assert.equal(L.sql('a', 'SELECT 1 FROM remote_wave_invitations WHERE wave_id = ?', w.id).length, 0, 'the invitation was used up');
+  });
+  cf('[3B review r4] counterfactual: without the ended ids, the late acceptance lists him again', { timeout: 240000 }, async (t) => {
+    const { listed, answers } = await autoAccepted(t, { patches: { a: [[
+      "    if (membershipId && db.isWaveRemoteMembershipEnded(wave.id, sourceNode.nodeName, membershipId)) return 'ended';\n", '']] } },
+    { link: 'slow:8000', beforeLeave: leaveFirst });
+    assert.deepEqual(answers, [200]);
+    assert.equal(listed, true);
+  });
+
+  // Round 4: an acceptance made by hand whose answer is lost. a committed
+  // it; asking again with the same id is answered as before, so b makes
+  // the copy and bob's later leave ends the membership.
+  async function lostManualAnswer(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const r = await L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+    assert.ok(r.status < 300, JSON.stringify(r.body));
+    const inv = await L.waitFor(async () => ((await L.api('b', 'GET', '/api/wave-invitations', { as: 'bob' })).body?.invitations || [])[0], 'bob invited');
+    L.link('b', 'a').set('ambiguous');
+    const first = await L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bob' });
+    L.link('b', 'a').set('pass');
+    const listedAfterFirst = !!member()?.membership_id;
+    const second = await L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bob' });
+    const inCopy = (await L.api('b', 'GET', `/api/waves/${w.copies.b}`, { as: 'bob' })).status === 200;
+    let listedAfterLeave = null;
+    if (inCopy) {
+      const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+      assert.ok(left.status < 300, JSON.stringify(left.body));
+      await L.waitFor(() => L.link('b', 'a').inbox('wave_member_left').some(e => e.status === 200), 'his leave taken');
+      await tick(L);
+      listedAfterLeave = !!member();
+    }
+    return { first: first.status, second: second.status, listedAfterFirst, inCopy, listedAfterLeave, listedNow: !!member() };
+  }
+  test('[3B review r4] an acceptance by hand whose answer is lost can be made again, and ends by leaving', { timeout: 240000 }, async (t) => {
+    const x = await lostManualAnswer(t);
+    assert.equal(x.first, 502, JSON.stringify(x));
+    assert.equal(x.listedAfterFirst, true, 'a had committed the first acceptance');
+    assert.equal(x.second, 200, JSON.stringify(x));
+    assert.equal(x.inCopy, true, 'bob is in b\'s copy');
+    assert.equal(x.listedAfterLeave, false, 'bob is still listed on a after leaving');
+  });
+  cf('[3B review r4] counterfactual: answering only a pending invitation strands the committed one', { timeout: 240000 }, async (t) => {
+    const x = await lostManualAnswer(t, { patches: { a: [[
+      "    if (wave && wave.federationState === 'origin' && membershipId\n", "    if (false && wave && wave.federationState === 'origin' && membershipId\n"]] } });
+    assert.equal(x.second, 410, JSON.stringify(x));
+    assert.equal(x.inCopy, false);
+    assert.equal(x.listedNow, true, 'listed on a, with no copy on b to leave');
   });
 
   // Finding 4: the history a broadcast carries has the version held.

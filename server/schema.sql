@@ -1552,7 +1552,7 @@ CREATE TABLE IF NOT EXISTS federated_wave_invitations (
         inviter         TEXT NOT NULL,
         member_count    INTEGER NOT NULL DEFAULT 0,
         created_at      TEXT NOT NULL,
-        expires_at      TEXT NOT NULL,
+        expires_at      TEXT NOT NULL, membership_id TEXT,
         UNIQUE (invited_user_id, origin_node, origin_wave_id)
       );
 CREATE INDEX IF NOT EXISTS idx_federated_wave_invitations_user ON federated_wave_invitations(invited_user_id);
@@ -1838,13 +1838,6 @@ CREATE TABLE IF NOT EXISTS wave_servers_order (
         seq     INTEGER NOT NULL
       );
 
-CREATE TABLE IF NOT EXISTS federated_wave_memberships (
-        wave_id       TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
-        user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        membership_id TEXT NOT NULL,
-        PRIMARY KEY (wave_id, user_id)
-      );
-
 CREATE TABLE IF NOT EXISTS "federated_ping_tombstones" (
               wave_id     TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
               ping_id     TEXT NOT NULL,
@@ -1853,6 +1846,24 @@ CREATE TABLE IF NOT EXISTS "federated_ping_tombstones" (
               PRIMARY KEY (wave_id, ping_id, sender_node)
             );
 CREATE INDEX IF NOT EXISTS idx_federated_ping_tombstones_created ON federated_ping_tombstones(created_at);
+
+CREATE TABLE IF NOT EXISTS federated_membership_ids (
+        origin_node    TEXT NOT NULL,
+        origin_wave_id TEXT NOT NULL,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        membership_id  TEXT NOT NULL,
+        created_at     TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
+      );
+
+CREATE TABLE IF NOT EXISTS wave_remote_membership_ends (
+        wave_id       TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        node_name     TEXT NOT NULL,
+        membership_id TEXT NOT NULL,
+        ended_at      TEXT NOT NULL,
+        PRIMARY KEY (wave_id, node_name, membership_id)
+      );
+CREATE INDEX IF NOT EXISTS idx_wave_remote_membership_ends_at ON wave_remote_membership_ends(ended_at);
 
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN
