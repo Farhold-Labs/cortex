@@ -479,10 +479,11 @@ if (lab.isolate(__filename)) {
     assert.equal(listed, false);
   });
 
-  // b as a server before 3B: its acceptances name no membership, and its
-  // leaves carry none.
+  // b as a server before 3B: its acceptances name no membership and no
+  // invitation, and its leaves carry no ids.
   const OLD_COPY = { b: [
-    ['      ...(idSent ? { membershipId: idSent } : {}) });', '      });'],
+    ['      ...(idSent ? { membershipId: idSent } : {}),\n', ''],
+    ['      ...(invitationId ? { invitationId } : {}) });', '      });'],
     ['remaining, ...(membershipIds.length ? { membershipIds } : {}) });', 'remaining });'],
   ] };
   async function oldPeerLeave(t, opts = {}) {
@@ -512,7 +513,7 @@ if (lab.isolate(__filename)) {
   // him). Since round 4 the copy makes the id and keeps it before it
   // answers, so his later leave names it and ends the membership.
   const KEEP_ID_LINE = '    db.addFederatedMembershipId(originNode.nodeName, originWaveId, user.id, idSent);\n';
-  async function autoAccepted(t, opts = {}, { link = null, beforeLeave = null } = {}) {
+  async function autoAccepted(t, opts = {}, { link = null, beforeLeave = null, offList = false } = {}) {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
     const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
     const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
@@ -520,6 +521,12 @@ if (lab.isolate(__filename)) {
     const before = member()?.membership_id;
     // The two servers disagree: a no longer lists bob; b still has him.
     L.sql('a', 'DELETE FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob');
+    // Round 5: further, a has dropped b from the wave (as after removing
+    // everyone of b, whose notice b hasn't had).
+    if (offList) {
+      L.sql('a', 'DELETE FROM wave_remote_members WHERE wave_id = ? AND node_name = ?', w.id, 'b.example');
+      L.sql('a', 'DELETE FROM wave_federation WHERE wave_id = ? AND node_name = ?', w.id, 'b.example');
+    }
     // Only the answer to this invitation (the setup accepted two before).
     const allAnswers = () => L.link('b', 'a').log.filter(e => e.path === '/api/federation/wave-invitations/answer');
     const earlier = allAnswers().length;
@@ -544,7 +551,8 @@ if (lab.isolate(__filename)) {
     // Every answer on its way has arrived.
     await L.waitFor(() => answers().length && answers().every(e => e.status !== null), 'the answers settled', 20000);
     await tick(L);
-    return { L, w, now, keptIt, answers: answers().map(e => e.status), listed: !!member(), keptAfter: kept() };
+    return { L, w, now, keptIt, answers: answers().map(e => e.status), listed: !!member(), keptAfter: kept(),
+      bInWave: L.sql('a', 'SELECT 1 FROM wave_federation WHERE wave_id = ? AND node_name = ?', w.id, 'b.example').length > 0 };
   }
   test('[3B review r3] a membership accepted on its own by the copy ends when the person leaves', { timeout: 240000 }, async (t) => {
     const { keptIt, listed, keptAfter } = await autoAccepted(t);
@@ -590,6 +598,76 @@ if (lab.isolate(__filename)) {
     { link: 'slow:8000', beforeLeave: leaveFirst });
     assert.deepEqual(answers, [200]);
     assert.equal(listed, true);
+  });
+
+  // Round 5: the same, from a server a has already dropped from the wave.
+  // Its leave still ends the acceptance it overtook.
+  test('[3B review r5] a leave from a server off the wave\'s list still ends the acceptance it overtook', { timeout: 240000 }, async (t) => {
+    const { listed, answers, bInWave } = await autoAccepted(t, {}, { link: 'slow:8000', beforeLeave: leaveFirst, offList: true });
+    assert.deepEqual(answers, [404], 'the late acceptance was answered as used up');
+    assert.equal(listed, false, 'the late acceptance listed bob again after his leave');
+    assert.equal(bInWave, false, 'b was put back in the wave');
+  });
+  cf('[3B review r5] counterfactual: refusing that leave outright lets the acceptance bring him back', { timeout: 240000 }, async (t) => {
+    const { listed, answers, bInWave } = await autoAccepted(t, { patches: { a: [[
+      'if (leftIds.length && db.findRemoteWaveInvitation(ours.id, sourceNode.nodeName, handle)) {', 'if (false) {']] } },
+    { link: 'slow:8000', beforeLeave: leaveFirst, offList: true });
+    assert.deepEqual(answers, [200]);
+    assert.equal(listed, true);
+    assert.equal(bInWave, true);
+  });
+
+  // Round 5: an acceptance answers only the invitation it was for. bob
+  // accepts; while his answer is on its way alice withdraws that invitation
+  // and asks him again. The late answer must not use up the new one.
+  async function replacedInvitation(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const pending = () => L.sql('a', 'SELECT id FROM remote_wave_invitations WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0]?.id || null;
+    const asked = () => L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+    const bobsInvitation = async () => ((await L.api('b', 'GET', '/api/wave-invitations', { as: 'bob' })).body?.invitations || [])[0];
+    assert.ok((await asked()).status < 300);
+    const inv = await L.waitFor(bobsInvitation, 'bob invited');
+    const first = pending();
+    const allAnswers = () => L.link('b', 'a').log.filter(e => e.path === '/api/federation/wave-invitations/answer');
+    const earlier = allAnswers().length;
+    L.link('b', 'a').set('slow:8000');
+    const accepting = L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bob' });
+    await L.waitFor(() => allAnswers().length > earlier, 'bob\'s answer on its way');
+    L.link('b', 'a').set('pass');
+    const w1 = await L.api('a', 'DELETE', `/api/wave-invitations/${first}`, { as: 'alice' });
+    assert.equal(w1.status, 200, JSON.stringify(w1.body));
+    assert.ok((await asked()).status < 300);
+    const second = pending();
+    assert.ok(second && second !== first, `a new invitation: ${first} ${second}`);
+    await L.waitFor(() => L.sql('b', 'SELECT 1 FROM federated_wave_invitations WHERE origin_invitation_id = ?', second).length, 'b holding the new invitation');
+    const late = await accepting;
+    await tick(L);
+    const out = { late: late.status, listed: !!member(), stillPending: pending() === second };
+    // The new invitation is bob's to answer, and accepting it works.
+    if (out.stillPending) {
+      const again = await bobsInvitation();
+      const acc = await L.api('b', 'POST', `/api/wave-invitations/${again.id}/accept`, { as: 'bob' });
+      out.newAccepted = acc.status;
+      out.listedAfter = !!member();
+    }
+    return out;
+  }
+  test('[3B review r5] a late acceptance does not answer the invitation that replaced it', { timeout: 240000 }, async (t) => {
+    const x = await replacedInvitation(t);
+    assert.equal(x.late, 410, JSON.stringify(x));
+    assert.equal(x.listed, false, 'bob listed by an answer to the withdrawn invitation');
+    assert.equal(x.stillPending, true, 'the new invitation was used up');
+    assert.equal(x.newAccepted, 200, JSON.stringify(x));
+    assert.equal(x.listedAfter, true);
+  });
+  cf('[3B review r5] counterfactual: matched by person alone, the late answer takes the new invitation', { timeout: 240000 }, async (t) => {
+    const x = await replacedInvitation(t, { patches: { a: [[
+      'if (!invitationId) return db.findRemoteWaveInvitation(', 'if (true) return db.findRemoteWaveInvitation(']] } });
+    assert.equal(x.late, 200, JSON.stringify(x));
+    assert.equal(x.listed, true);
+    assert.equal(x.stillPending, false);
   });
 
   // Round 4: an acceptance made by hand whose answer is lost. a committed

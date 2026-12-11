@@ -88,6 +88,9 @@ function isolate(file) {
       file,
     ];
     const child = spawn(bwrap, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    // Timed out or cancelled out here: stop the run inside too. Without this
+    // a hung run inside outlived its 30 minutes by hours.
+    t.signal?.addEventListener('abort', () => child.kill('SIGKILL'), { once: true });
     let out = '';
     child.stdout.on('data', b => { out += b; });
     child.stderr.on('data', b => { out += b; });
@@ -272,6 +275,18 @@ async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extr
   const keys = Object.fromEntries(nodes.map(n => [n, rsa()]));
 
   for (const a of nodes) for (const b of nodes) if (a !== b) lab.links[`${a}->${b}`] = await makeLink(a, b);
+  // The links listen from here on. If setting up fails before the teardown
+  // below is registered (a patch that doesn't match, a node that won't
+  // build), they must still close: an open listener kept the run alive
+  // until the outer timeout, and then the inner run outlived it.
+  let linksClosed = false;
+  let tornDownLater = false;
+  const closeLinks = () => {
+    if (linksClosed) return;
+    linksClosed = true;
+    for (const l of Object.values(lab.links)) { l.srv.closeAllConnections?.(); l.srv.close(); }
+  };
+  t.after(() => { if (!tornDownLater) closeLinks(); });
 
   for (const name of nodes) {
     const dir = path.join(temp, name);
@@ -467,11 +482,12 @@ async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extr
   lab.sleep = sleep;
   lab.output = (name) => lab.nodes[name].output;
 
+  tornDownLater = true;
   t.after(async () => {
     for (const name of Object.keys(lab.nodes)) { try { await lab.kill(name); } catch { /* already gone */ } }
     // Close the links first: an open listener keeps the run alive until its
     // 30-minute timeout, so nothing below may stop them closing.
-    for (const l of Object.values(lab.links)) { l.srv.closeAllConnections?.(); l.srv.close(); }
+    closeLinks();
     if (process.env.CORTEX_LAB_LOGDIR) {
       const tag = t.name.replace(/[^a-z0-9]+/gi, '-').slice(0, 80);
       // A node that never started has no output (allOutput is undefined).

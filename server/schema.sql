@@ -1552,7 +1552,7 @@ CREATE TABLE IF NOT EXISTS federated_wave_invitations (
         inviter         TEXT NOT NULL,
         member_count    INTEGER NOT NULL DEFAULT 0,
         created_at      TEXT NOT NULL,
-        expires_at      TEXT NOT NULL, membership_id TEXT,
+        expires_at      TEXT NOT NULL, membership_id TEXT, origin_invitation_id TEXT,
         UNIQUE (invited_user_id, origin_node, origin_wave_id)
       );
 CREATE INDEX IF NOT EXISTS idx_federated_wave_invitations_user ON federated_wave_invitations(invited_user_id);

@@ -4395,6 +4395,11 @@ export class DatabaseSQLite {
       if (icols.length && !icols.includes('membership_id')) {
         this.db.exec('ALTER TABLE federated_wave_invitations ADD COLUMN membership_id TEXT');
       }
+      // Review 3B round 5: the wave's server's id for the invitation, so an
+      // answer or a withdrawal is about that one invitation, not a later one.
+      if (icols.length && !icols.includes('origin_invitation_id')) {
+        this.db.exec('ALTER TABLE federated_wave_invitations ADD COLUMN origin_invitation_id TEXT');
+      }
       // Review 3B: tables from an earlier 3B build (never released) take the
       // same shape as a fresh install.
       const xcols = this.db.prepare('PRAGMA table_info(wave_remote_member_removals)').all().map(c => c.name);
@@ -18307,7 +18312,7 @@ export class DatabaseSQLite {
     return this.db.prepare('DELETE FROM remote_wave_invitations WHERE id = ?').run(id).changes > 0;
   }
 
-  createFederatedWaveInvitation({ invitedUserId, originNode, originWaveId, waveTitle, inviter, memberCount = 0, ttlDays = 30 }) {
+  createFederatedWaveInvitation({ invitedUserId, originNode, originWaveId, waveTitle, inviter, memberCount = 0, ttlDays = 30, originInvitationId = null }) {
     this._dropExpiredFederatedInvitations();
     const now = new Date();
     const row = {
@@ -18318,11 +18323,20 @@ export class DatabaseSQLite {
     };
     const result = this.db.prepare(`
       INSERT OR IGNORE INTO federated_wave_invitations
-        (id, invited_user_id, origin_node, origin_wave_id, wave_title, inviter, member_count, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, invited_user_id, origin_node, origin_wave_id, wave_title, inviter, member_count, created_at, expires_at, origin_invitation_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(row.id, row.invited_user_id, row.origin_node, row.origin_wave_id, row.wave_title, row.inviter,
-      row.member_count, row.created_at, row.expires_at);
-    return result.changes > 0 ? row : null;
+      row.member_count, row.created_at, row.expires_at, originInvitationId);
+    // Review 3B round 5: asked already, but by a new invitation there (the
+    // first withdrawn or expired, and its notice not here yet). The question
+    // stands, now about the new one, with a new membership id when accepted.
+    if (result.changes === 0 && originInvitationId) {
+      this.db.prepare(`UPDATE federated_wave_invitations SET origin_invitation_id = ?, membership_id = NULL
+                        WHERE invited_user_id = ? AND origin_node = ? AND origin_wave_id = ?
+                          AND (origin_invitation_id IS NULL OR origin_invitation_id <> ?)`)
+        .run(originInvitationId, invitedUserId, originNode, originWaveId, originInvitationId);
+    }
+    return result.changes > 0 ? { ...row, origin_invitation_id: originInvitationId } : null;
   }
 
   getFederatedWaveInvitation(id) {
@@ -18453,8 +18467,17 @@ export class DatabaseSQLite {
     return this.db.prepare('SELECT membership_id FROM federated_wave_invitations WHERE id = ?').get(invitationId)?.membership_id || null;
   }
 
-  /** The origin withdrew it: drop the question it put to this person. */
-  deleteFederatedWaveInvitationFrom(originNode, originWaveId, userId) {
+  /**
+   * The origin withdrew it: drop the question it put to this person. A
+   * withdrawal naming an invitation drops only that one (review 3B round 5):
+   * a late one must not drop the invitation that replaced it.
+   */
+  deleteFederatedWaveInvitationFrom(originNode, originWaveId, userId, originInvitationId = null) {
+    if (originInvitationId) {
+      return this.db.prepare(`DELETE FROM federated_wave_invitations WHERE origin_node = ? AND origin_wave_id = ? AND invited_user_id = ?
+                                AND (origin_invitation_id IS NULL OR origin_invitation_id = ?)`)
+        .run(originNode, originWaveId, userId, originInvitationId).changes > 0;
+    }
     return this.db.prepare('DELETE FROM federated_wave_invitations WHERE origin_node = ? AND origin_wave_id = ? AND invited_user_id = ?')
       .run(originNode, originWaveId, userId).changes > 0;
   }
