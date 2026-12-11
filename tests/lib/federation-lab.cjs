@@ -165,6 +165,16 @@ const HOOKS = `
       return orig(...a);
     };
   }
+  // Diagnostics only: why a request to another server failed at the
+  // connection ("fetch failed" says nothing more).
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (...a) => {
+    try { return await realFetch(...a); } catch (e) {
+      const c = e && e.cause;
+      console.error('lab fetch error: ' + String(a[0]).replace(/^https?:\/\/[^/]+/, '') + ': ' + (e && e.name) + ' ' + (c ? (c.code || '') + ' ' + (c.message || '') : (e && e.message)));
+      throw e;
+    }
+  };
 })();
 `;
 
