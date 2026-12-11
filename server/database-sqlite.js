@@ -40,6 +40,19 @@ function listOrderKey() {
  * until it does, every read shows it as already gone, so nobody can catch the
  * content in the gap between the expiry and the sweep.
  */
+/**
+ * Batch 3B: is `incoming` newer text than `held` (a remote_pings row)? By
+ * version when both say one, else by edit time. The same is not newer: it
+ * was applied already. A ping that was never edited is newer than nothing
+ * held only, so a repeat of it changes nothing.
+ */
+function remotePingIsNewer(held, incoming) {
+  if (Number.isInteger(held.version) && Number.isInteger(incoming.version)) return incoming.version > held.version;
+  const at = typeof incoming.editedAt === 'string' ? incoming.editedAt : null;
+  if (!at) return false;
+  return !held.editedAt || at > held.editedAt;
+}
+
 function normaliseExpiry(value) {
   if (!value) return null;
   const t = Date.parse(value);
@@ -4300,6 +4313,47 @@ export class DatabaseSQLite {
       }
       if (qcols.length && !qcols.includes('finished_at')) {
         this.db.exec('ALTER TABLE federation_queue ADD COLUMN finished_at TEXT');
+      }
+    }
+
+    // 2026-12 (Batch 3B): state consistency between servers.
+    // - federated_ping_tombstones: a delete that arrived before its ping. The
+    //   ping, whenever and however it comes, is stored deleted. Kept 30 days,
+    //   longer than any sender retries (7 days).
+    // - remote_pings.version: the version of the text held, so an older edit
+    //   (or an older copy of the ping) arriving late doesn't replace a newer
+    //   one. NULL for rows from before, and from servers that don't say.
+    // - wave_remote_member_removals: on a wave's server, people elsewhere who
+    //   were removed or left. A post in their name doesn't put them back;
+    //   only accepting a new invitation does.
+    // - wave_servers_order: the number of the last list of a wave's servers,
+    //   sent (on its server) or applied (on a copy), so a late older list
+    //   doesn't replace a newer one.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS federated_ping_tombstones (
+        wave_id     TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        ping_id     TEXT NOT NULL,
+        sender_node TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        PRIMARY KEY (wave_id, ping_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_federated_ping_tombstones_created ON federated_ping_tombstones(created_at);
+      CREATE TABLE IF NOT EXISTS wave_remote_member_removals (
+        wave_id    TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        node_name  TEXT NOT NULL,
+        handle     TEXT NOT NULL,
+        removed_at TEXT NOT NULL,
+        PRIMARY KEY (wave_id, node_name, handle)
+      );
+      CREATE TABLE IF NOT EXISTS wave_servers_order (
+        wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
+        seq     INTEGER NOT NULL
+      );
+    `);
+    {
+      const rcols = this.db.prepare('PRAGMA table_info(remote_pings)').all().map(c => c.name);
+      if (rcols.length && !rcols.includes('version')) {
+        this.db.exec('ALTER TABLE remote_pings ADD COLUMN version INTEGER');
       }
     }
 
@@ -11346,6 +11400,7 @@ export class DatabaseSQLite {
       nonce: row.nonce || null,
       keyVersion: row.key_version || null,
       format: row.format || 1,
+      version: row.version ?? null,
       isRemote: true
     };
   }
@@ -11395,7 +11450,7 @@ export class DatabaseSQLite {
     const params = [waveId, now];
     let sql = `
       SELECT d.id, d.parent_id, d.author_id, d.content, d.created_at, d.edited_at, d.reactions, d.bot_id, d.expires_at,
-             d.encrypted, d.nonce, d.key_version, d.format,
+             d.encrypted, d.nonce, d.key_version, d.format, d.version,
              u.display_name AS user_display_name, u.avatar AS user_avatar, u.avatar_url AS user_avatar_url, u.handle AS user_handle,
              b.name AS bot_name, NULL AS author_node
       FROM pings d
@@ -11411,7 +11466,7 @@ export class DatabaseSQLite {
       sql += `
       UNION ALL
       SELECT r.id, r.parent_id, r.author_id, r.content, r.created_at, r.edited_at, r.reactions, NULL, r.expires_at,
-             r.encrypted, r.nonce, r.key_version, r.format,
+             r.encrypted, r.nonce, r.key_version, r.format, r.version,
              ru.display_name, ru.avatar, ru.avatar_url, ru.handle,
              NULL, r.author_node
       FROM remote_pings r
@@ -11441,6 +11496,8 @@ export class DatabaseSQLite {
         nonce: d.nonce || null,
         keyVersion: d.key_version || null,
         format: d.format || 1,
+        // Batch 3B. NULL for a traveller's ping held from before.
+        ...(Number.isInteger(d.version) ? { version: d.version } : {}),
         author: {
           id: d.author_id,
           handle: isBot ? String(d.bot_name || 'bot').toLowerCase().replace(/\s+/g, '-') : d.user_handle,
@@ -11468,17 +11525,30 @@ export class DatabaseSQLite {
    * A caller that needs to know whether its write landed gets `applied` back.
    */
   cacheRemotePing({ id, waveId, originWaveId, originNode, authorId, authorNode, parentId, content, createdAt, editedAt, reactions, expiresAt,
-    encrypted = false, nonce = null, keyVersion = null, format = 1 }) {
+    encrypted = false, nonce = null, keyVersion = null, format = 1, version = null }) {
     const now = new Date().toISOString();
+    const ver = Number.isInteger(version) && version > 0 && version < 1e9 ? version : null;
+    // Batch 3B: versions decide. Held text is replaced only by newer text:
+    // an edit retried after a later one, or the ping itself offered again (a
+    // retry, a history pull, a broadcast's history), changes nothing. Until
+    // 3B whatever arrived last won.
+    const held = this.getRemotePing(id);
+    // A ping held as deleted stays deleted.
+    if (held && held.waveId === waveId && held.originNode === originNode
+        && (held.deleted || !remotePingIsNewer(held, { version: ver, editedAt }))) {
+      return Object.assign(held, { applied: true, stale: true });
+    }
     // v2.122.0 — the expiry travels with the ping. One already past is stored
     // as gone, so a late delivery or a backfill cannot bring it back.
+    // Batch 3B: so is one whose delete arrived first (a tombstone), whatever
+    // path brings it.
     const expiry = normaliseExpiry(expiresAt);
-    const gone = expiry && expiry <= now;
+    const gone = (expiry && expiry <= now) || (!held && this.hasPingTombstone(waveId, id));
 
     const result = this.db.prepare(`
       INSERT INTO remote_pings (id, wave_id, origin_wave_id, origin_node, author_id, author_node, parent_id, content, created_at, edited_at, reactions, cached_at, updated_at, expires_at, deleted,
-        encrypted, nonce, key_version, format)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        encrypted, nonce, key_version, format, version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (id) DO UPDATE SET
         content = excluded.content,
         edited_at = excluded.edited_at,
@@ -11487,12 +11557,13 @@ export class DatabaseSQLite {
         encrypted = excluded.encrypted,
         nonce = excluded.nonce,
         key_version = excluded.key_version,
-        format = excluded.format
+        format = excluded.format,
+        version = COALESCE(excluded.version, remote_pings.version)
       WHERE remote_pings.wave_id = excluded.wave_id
         AND remote_pings.origin_node = excluded.origin_node
         AND remote_pings.deleted = 0
     `).run(id, waveId, originWaveId, originNode, authorId, authorNode, parentId || null, gone ? '' : content, createdAt, editedAt || null, gone ? '{}' : JSON.stringify(reactions || {}), now, now, expiry, gone ? 1 : 0,
-      encrypted ? 1 : 0, encrypted ? nonce : null, encrypted ? keyVersion : null, encrypted && format === 2 ? 2 : 1);
+      encrypted ? 1 : 0, encrypted ? nonce : null, encrypted ? keyVersion : null, encrypted && format === 2 ? 2 : 1, ver);
 
     const cached = this.getRemotePing(id);
     const applied = result.changes > 0;
@@ -11524,6 +11595,24 @@ export class DatabaseSQLite {
     return result.changes > 0;
   }
   markRemoteDropletDeleted(id, waveId = null) { return this.markRemotePingDeleted(id, waveId); }
+
+  // ---- Batch 3B: a delete that arrived before its ping ----
+
+  /** Record that `pingId` in `waveId` was deleted before it arrived here. The caller has authorized `senderNode`. */
+  addPingTombstone(waveId, pingId, senderNode) {
+    this.db.prepare('INSERT OR IGNORE INTO federated_ping_tombstones (wave_id, ping_id, sender_node, created_at) VALUES (?, ?, ?, ?)')
+      .run(waveId, String(pingId).slice(0, 300), senderNode, new Date().toISOString());
+  }
+
+  hasPingTombstone(waveId, pingId) {
+    return !!this.db.prepare('SELECT 1 FROM federated_ping_tombstones WHERE wave_id = ? AND ping_id = ?').get(waveId, pingId);
+  }
+
+  /** Longer than any sender retries (7 days), as the inbox receipts. */
+  cleanupPingTombstones(daysOld = 30) {
+    const cutoff = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1000).toISOString();
+    return this.db.prepare('DELETE FROM federated_ping_tombstones WHERE created_at < ?').run(cutoff).changes;
+  }
 
   // ============ Federation - Message Queue Methods ============
 
@@ -14067,6 +14156,30 @@ export class DatabaseSQLite {
       const add = this.db.prepare('INSERT OR IGNORE INTO federated_wave_servers (wave_id, node_name) VALUES (?, ?)');
       for (const n of nodeNames) add.run(waveId, n);
     })();
+  }
+
+  // ---- Batch 3B: lists of a wave's servers, in order ----
+
+  /** On a wave's server: the number of the next list of its servers. */
+  nextWaveServersSeq(waveId) {
+    return this.db.prepare(`
+      INSERT INTO wave_servers_order (wave_id, seq) VALUES (?, 1)
+      ON CONFLICT (wave_id) DO UPDATE SET seq = seq + 1
+      RETURNING seq
+    `).get(waveId).seq;
+  }
+
+  /**
+   * On a copy: may a list numbered `seq` replace the one held, and if so,
+   * remember it. A list without a number (a server before 3B) applies only
+   * while no numbered list has been.
+   */
+  takeWaveServersSeq(waveId, seq) {
+    const held = this.db.prepare('SELECT seq FROM wave_servers_order WHERE wave_id = ?').get(waveId);
+    if (!Number.isInteger(seq) || seq < 1) return !held;
+    if (held && seq <= held.seq) return false;
+    this.db.prepare('INSERT INTO wave_servers_order (wave_id, seq) VALUES (?, ?) ON CONFLICT (wave_id) DO UPDATE SET seq = excluded.seq').run(waveId, seq);
+    return true;
   }
 
   markFederatedHistoryPulled(waveId) {
@@ -18157,6 +18270,26 @@ export class DatabaseSQLite {
   removeWaveRemoteMember(waveId, nodeName, handle) {
     return this.db.prepare('DELETE FROM wave_remote_members WHERE wave_id = ? AND node_name = ? AND handle = ?')
       .run(waveId, nodeName, String(handle).toLowerCase()).changes > 0;
+  }
+
+  // ---- Batch 3B: removed stays removed ----
+
+  /** Someone elsewhere was removed from, or left, a wave here. */
+  recordWaveRemoteMemberRemoval(waveId, nodeName, handle) {
+    this.db.prepare(`INSERT INTO wave_remote_member_removals (wave_id, node_name, handle, removed_at) VALUES (?, ?, ?, ?)
+                     ON CONFLICT (wave_id, node_name, handle) DO UPDATE SET removed_at = excluded.removed_at`)
+      .run(waveId, nodeName, String(handle).toLowerCase(), new Date().toISOString());
+  }
+
+  isWaveRemoteMemberRemoved(waveId, nodeName, handle) {
+    return !!this.db.prepare('SELECT 1 FROM wave_remote_member_removals WHERE wave_id = ? AND node_name = ? AND handle = ?')
+      .get(waveId, nodeName, String(handle).toLowerCase());
+  }
+
+  /** Only an accepted invitation brings them back. */
+  clearWaveRemoteMemberRemoval(waveId, nodeName, handle) {
+    this.db.prepare('DELETE FROM wave_remote_member_removals WHERE wave_id = ? AND node_name = ? AND handle = ?')
+      .run(waveId, nodeName, String(handle).toLowerCase());
   }
 
   /** The origin withdrew it: drop the question it put to this person. */

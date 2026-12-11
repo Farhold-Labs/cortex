@@ -20369,7 +20369,7 @@ function parseFederatedIdentifier(identifier) {
 // Not async: the outbox rows are written before it returns, so a caller inside
 // commitWithOutbox commits them with its action. The promise settles once each
 // has had its first try.
-function sendPingToFederatedNodes(waveId, messageType, payload) {
+function sendPingToFederatedNodes(waveId, messageType, payload, { except = null } = {}) {
   if (!FEDERATION_ENABLED) return Promise.resolve();
 
   // Get all federated nodes for this wave
@@ -20382,6 +20382,7 @@ function sendPingToFederatedNodes(waveId, messageType, payload) {
   // ally's wait for it to be restored; until 2026-12 they were skipped.
   const sends = [];
   for (const fed of federationNodes) {
+    if (except && fed.nodeName === except) continue; // a relay never goes back to the server it came from
     const node = db.getFederationNodeByName(fed.nodeName);
     if (!federationMayQueue(node)) {
       console.warn(`⚠️ Skipping ${messageType} to ${fed.nodeName}: not an ally that can be sent to`);
@@ -20391,6 +20392,64 @@ function sendPingToFederatedNodes(waveId, messageType, payload) {
   }
   return Promise.all(sends).then(() => undefined);
 }
+
+// ---- Batch 3B: edits and deletes of pings in shared waves ----
+//
+// Until 3B an edit or delete went only from a wave's own server to its copies.
+// One made on a copy (by someone there, of their own ping) stayed there: the
+// wave's server and every other copy kept the old text, or the deleted ping.
+// Now the copy's server sends it to the wave's server, which checks it is
+// about one of that server's own people's pings and relays it to the rest.
+
+/**
+ * Where an edit or delete from `sourceNode` about wave `originWaveId` lands:
+ * our copy of its wave, or our own wave it is in. Null if neither.
+ */
+function federatedPingTarget(sourceNode, originWaveId) {
+  if (typeof originWaveId !== 'string' || !originWaveId) return null;
+  const copy = db.getWaveByOrigin(sourceNode.nodeName, originWaveId);
+  if (copy) return { wave: copy, atOrigin: false };
+  const ours = db.getWave(originWaveId);
+  if (ours && ours.federationState === 'origin'
+      && db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) {
+    return { wave: ours, atOrigin: true };
+  }
+  return null;
+}
+
+/**
+ * On our own wave: why `sourceNode` may not change this ping we hold of
+ * someone elsewhere, or null. A server speaks only for its own people, and
+ * someone removed from the wave can no longer edit there (judged now, R4.2);
+ * they, or their server, may still delete what they wrote.
+ */
+function travellerPingRefusal(wave, ping, sourceNode, { editing }) {
+  if (ping.authorNode !== sourceNode.nodeName) return 'not a ping of the sender\'s people';
+  if (editing) {
+    const who = db.getRemoteUser(ping.authorId);
+    if (who && who.nodeName === sourceNode.nodeName && db.isWaveRemoteMemberRemoved(wave.id, sourceNode.nodeName, who.handle)) {
+      return 'author is no longer in this wave';
+    }
+  }
+  return null;
+}
+
+/** On a copy: tell the wave's server that someone here changed their own ping. Inside the caller's transaction. */
+function tellOriginAboutPing(copy, messageType, payload) {
+  if (!FEDERATION_ENABLED || copy?.federationState !== 'participant' || !copy.originNode || !copy.originWaveId) return;
+  const node = db.getFederationNodeByName(copy.originNode);
+  if (!federationMayQueue(node)) return;
+  const envelope = createFederationEnvelope(`${messageType}-${payload.pingId}-${uuidv4()}`, messageType,
+    { ...payload, originWaveId: copy.originWaveId });
+  sendFederation(node.nodeName, messageType, envelope);
+}
+
+/**
+ * Thrown inside an inbox message's transaction when it needs something that
+ * hasn't arrived yet (an edit of a ping not here). Rolled back and answered
+ * 409 NOT_YET: every sender retries it later, and nothing is marked done.
+ */
+class FederationNotYet extends Error {}
 
 // Rate limiter for federation inbox (higher limits for server-to-server)
 const federationInboxLimiter = rateLimit({
@@ -21505,6 +21564,7 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
           editedAt: d.editedAt,
           reactions: d.reactions,
           expiresAt: d.expiresAt,
+          version: d.version,
           ...encryptionFields(d),
         });
         cached++;
@@ -22009,7 +22069,13 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         if (!ours || ours.federationState !== 'origin') { reject('not a wave of ours'); break; }
         if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) { reject('sender is not in this wave'); break; }
         const wasListed = db.removeWaveRemoteMember(ours.id, sourceNode.nodeName, handle);
-        if (remaining === 0) { db.removeWaveFederationNode(ours.id, sourceNode.nodeName); announceWaveServers(ours.id); }
+        // Batch 3B: they left; a post in their name doesn't put them back.
+        if (!/[@\s]/.test(handle) && handle.length <= 64) db.recordWaveRemoteMemberRemoval(ours.id, sourceNode.nodeName, handle);
+        // Batch 3B: "nobody is left there" is as of when it was sent. A report
+        // that arrives late, after someone else there accepted, must not drop
+        // their server: it is dropped only if nobody of it is listed here now.
+        const stillThere = db.listWaveRemoteMembers(ours.id).some(m => m.node_name === sourceNode.nodeName);
+        if (remaining === 0 && !stillThere) { db.removeWaveFederationNode(ours.id, sourceNode.nodeName); announceWaveServers(ours.id); }
         // v2.153.0: they held the key; it is renewed without them. Only if they
         // were still listed: when the owner removed them here, their server's
         // report that they left arrives after, and must not renew it again.
@@ -22168,6 +22234,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
                 editedAt: d.editedAt,
                 reactions,
                 expiresAt: d.expiresAt,
+                version: d.version,
               });
               cachedCount++;
             }
@@ -22267,6 +22334,17 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           break;
         }
 
+        // Batch 3B: someone removed from the wave, or who left it, is not
+        // put back by a post in their name: one queued before the removal
+        // and delivered after it, or one their server sends anyway. It is
+        // judged as things are now (R4.2); only a new invitation, accepted,
+        // brings them back.
+        if (isOriginServer && typeof author?.handle === 'string' && db.isWaveRemoteMemberRemoved(localWave.id, sourceNode.nodeName, author.handle)) {
+          console.warn(`[federation] ${sourceNode.nodeName} sent a ping by someone no longer in wave ${localWave.id} — refused`);
+          reject('author is no longer in this wave');
+          break;
+        }
+
         // v2.138.0: someone posting from a server in the wave is one of its
         // people there. This is how travellers who joined before v2.137.0
         // (when nobody recorded them) come to be listed.
@@ -22319,6 +22397,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           reactions: fedPing.reactions,
           // v2.122.0 — this node erases its copy at the same time.
           expiresAt: fedPing.expiresAt,
+          version: fedPing.version,
           ...encryptionFields(fedPing),
         });
 
@@ -22328,8 +22407,12 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           break;
         }
 
+        // Batch 3B: a ping held already, or stored deleted because its delete
+        // came first, is not news: it is neither shown nor relayed.
+        const isNews = !priorPing && !cachedPing.deleted;
+
         // Broadcast to local WebSocket clients on this wave
-        if (!priorPing) {
+        if (isNews) {
           broadcastToWave(localWave.id, {
             type: 'new_ping',
             ping: {
@@ -22346,7 +22429,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         console.log(`✅ Cached remote ping ${fedPing.id} in wave ${localWave.id} (origin=${isOriginServer})`);
 
         // If this is the origin server, relay the ping to other participant nodes
-        if (isOriginServer && !priorPing && chargeFederationRelay(localWave.id)) {
+        if (isOriginServer && isNews && chargeFederationRelay(localWave.id)) {
           const federationNodes = db.getWaveFederationNodes(localWave.id);
           for (const fed of federationNodes) {
             // Don't send back to the node that sent it
@@ -22371,26 +22454,30 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
 
       case 'droplet_edited':
       case 'ping_edited': {
-        // Handle ping edit from origin server
+        // An edit of a ping in a shared wave. Two directions (Batch 3B):
+        //  - from the wave's own server, to a copy here: any ping in the copy
+        //    (the wave's server relays its people's and travellers' edits);
+        //  - from a server in a wave of ours, here: only a ping of one of that
+        //    server's own people, which we then relay to the other servers.
         // payload: { pingId/dropletId, originWaveId, content, editedAt, version }
         console.log(`📨 Received ${type} from ${sourceNode.nodeName}`);
 
         const editPingId = payload.pingId || payload.dropletId;
         const { originWaveId: editOriginWaveId, content, editedAt, version } = payload;
         const editEncryption = encryptionFields(payload);
-        if (!editPingId || !editOriginWaveId) {
+        if (!editPingId || !editOriginWaveId || typeof content !== 'string') {
           console.error(`Invalid ${type} payload`);
           reject('malformed payload');
           break;
         }
 
-        // Find the local participant wave
-        const editLocalWave = db.getWaveByOrigin(sourceNode.nodeName, editOriginWaveId);
-        if (!editLocalWave) {
+        const target = federatedPingTarget(sourceNode, editOriginWaveId);
+        if (!target) {
           console.error(`${type}: No local wave found for origin ${editOriginWaveId}`);
           reject('no copy of that wave here');
           break;
         }
+        const { wave: editLocalWave, atOrigin: editAtOrigin } = target;
 
         // Check if we have this ping cached, IN THE WAVE THIS SENDER NAMED
         // (CORTEX-COMM-007). The outer check proved the sender owns some wave
@@ -22404,47 +22491,71 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           reject('ping belongs to another wave');
           break;
         }
-        const plainEdit = existingPing && federatedCiphertextRefusal(editLocalWave.id, { ...payload, content });
+        // On our own wave a server speaks only for its own people (as for new
+        // pings, CORTEX-COMM-006), and only while they are in the wave.
+        if (editAtOrigin && db.getPing(editPingId)) { reject('not a ping of the sender\'s people'); break; }
+        if (editAtOrigin && existingPing) {
+          const why = travellerPingRefusal(editLocalWave, existingPing, sourceNode, { editing: true });
+          if (why) { console.warn(`[federation] ${sourceNode.nodeName} edit of ${editPingId} refused: ${why}`); reject(why); break; }
+        }
+        if (!existingPing) {
+          // Batch 3B (G9): deleted before it arrived: nothing to edit, ever.
+          if (db.hasPingTombstone(editLocalWave.id, editPingId)) break;
+          // Not here yet: not acknowledged, so the sender tries again later,
+          // when the ping has had time to come. Until 3B it was dropped and
+          // marked processed, and the edit was lost.
+          throw new FederationNotYet('the ping is not here yet');
+        }
+        const plainEdit = federatedCiphertextRefusal(editLocalWave.id, { ...payload, content });
         if (plainEdit) {
           console.warn(`[federation] ${sourceNode.nodeName} sent an edit of ${editPingId} into encrypted wave ${editLocalWave.id}: ${plainEdit} — dropped`);
           reject('plain text into an encrypted wave');
           break;
         }
-        if (existingPing) {
-          // Update via cacheRemotePing (upsert)
-          db.cacheRemotePing({
-            id: editPingId,
-            waveId: editLocalWave.id,
-            originWaveId: editOriginWaveId,
-            // Provenance does not change on an edit. Overwriting it with the
-            // sender's name made every legitimate edit of a relayed ping look
-            // like a change of origin to the guard in cacheRemotePing.
-            originNode: existingPing.originNode || sourceNode.nodeName,
-            authorId: existingPing.authorId,
-            authorNode: existingPing.authorNode,
-            parentId: existingPing.parentId,
-            content,
-            createdAt: existingPing.createdAt,
-            editedAt,
-            reactions: existingPing.reactions,
-            expiresAt: existingPing.expiresAt,
-            ...editEncryption,
-          });
+        // Update via cacheRemotePing (upsert). It applies newer text only
+        // (Batch 3B): an older edit arriving late changes nothing.
+        const edited = db.cacheRemotePing({
+          id: editPingId,
+          waveId: editLocalWave.id,
+          originWaveId: existingPing.originWaveId,
+          // Provenance does not change on an edit. Overwriting it with the
+          // sender's name made every legitimate edit of a relayed ping look
+          // like a change of origin to the guard in cacheRemotePing.
+          originNode: existingPing.originNode || sourceNode.nodeName,
+          authorId: existingPing.authorId,
+          authorNode: existingPing.authorNode,
+          parentId: existingPing.parentId,
+          content,
+          createdAt: existingPing.createdAt,
+          editedAt,
+          reactions: existingPing.reactions,
+          expiresAt: existingPing.expiresAt,
+          version,
+          ...editEncryption,
+        });
+        if (edited.applied === false) { reject('ping belongs to another wave'); break; }
+        if (edited.stale) { console.log(`ℹ️ ${type} for ${editPingId} is not newer than what is held — no change`); break; }
 
-          // Broadcast to local clients
-          broadcastToWave(editLocalWave.id, {
-            type: 'ping_edited',
-            pingId: editPingId,
-            waveId: editLocalWave.id,
-            content,
-            editedAt,
-            version,
-            ...editEncryption,
-            isRemote: true,
-          });
+        // Broadcast to local clients
+        broadcastToWave(editLocalWave.id, {
+          type: 'ping_edited',
+          pingId: editPingId,
+          waveId: editLocalWave.id,
+          content,
+          editedAt,
+          version,
+          ...editEncryption,
+          isRemote: true,
+        });
 
-          console.log(`✅ Updated remote ping ${editPingId}`);
+        // Our wave: the other servers in it are told, in this transaction.
+        if (editAtOrigin) {
+          sendPingToFederatedNodes(editLocalWave.id, 'ping_edited', {
+            pingId: editPingId, originWaveId: editLocalWave.id, content, editedAt, version, ...editEncryption,
+          }, { except: sourceNode.nodeName }).catch(err => console.error('Federation ping edit relay error:', err.message));
         }
+
+        console.log(`✅ Updated remote ping ${editPingId}`);
         break;
       }
 
@@ -22480,10 +22591,10 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // members here can answer it. Only from that server, only for someone
         // on a server we are allied with (we look them up there; their device
         // looks up whoever wraps the key here).
-        const { originWaveId: rWave, requestId: rId, user: rUser, versions: rVersions, servers: rServers } = payload || {};
+        const { originWaveId: rWave, requestId: rId, user: rUser, versions: rVersions, servers: rServers, serversSeq: rSeq } = payload || {};
         const copy = typeof rWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, rWave);
         if (!copy || !db.isWaveEncrypted(copy.id) || typeof rId !== 'string' || !rId || rId.length > 100) { reject('malformed or unknown copy'); break; }
-        storeWaveServers(copy, sourceNode.nodeName, rServers);
+        storeWaveServers(copy, sourceNode.nodeName, rServers, rSeq);
         const node = typeof rUser?.nodeName === 'string' ? rUser.nodeName.slice(0, 255) : null;
         const uid = typeof rUser?.id === 'string' ? rUser.id.slice(0, 100) : null;
         if (!node || !uid || node === currentNodeName()) break;
@@ -22516,7 +22627,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         if (!copy || copy.federationState !== 'participant' || db.isWaveEncrypted(copy.id)) break;
         db.setWaveEncrypted(copy.id, true);
         db.setWaveKeyVersion(copy.id, Number.isInteger(eVersion) && eVersion > 0 && eVersion < 1e6 ? eVersion : 1);
-        storeWaveServers(copy, sourceNode.nodeName, eServers);
+        storeWaveServers(copy, sourceNode.nodeName, eServers, payload.serversSeq);
         broadcastToWave(copy.id, { type: 'wave_encrypted', waveId: copy.id, encryptionState: 1 });
         for (const userId of participation.getWaveParticipants(copy.id)) {
           const person = db.findUserById(userId);
@@ -22556,7 +22667,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
       case 'wave_servers': {
         // v2.154.0 (copy side): the servers this wave is on, from its own server.
         const copy = typeof payload?.originWaveId === 'string' && db.getWaveByOrigin(sourceNode.nodeName, payload.originWaveId);
-        if (copy && db.isWaveEncrypted(copy.id)) storeWaveServers(copy, sourceNode.nodeName, payload.servers);
+        if (copy && db.isWaveEncrypted(copy.id)) storeWaveServers(copy, sourceNode.nodeName, payload.servers, payload.serversSeq);
         break;
       }
 
@@ -22676,25 +22787,26 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
 
       case 'droplet_deleted':
       case 'ping_deleted': {
-        // Handle ping deletion from origin server
+        // A ping in a shared wave was deleted. The same two directions as
+        // edits (Batch 3B).
         // payload: { pingId/dropletId, originWaveId }
         console.log(`📨 Received ${type} from ${sourceNode.nodeName}`);
 
         const deletePingId = payload.pingId || payload.dropletId;
         const deleteOriginWaveId = payload.originWaveId;
-        if (!deletePingId || !deleteOriginWaveId) {
+        if (!deletePingId || !deleteOriginWaveId || typeof deletePingId !== 'string') {
           console.error(`Invalid ${type} payload`);
           reject('malformed payload');
           break;
         }
 
-        // Find the local participant wave
-        const deleteLocalWave = db.getWaveByOrigin(sourceNode.nodeName, deleteOriginWaveId);
-        if (!deleteLocalWave) {
+        const target = federatedPingTarget(sourceNode, deleteOriginWaveId);
+        if (!target) {
           console.error(`${type}: No local wave found for origin ${deleteOriginWaveId}`);
           reject('no copy of that wave here');
           break;
         }
+        const { wave: deleteLocalWave, atOrigin: deleteAtOrigin } = target;
 
         // Mark as deleted — scoped to the wave the sender was authorized for
         // (CORTEX-COMM-007). Deleting by id alone let any paired peer
@@ -22705,6 +22817,19 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           reject('ping belongs to another wave');
           break;
         }
+        if (deleteAtOrigin && db.getPing(deletePingId)) { reject('not a ping of the sender\'s people'); break; }
+        if (deleteAtOrigin && doomedPing) {
+          const why = travellerPingRefusal(deleteLocalWave, doomedPing, sourceNode, { editing: false });
+          if (why) { console.warn(`[federation] ${sourceNode.nodeName} delete of ${deletePingId} refused: ${why}`); reject(why); break; }
+        }
+        if (!doomedPing) {
+          // Batch 3B (G9, owner decision 2026-12-09): the delete came first.
+          // Kept, so the ping is stored deleted whenever it comes. Until 3B
+          // it was dropped, and the ping arriving later was shown.
+          db.addPingTombstone(deleteLocalWave.id, deletePingId, sourceNode.nodeName);
+          console.log(`🪦 ${deletePingId} in ${deleteLocalWave.id} deleted before it arrived; kept as a tombstone`);
+          break;
+        }
         if (db.markRemotePingDeleted(deletePingId, deleteLocalWave.id)) {
           // Broadcast to local clients
           broadcastToWave(deleteLocalWave.id, {
@@ -22713,6 +22838,10 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
             waveId: deleteLocalWave.id,
             isRemote: true,
           });
+          if (deleteAtOrigin) {
+            sendPingToFederatedNodes(deleteLocalWave.id, 'ping_deleted', { pingId: deletePingId, originWaveId: deleteLocalWave.id },
+              { except: sourceNode.nodeName }).catch(err => console.error('Federation ping delete relay error:', err.message));
+          }
 
           console.log(`✅ Marked remote ping ${deletePingId} as deleted`);
         }
@@ -22870,6 +22999,12 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
     // Rolled back: nothing this try wrote stays, and nothing it held back runs.
     effects.length = 0;
     inboxEffects = null;
+    if (error instanceof FederationNotYet) {
+      // Batch 3B: not refused and not failed; the sender tries again later.
+      try { db.failFederationInbox(from, id, `not yet: ${error.message}`); } catch { /* the 409 still tells the sender */ }
+      console.log(`[federation] ${type} ${id} from ${from}: not yet (${error.message})`);
+      return res.status(409).json({ error: 'Not yet: try again later', code: 'NOT_YET' });
+    }
     try { db.failFederationInbox(from, id, error.message); } catch { /* the 500 below still tells the sender */ }
     console.error(`Federation inbox error processing ${type} from ${from}:`, error.message);
     return res.status(500).json({ error: 'Failed to process message' });
@@ -23012,8 +23147,11 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
     if (!still || still.id !== invitation.id || !db.deleteRemoteWaveInvitation(invitation.id)) return false;
     broadcastToWave(wave.id, { type: 'wave_invitations_changed', waveId: wave.id });
     db.addWaveFederationNode(wave.id, sourceNode.nodeName);
-    // v2.138.0: listed as one of the wave's people elsewhere.
+    // v2.138.0: listed as one of the wave's people elsewhere. Batch 3B: an
+    // invitation asked and accepted is the one thing that brings back
+    // someone who was removed or left.
     const who = req.body.user || {};
+    db.clearWaveRemoteMemberRemoval(wave.id, sourceNode.nodeName, handle);
     db.addWaveRemoteMember(wave.id, {
       nodeName: sourceNode.nodeName, handle,
       remoteUserId: typeof who.id === 'string' ? who.id.slice(0, 100) : null,
@@ -23043,7 +23181,7 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
       keyVersion: encryptedWave ? db.getWaveKeyVersion(wave.id) : null,
       sealNodeName: sealNodeName() || null,
       // v2.154.0: the servers in it, so allied ones answer each other's key lookups.
-      servers: encryptedWave ? waveServersOf(wave.id) : undefined,
+      ...(encryptedWave ? waveServersList(wave.id) : {}),
     },
   });
 }));
@@ -26163,6 +26301,8 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
   }
   // The removal here and the notice to the wave's servers commit together (CORTEX-FED-002).
   commitWithOutbox(() => {
+    // Batch 3B: removed stays removed, whatever arrives later in their name.
+    db.recordWaveRemoteMemberRemoval(wave.id, parsed.nodeName, parsed.handle);
     if (db.removeWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle) && db.isWaveEncrypted(wave.id)) {
       db.markWaveRekeyNeeded(wave.id); notifyRekeyNeeded([wave.id]); // v2.153.0
     }
@@ -27591,7 +27731,7 @@ async function acceptFederatedInvitation(req, res, invitation) {
   }
   participation.addParticipant(localWave.id, user.id);
   db.addWaveFederationNode(localWave.id, originNode.nodeName);
-  if (origin.encrypted === true) storeWaveServers(localWave, originNode.nodeName, origin.servers); // v2.154.0
+  if (origin.encrypted === true) storeWaveServers(localWave, originNode.nodeName, origin.servers, origin.serversSeq); // v2.154.0
   db.deleteFederatedWaveInvitation(invitation.id);
   broadcastToUser(user.id, { type: 'wave_invitations_changed' });
   if (db.logActivity) db.logActivity(user.id, 'accept_wave_invitation', 'wave', localWave.id, getRequestMeta(req));
@@ -28610,9 +28750,24 @@ function waveServersOf(waveId) {
   return [...new Set([currentNodeName(), ...db.getWaveFederationNodes(waveId).map(n => n.nodeName)].filter(Boolean))];
 }
 
-/** On a copy: the servers its wave is on, as the wave's own server says. */
-function storeWaveServers(copy, originNode, list) {
+/**
+ * On the wave's server: its servers, numbered (Batch 3B). Every list sent
+ * takes the next number when it is built, so a copy can tell a late older
+ * list from a newer one, whichever message carried it.
+ */
+function waveServersList(waveId) {
+  return { servers: waveServersOf(waveId), serversSeq: db.nextWaveServersSeq(waveId) };
+}
+
+/**
+ * On a copy: the servers its wave is on, as the wave's own server says.
+ * Batch 3B: only a list newer than the one held (`seq`); a late older one,
+ * retried or overtaken, changes nothing. Until 3B the last to arrive won, so
+ * a delayed list could put back a server that had left.
+ */
+function storeWaveServers(copy, originNode, list, seq) {
   if (!Array.isArray(list)) return;
+  if (!db.takeWaveServersSeq(copy.id, seq)) return;
   const me = currentNodeName();
   const names = list.filter(n => typeof n === 'string' && n.length > 0 && n.length <= 255 && n !== me).slice(0, 200);
   db.setFederatedWaveServers(copy.id, [...new Set([originNode, ...names])]);
@@ -28620,16 +28775,16 @@ function storeWaveServers(copy, originNode, list) {
 
 function announceWaveServers(waveId) {
   if (!db.isWaveEncrypted(waveId)) return;
-  const servers = waveServersOf(waveId);
-  for (const n of db.getWaveFederationNodes(waveId)) sendWaveKeysTo(n.nodeName, 'wave_servers', { originWaveId: waveId, servers });
+  const list = waveServersList(waveId);
+  for (const n of db.getWaveFederationNodes(waveId)) sendWaveKeysTo(n.nodeName, 'wave_servers', { originWaveId: waveId, ...list });
 }
 
 /** Pass a key request (`requestId` as this server knows it) to the wave's other servers. */
 function relayKeyRequest(wave, requestId, user, versions) {
-  const servers = waveServersOf(wave.id);
+  const list = waveServersList(wave.id);
   for (const n of db.getWaveFederationNodes(wave.id)) {
     if (n.nodeName === user.nodeName) continue;
-    sendWaveKeysTo(n.nodeName, 'wave_key_request_relay', { originWaveId: wave.id, requestId, user, versions, servers });
+    sendWaveKeysTo(n.nodeName, 'wave_key_request_relay', { originWaveId: wave.id, requestId, user, versions, ...list });
   }
 }
 
@@ -28989,8 +29144,8 @@ app.post('/api/waves/:id/encrypt', authenticateToken, guardAsyncRoute('POST /api
       // people ask for the key. The earlier pings follow as they are
       // re-encrypted (pings_reencrypted).
       if (servers.length) {
-        const list = waveServersOf(waveId);
-        for (const n of servers) sendWaveKeysTo(n, 'wave_encrypted', { originWaveId: waveId, keyVersion: 1, servers: list });
+        const list = waveServersList(waveId);
+        for (const n of servers) sendWaveKeysTo(n, 'wave_encrypted', { originWaveId: waveId, keyVersion: 1, ...list });
       }
 
       return encryptionStatus;
@@ -29967,6 +30122,8 @@ app.post('/api/pings', authenticateToken, (req, res) => {
             reactions: ping.reactions,
             // v2.122.0 — each node erases its own copy at this time.
             expiresAt: ping.expiresAt || null,
+            // Batch 3B — so a late older copy never replaces newer text.
+            version: Number.isInteger(ping.version) ? ping.version : 1,
             // v2.152.0 — what a device on another server needs to open it.
             ...encryptionFields(ping),
           },
@@ -30066,6 +30223,12 @@ app.put('/api/pings/:id', authenticateToken, (req, res) => {
       }).catch(err => {
         console.error('Federation ping edit delivery error:', err.message);
       });
+    } else if (FEDERATION_ENABLED && wave?.federationState === 'participant') {
+      // Batch 3B: an edit made on a copy goes to the wave's server, which
+      // relays it to the others. Until 3B it stayed here.
+      tellOriginAboutPing(wave, 'ping_edited', {
+        pingId, content: updated.content, editedAt: updated.editedAt, version: updated.version, ...encryptionFields(updated),
+      });
     }
 
     return updated;
@@ -30133,6 +30296,11 @@ app.delete('/api/pings/:id', authenticateToken, (req, res) => {
       }).catch(err => {
         console.error('Federation ping delete delivery error:', err.message);
       });
+    } else if (FEDERATION_ENABLED && wave?.federationState === 'participant' && isAuthor) {
+      // Batch 3B: the author's own delete on a copy goes to the wave's
+      // server, which relays it. Staff removing a ping here act for this
+      // server only: a copy isn't the wave's authority.
+      tellOriginAboutPing(wave, 'ping_deleted', { pingId });
     }
 
     return result;
@@ -34191,6 +34359,13 @@ if (FEDERATION_ENABLED) {
     const cleaned = db.cleanupOldFederationMessages(7);
     if (cleaned > 0) {
       console.log(`🧹 Cleaned up ${cleaned} old federation messages`);
+    }
+    // Batch 3B: deletes that came before their pings, past any retry.
+    try {
+      const gone = db.cleanupPingTombstones?.(30) || 0;
+      if (gone > 0) console.log(`🧹 Cleaned up ${gone} old ping tombstone(s)`);
+    } catch (err) {
+      console.warn(`⚠️  Federation: tombstone cleanup failed: ${err.message}`);
     }
   }, 24 * 60 * 60 * 1000); // Daily
 }

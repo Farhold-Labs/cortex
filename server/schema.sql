@@ -651,7 +651,7 @@ CREATE TABLE IF NOT EXISTS remote_pings (
     reactions TEXT DEFAULT '{}',
     cached_at TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-, expires_at TEXT, encrypted INTEGER NOT NULL DEFAULT 0, nonce TEXT, key_version INTEGER, format INTEGER NOT NULL DEFAULT 1);
+, expires_at TEXT, encrypted INTEGER NOT NULL DEFAULT 0, nonce TEXT, key_version INTEGER, format INTEGER NOT NULL DEFAULT 1, version INTEGER);
 CREATE INDEX IF NOT EXISTS idx_remote_pings_wave ON remote_pings(wave_id);
 CREATE INDEX IF NOT EXISTS idx_remote_pings_origin ON remote_pings(origin_node, origin_wave_id);
 CREATE INDEX IF NOT EXISTS idx_remote_pings_author ON remote_pings(author_node, author_id);
@@ -1824,6 +1824,28 @@ CREATE TABLE IF NOT EXISTS federation_inbox_receipts (
         PRIMARY KEY (source_node, envelope_id)
       );
 CREATE INDEX IF NOT EXISTS idx_federation_inbox_receipts_status ON federation_inbox_receipts(status, received_at);
+
+CREATE TABLE IF NOT EXISTS federated_ping_tombstones (
+        wave_id     TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        ping_id     TEXT NOT NULL,
+        sender_node TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        PRIMARY KEY (wave_id, ping_id)
+      );
+CREATE INDEX IF NOT EXISTS idx_federated_ping_tombstones_created ON federated_ping_tombstones(created_at);
+
+CREATE TABLE IF NOT EXISTS wave_remote_member_removals (
+        wave_id    TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        node_name  TEXT NOT NULL,
+        handle     TEXT NOT NULL,
+        removed_at TEXT NOT NULL,
+        PRIMARY KEY (wave_id, node_name, handle)
+      );
+
+CREATE TABLE IF NOT EXISTS wave_servers_order (
+        wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
+        seq     INTEGER NOT NULL
+      );
 
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN

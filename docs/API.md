@@ -1940,7 +1940,7 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
   - The wave's server passes each key request (from its own people or another server's) to the wave's other servers: inbox `wave_key_request_relay { originWaveId, requestId, user: { id, handle, nodeName }, versions, servers }`. A server keeps it only from the wave's own server and only for someone on a server it is allied with (protocol 3), and pushes members `wave_key_request` with `remote`; `GET /api/e2ee/key-requests` lists it.
   - `POST /api/waves/:id/key-grant-remote` also works on a copy, for a relayed request: only versions the granter holds there; the copy's server sends inbox `wave_key_grant_relay { originWaveId, requestId, keys, senderPublicKey, sender: { userId } }` to the wave's server, which passes `wave_key_grant` to the asker's server (with `sender.nodeName` the granter's server) or stores the keys for its own person, never over a key they hold. Accepted only from a server in the wave.
   - Inbox `wave_key_request_settled { originWaveId, requestId }`: the other servers stop offering it.
-  - Inbox `wave_servers { originWaveId, servers }`, and `servers` in the invitation answer: the servers in an encrypted wave, sent when one joins or leaves. A copy's server counts them as sharing the wave, so `/api/federation/e2ee-keys` and `/api/e2ee/keys/remote` answer between allied servers in it.
+  - Inbox `wave_servers { originWaveId, servers }`, and `servers` in the invitation answer: the servers in an encrypted wave, sent when one joins or leaves. A copy's server counts them as sharing the wave, so `/api/federation/e2ee-keys` and `/api/e2ee/keys/remote` answer between allied servers in it. Since Batch 3B every list carries `serversSeq`, a number the wave's server raises for each list it builds (in `wave_servers`, `wave_key_request_relay`, `wave_encrypted` and the invitation answer). A copy applies a list only if its number is higher than the last applied, so a late older list can't put back a server that left. A list without a number, from an older server, applies only until a numbered one has.
 - **Encrypting a wave that has people elsewhere (v2.155.0).** Protocol 4.
   - `POST /api/waves/:id/encrypt` works on a wave with people on other servers, on its own server: every server in it must be at protocol 4 and every server only invited at 3, else 409 `ENCRYPTED_SERVER_NOT_READY` with `servers`. On a copy 409 `ENCRYPT_ON_ORIGIN`; on a broadcast (audience `everyone`) 400 `ENCRYPTED`. Keys are stored only for the wave's people. Each server in it is sent inbox `wave_encrypted { originWaveId, keyVersion, servers }`; a copy's server takes it only from the wave's server, makes the copy encrypted and sends `wave_key_request` for each of its people there who has keys.
   - `GET /api/waves/:id/unencrypted-pings` and `/encryption-status` include the pings of people on other servers held here. `POST /api/waves/:id/encrypt-pings` takes only ciphertext, and sends each server in the wave inbox `pings_reencrypted { originWaveId, pings: [{ id, content, nonce, keyVersion, format: 1 }] }`: a copy's server replaces its plain copies (theirs and its own people's), only from the wave's server, only once the copy is encrypted, only over a plain ping of that copy.
@@ -3897,8 +3897,8 @@ Receive signed messages from other servers. This is the main entry point for fed
 |------|-------------|---------|
 | `wave_invite` | Invite local user to federated wave | `{ wave, participants, invitedUserHandle }` |
 | `new_ping` | New ping in federated wave | `{ ping, originWaveId, author }` |
-| `ping_edited` | Ping edited | `{ pingId, originWaveId, content, editedAt, version }` |
-| `ping_deleted` | Ping deleted | `{ pingId, originWaveId }` |
+| `ping_edited` | Ping edited. From the wave's server to a copy, or (Batch 3B) from a copy's server to the wave's server for one of its own people's pings, which the wave's server then relays. Applied only if newer than the text held (`version`, else `editedAt`). | `{ pingId, originWaveId, content, editedAt, version }` |
+| `ping_deleted` | Ping deleted, in the same two directions. A delete for a ping not held yet is kept as a tombstone, so the ping is stored deleted when it arrives (Batch 3B). | `{ pingId, originWaveId }` |
 | `user_profile` | User profile update | `{ user }` |
 | `heartbeat` | Connectivity test | `{}` |
 
@@ -3910,6 +3910,7 @@ Receive signed messages from other servers. This is the main entry point for fed
 | `200 { success: true, rejected: true }` | Refused for good, such as a malformed payload, a wave the sender isn't in, or plain text into an encrypted wave. Recorded with the reason. | stops |
 | `200 { success: true, duplicate: true }` | This sender's message with this `id` was already applied. Nothing is done again. | stops |
 | `200 { success: true, duplicate: true, rejected: true }` | It was already refused. The refusal is repeated, so a sender whose first answer was lost does not take the duplicate for delivery. (v2.182.0 answered `{ success: true, duplicate: true }` here too.) | stops |
+| `409 { error, code: 'NOT_YET' }` | Not applied yet: it needs something that hasn't arrived, such as an edit of a ping not held here (Batch 3B). Nothing is marked done; the receipt's last error says "not yet". | retries later |
 | `500 { error }` | Not applied: everything it wrote was rolled back and nothing went out. The failure is recorded. | retries, and the retry is applied |
 | `400` | No `id` or `type`. | — |
 

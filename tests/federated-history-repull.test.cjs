@@ -63,7 +63,10 @@ async function run({ noOnlyMissing = false } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-repull-'));
   const peer = await fakeServer({
     'their-old': [
-      { id: 'rp-zed-1', content: 'zed as the origin has it', createdAt: at(4), reactions: {}, author: author('u-zed', 'zed') },
+      // Edited on the origin since the copy took it, so newer text than the
+      // copy's: only the only-missing check keeps it out (Batch 3B: a
+      // re-offer that is not newer would change nothing anyway).
+      { id: 'rp-zed-1', content: 'zed as the origin has it', createdAt: at(4), editedAt: at(5), reactions: {}, author: author('u-zed', 'zed') },
       { id: 'rp-yan-1', content: 'yan from third', createdAt: at(3), reactions: {}, author: author('u-yan', 'yan', 'third.example') },
       { id: 'rp-gone', content: 'deleted here', createdAt: at(2), reactions: {}, author: author('u-zed', 'zed') },
       { id: 'rp-forged', content: 'not really cy', createdAt: at(1), reactions: {}, author: author('u-cy', 'cy', 'host.example') },

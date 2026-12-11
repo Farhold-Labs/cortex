@@ -5,6 +5,44 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **[SECURITY] Federation state stays consistent between servers (Batch 3B).** Each item below was reproduced against v2.183.0 in the federation lab (`tests/federation-consistency.test.cjs`). Each has a counterfactual that strips the fix from a copy of the server and shows the defect return.
+  - **A traveller's edits and deletes now reach everyone.**
+    - **Before:** an edit or delete made on someone's own server, in its copy of a wave from elsewhere, stayed there. The wave's server and every other copy kept the old text, or kept showing the deleted ping.
+    - **Now:** the copy's server sends the author's own edit or delete to the wave's server.
+    - **The wave's server accepts it only:**
+      - from a server in the wave;
+      - for a ping it holds of that server's own people;
+      - for an edit, while the author is still in the wave.
+
+      It then relays the change to the other servers, in the same transaction.
+    - **Staff removing a ping on a copy act for that server only,** as before: a copy isn't the wave's authority.
+  - **A delete that arrives before its ping is kept as a tombstone** (`federated_ping_tombstones`, new). The ping is stored deleted whenever it comes: delivered late, pulled with the history, or in a broadcast's history. Before, the delete was dropped and marked processed, and the ping arriving later was shown. Tombstones are kept 30 days, longer than any sender retries.
+  - **An edit that arrives before its ping is answered 409 `NOT_YET`.**
+    - **Before:** it was dropped and marked processed, and the edit was lost for good.
+    - **Now:** it isn't marked done, and senders retry it with backoff for up to 7 days. Senders since 3A do this, and so do older ones, because they retry any non-2xx.
+  - **Versions decide** (`remote_pings.version`, new).
+    - **Held text is replaced only by newer text:** a higher version when both sides have one, otherwise a later edit time.
+    - **Before:** whatever arrived last won. A retried older edit, or the original ping offered again (by a retry, a history pull or a broadcast), replaced the newer text.
+    - **New pings and history pages now carry their version.**
+  - **Someone removed from a wave stays removed.**
+    - **Before:** the wave's server listed any author it received a post from, the path kept for travellers from before v2.137.0. So a post queued before someone's removal and delivered after it (3A retries for up to 7 days), or any post their server sent in their name, put them back in the wave. Their server would then get the wave's keys at the next renewal.
+    - **Now:** removals and departures are recorded (`wave_remote_member_removals`, new). Such a post is refused, and so is an edit from someone removed. Only a new invitation that they accept brings them back.
+  - **A late "the last person here left" no longer drops a server someone else there has joined from since.** The wave's server now checks its own list of that server's people.
+  - **Lists of a wave's servers are numbered** (`wave_servers_order`, new). A copy applies a list only if it is newer than the one it holds.
+    - **Before:** a delayed or retried older list could put back a server that had left the wave. The copy then counted it among the wave's servers and answered its key lookups.
+    - **Lists without a number,** from a server before 3B, still apply until a numbered list has arrived.
+
+### Upgrading
+- **This release migrates:**
+  - three tables are added (`federated_ping_tombstones`, `wave_remote_member_removals` and `wave_servers_order`);
+  - one column is added (`remote_pings.version`).
+
+  All are additive and created at boot, and v2.183.0 ignores them if you roll back. **Back up the database first.**
+- **Every server must be on this release** before travellers' edits and deletes reach the wave's server. A v2.183.0 server refuses them, and the sender lists them as refused. All current allies are upgraded together.
+
 ## [2.183.0] - 2026-12-10
 
 ### Security
