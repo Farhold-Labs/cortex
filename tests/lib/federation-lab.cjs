@@ -171,7 +171,7 @@ const HOOKS = `
   globalThis.fetch = async (...a) => {
     try { return await realFetch(...a); } catch (e) {
       const c = e && e.cause;
-      console.error('lab fetch error: ' + String(a[0]).replace(/^https?:\/\/[^/]+/, '') + ': ' + (e && e.name) + ' ' + (c ? (c.code || '') + ' ' + (c.message || '') : (e && e.message)));
+      console.error('lab fetch error: ' + (() => { try { return new URL(String(a[0])).pathname; } catch { return String(a[0]); } })() + ': ' + (e && e.name) + ' ' + (c ? (c.code || '') + ' ' + (c.message || '') : (e && e.message)));
       throw e;
     }
   };
@@ -462,13 +462,16 @@ async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extr
 
   t.after(async () => {
     for (const name of Object.keys(lab.nodes)) { try { await lab.kill(name); } catch { /* already gone */ } }
+    // Close the links first: an open listener keeps the run alive until its
+    // 30-minute timeout, so nothing below may stop them closing.
+    for (const l of Object.values(lab.links)) { l.srv.closeAllConnections?.(); l.srv.close(); }
     if (process.env.CORTEX_LAB_LOGDIR) {
       const tag = t.name.replace(/[^a-z0-9]+/gi, '-').slice(0, 80);
-      for (const [name, node] of Object.entries(lab.nodes)) fs.writeFileSync(path.join(process.env.CORTEX_LAB_LOGDIR, `${tag}.${name}.log`), node.allOutput);
+      // A node that never started has no output (allOutput is undefined).
+      for (const [name, node] of Object.entries(lab.nodes)) fs.writeFileSync(path.join(process.env.CORTEX_LAB_LOGDIR, `${tag}.${name}.log`), node.allOutput || '');
       const links = Object.fromEntries(Object.entries(lab.links).map(([k, l]) => [k, l.log]));
       fs.writeFileSync(path.join(process.env.CORTEX_LAB_LOGDIR, `${tag}.links.json`), JSON.stringify(links, null, 1));
     }
-    for (const l of Object.values(lab.links)) { l.srv.closeAllConnections?.(); l.srv.close(); }
     if (!process.env.CORTEX_LAB_KEEP) fs.rmSync(temp, { recursive: true, force: true });
   });
 
