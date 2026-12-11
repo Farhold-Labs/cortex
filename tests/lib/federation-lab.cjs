@@ -246,8 +246,9 @@ async function makeLink(from, to) {
  * users: { a: ['alice'], b: ['bob'] } (the first user on each server is its admin).
  * patches: { a: [[from, to], ...] } applied to that server's copy, by exact text.
  * extra: { a: 'code' } appended to that server's copy (counterfactuals).
+ * filePatches: { a: { 'database-sqlite.js': [[from, to], ...] } } for other files of that copy.
  */
-async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extra = {}, env = {} } = {}) {
+async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extra = {}, env = {}, filePatches = {} } = {}) {
   assert.ok(networkIsolated(), 'refusing to start servers outside an isolated network namespace');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-fedlab-'));
   const lab = { temp, nodes: {}, links: {}, clockOffsetMs: 0, serverDir: SERVER_DIR };
@@ -275,6 +276,16 @@ async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extr
       src = src.replace(from, to);
     }
     fs.writeFileSync(path.join(dir, 'server.js'), src + HOOKS + (extra[name] || ''));
+    for (const [file, list] of Object.entries(filePatches[name] || {})) {
+      assert.ok(/^[\w.-]+\.js$/.test(file) && file !== 'server.js', `filePatches: ${file}`);
+      let text = fs.readFileSync(path.join(dir, file), 'utf8');
+      for (const [from, to] of list) {
+        const n = text.split(from).length - 1;
+        if (n !== 1) throw new Error(`patch for ${name}/${file} found ${n} times: ${from.slice(0, 100)}`);
+        text = text.replace(from, to);
+      }
+      fs.writeFileSync(path.join(dir, file), text);
+    }
 
     const dbPath = path.join(dir, 'data/farhold.db');
     const { DatabaseSQLite } = await import(path.join(dir, 'database-sqlite.js'));

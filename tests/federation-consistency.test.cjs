@@ -1,0 +1,328 @@
+'use strict';
+
+// State consistency between real servers (Batch 3B).
+//
+// Each scenario runs two or three real servers in the federation lab
+// (tests/lib/federation-lab.cjs). The scenarios observe only what the servers
+// say and store, so the same file runs against an older release:
+//
+//   CORTEX_LAB_SERVER=<v2.183.0 checkout>/server node --test tests/federation-consistency.test.cjs
+//
+// Against v2.183.0 the scenarios marked [3B Sn] fail, each for the reason its
+// name gives; that is the reproduction. [3B guard] scenarios check that a new
+// path refuses what it must, and pass on both.
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const lab = require('./lib/federation-lab.cjs');
+
+if (lab.isolate(__filename)) {
+  const MIN = 60 * 1000;
+
+  // Test plumbing appended to a server's copy: lets the test make that server
+  // send a signed message, or announce a wave's servers, as it would itself.
+  const LAB_IPC = `
+;process.on('message', (m) => {
+  try {
+    if (m && m.labSend) {
+      const { to, type, payload } = m.labSend;
+      sendFederation(to, type, createFederationEnvelope('lab-' + uuidv4(), type, payload));
+    }
+    if (m && m.labAnnounce) announceWaveServers(m.labAnnounce);
+  } catch (e) { console.error('lab ipc: ' + e.message); }
+});
+`;
+
+  const remote = (L, node, id) => L.sql(node, 'SELECT content, deleted FROM remote_pings WHERE id = ?', id)[0] || null;
+  const tick = (L, ms = 1500) => L.sleep(ms);
+  async function passTime(L, minutes) {
+    for (const m of minutes) { await L.advance(m * MIN); await tick(L); }
+  }
+  const post = async (L, node, who, waveId, content) => {
+    const r = await L.api(node, 'POST', '/api/pings', { as: who, body: { wave_id: waveId, content } });
+    assert.ok(r.status < 300 && r.body?.id, `posting on ${node} failed: ${r.status} ${JSON.stringify(r.body)}`);
+    return r.body.id;
+  };
+  const edit = async (L, node, who, pingId, content) => {
+    const r = await L.api(node, 'PUT', `/api/pings/${pingId}`, { as: who, body: { content } });
+    assert.equal(r.status, 200, `editing on ${node} failed: ${JSON.stringify(r.body)}`);
+  };
+  const del = async (L, node, who, pingId) => {
+    const r = await L.api(node, 'DELETE', `/api/pings/${pingId}`, { as: who });
+    assert.equal(r.status, 200, `deleting on ${node} failed: ${JSON.stringify(r.body)}`);
+  };
+  // The request now on its way through a link (logged on arrival at the link).
+  const arrived = (L, from, to, type, n) => L.waitFor(() => L.link(from, to).inbox(type).length >= n, `${type} #${n} at the ${from}->${to} link`);
+  const answered = (L, from, to, type, n) => L.waitFor(() => {
+    const e = L.link(from, to).inbox(type)[n - 1];
+    return e && e.status !== null;
+  }, `the answer to ${type} #${n} on ${from}->${to}`);
+
+  async function inviteAndAccept(L, { origin, owner, waveId, title, node, handle }) {
+    const before = (await L.api(node, 'GET', '/api/wave-invitations', { as: handle })).body?.invitations?.length || 0;
+    const r = await L.api(origin, 'POST', `/api/waves/${waveId}/invite-federated`, { as: owner, body: { participants: [`@${handle}@${node}.example`] } });
+    assert.ok(r.status < 300, `invite failed: ${r.status} ${JSON.stringify(r.body)}`);
+    const inv = await L.waitFor(async () => {
+      const list = (await L.api(node, 'GET', '/api/wave-invitations', { as: handle })).body?.invitations || [];
+      // Invitations name the wave by title (as in sharedWave), not by its id there.
+      return list.length > before && list.find(i => (i.wave?.title || i.waveTitle || i.title) === title);
+    }, `${handle}@${node} to be invited`);
+    const acc = await L.api(node, 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: handle });
+    assert.ok(acc.status < 300, `${handle}@${node} could not accept: ${acc.status} ${JSON.stringify(acc.body)}`);
+  }
+
+  const cf = process.env.CORTEX_LAB_SERVER ? test.skip : test;
+  const three = (t, opts = {}) => lab.createLab(t, { nodes: ['a', 'b', 'c'], users: { a: ['alice'], b: ['bob'], c: ['carol'] }, ...opts });
+  const sharedThree = (L) => L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['c', 'carol']] });
+
+  // ------------------------------------------------- S1, S2: travellers' edits and deletes
+
+  test('[3B S1] a traveller\'s edit on their own server reaches the wave\'s server and the other copies', { timeout: 180000 }, async (t) => {
+    const L = await three(t);
+    const w = await sharedThree(L);
+    const id = await post(L, 'b', 'bob', w.copies.b, 'bob first words');
+    await L.waitFor(() => remote(L, 'a', id) && remote(L, 'c', id), 'bob\'s ping on a and c');
+    await edit(L, 'b', 'bob', id, 'bob better words');
+    await L.waitFor(() => remote(L, 'a', id)?.content.includes('better') && remote(L, 'c', id)?.content.includes('better'),
+      'the edit on the wave\'s server and the other copy', 20000);
+  });
+
+  test('[3B S2] a traveller\'s delete on their own server reaches the wave\'s server and the other copies', { timeout: 180000 }, async (t) => {
+    const L = await three(t);
+    const w = await sharedThree(L);
+    const id = await post(L, 'b', 'bob', w.copies.b, 'bob regrets this');
+    await L.waitFor(() => remote(L, 'a', id) && remote(L, 'c', id), 'bob\'s ping on a and c');
+    await del(L, 'b', 'bob', id);
+    await L.waitFor(() => remote(L, 'a', id)?.deleted === 1 && remote(L, 'c', id)?.deleted === 1,
+      'the delete on the wave\'s server and the other copy', 20000);
+  });
+
+  async function foreignEdits(t, opts = {}) {
+    const L = await three(t, { ...opts, extra: { c: LAB_IPC } });
+    const w = await sharedThree(L);
+    const bobs = await post(L, 'b', 'bob', w.copies.b, 'bob owns this');
+    const alices = await post(L, 'a', 'alice', w.id, 'alice owns this');
+    await L.waitFor(() => remote(L, 'a', bobs) && remote(L, 'c', alices), 'both pings around');
+    const n = L.link('c', 'a').inbox().length;
+    for (const [type, payload] of [
+      ['ping_edited', { pingId: bobs, originWaveId: w.id, content: 'c rewrote bob', editedAt: new Date(Date.now() + 60000).toISOString(), version: 99 }],
+      ['ping_edited', { pingId: alices, originWaveId: w.id, content: 'c rewrote alice', editedAt: new Date(Date.now() + 60000).toISOString(), version: 99 }],
+      ['ping_deleted', { pingId: bobs, originWaveId: w.id }],
+      ['ping_deleted', { pingId: alices, originWaveId: w.id }],
+    ]) L.nodes.c.child.send({ labSend: { to: 'a.example', type, payload } });
+    await L.waitFor(() => L.link('c', 'a').inbox().slice(n).filter(e => e.status !== null).length >= 4, 'c\'s four messages answered');
+    await tick(L);
+    const mine = L.sql('a', 'SELECT content, deleted FROM pings WHERE id = ?', alices)[0];
+    const hasTombs = L.sql('a', 'SELECT COUNT(*) AS n FROM sqlite_master WHERE name = ?', 'federated_ping_tombstones')[0].n > 0;
+    return {
+      bob: remote(L, 'a', bobs), alice: mine,
+      receipts: L.sql('a', "SELECT status FROM federation_inbox_receipts WHERE source_node = 'c.example' AND envelope_id LIKE 'lab-%'"),
+      tombstones: hasTombs ? L.sql('a', 'SELECT COUNT(*) AS n FROM federated_ping_tombstones')[0].n : 0,
+    };
+  }
+  test('[3B guard] a server can edit or delete only its own people\'s pings on the wave\'s server', { timeout: 180000 }, async (t) => {
+    const r = await foreignEdits(t);
+    assert.ok(r.bob.content.includes('owns') && r.bob.deleted === 0, `bob's ping changed by c: ${JSON.stringify(r.bob)}`);
+    assert.ok(r.alice.content.includes('owns') && r.alice.deleted === 0, `alice's ping changed by c: ${JSON.stringify(r.alice)}`);
+    assert.equal(r.receipts.length, 4);
+    assert.ok(r.receipts.every(x => x.status === 'rejected'), JSON.stringify(r.receipts));
+    assert.equal(r.tombstones, 0, 'no tombstone from a refused delete');
+  });
+  cf('[3B guard] counterfactual: without the author check, another server rewrites a traveller\'s ping', { timeout: 180000 }, async (t) => {
+    const r = await foreignEdits(t, { patches: { a: [["  if (ping.authorNode !== sourceNode.nodeName) return 'not a ping of the sender\\'s people';\n", '']] } });
+    assert.ok(r.bob.content.includes('c rewrote bob') || r.bob.deleted === 1, JSON.stringify(r.bob));
+  });
+
+  test('[3B guard] a suspended server\'s edit is not applied', { timeout: 180000 }, async (t) => {
+    const L = await three(t);
+    const w = await sharedThree(L);
+    const id = await post(L, 'b', 'bob', w.copies.b, 'bob before suspension');
+    await L.waitFor(() => remote(L, 'a', id), 'bob\'s ping on a');
+    const s = await L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', body: { status: 'suspended' } });
+    assert.equal(s.status, 200, JSON.stringify(s.body));
+    await edit(L, 'b', 'bob', id, 'bob while suspended');
+    await passTime(L, [6]);
+    assert.ok(remote(L, 'a', id).content.includes('before'), 'unchanged on a');
+    assert.ok(L.link('b', 'a').inbox('ping_edited').every(e => e.status !== 200), 'never accepted');
+  });
+
+  // ------------------------------------------------- S3, S4: before the ping
+
+  const two = (t, opts = {}) => lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] }, ...opts });
+
+  async function deleteBeforePing(t, opts) {
+    const L = await two(t, opts);
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
+    const n = L.link('a', 'b').inbox('new_ping').length;
+    L.link('a', 'b').set('slow:4000');
+    const id = await post(L, 'a', 'alice', w.id, 'said in haste');
+    await arrived(L, 'a', 'b', 'new_ping', n + 1);
+    L.link('a', 'b').set('pass');
+    await del(L, 'a', 'alice', id);
+    await answered(L, 'a', 'b', 'ping_deleted', 1);
+    await answered(L, 'a', 'b', 'new_ping', n + 1);
+    await passTime(L, [6, 26]);
+    return remote(L, 'b', id);
+  }
+  test('[3B S3] a delete that arrives before its ping leaves the ping deleted', { timeout: 180000 }, async (t) => {
+    const row = await deleteBeforePing(t);
+    assert.ok(!row || row.deleted === 1, `the deleted ping is shown on b: ${JSON.stringify(row)}`);
+  });
+  cf('[3B S3] counterfactual: without the tombstone, the ping comes back', { timeout: 180000 }, async (t) => {
+    const row = await deleteBeforePing(t, { patches: { b: [['db.addPingTombstone(deleteLocalWave.id, deletePingId, sourceNode.nodeName);', 'void 0;']] } });
+    assert.equal(row?.deleted, 0, JSON.stringify(row));
+  });
+
+  async function editBeforePing(t, opts) {
+    const L = await two(t, opts);
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
+    const n = L.link('a', 'b').inbox('new_ping').length;
+    L.link('a', 'b').set('slow:4000');
+    const id = await post(L, 'a', 'alice', w.id, 'first draft');
+    await arrived(L, 'a', 'b', 'new_ping', n + 1);
+    L.link('a', 'b').set('pass');
+    await edit(L, 'a', 'alice', id, 'second draft');
+    await answered(L, 'a', 'b', 'ping_edited', 1);
+    const first = L.link('a', 'b').inbox('ping_edited')[0].status;
+    await answered(L, 'a', 'b', 'new_ping', n + 1);
+    await passTime(L, [6, 16, 26]);
+    return { first, row: remote(L, 'b', id) };
+  }
+  test('[3B S4] an edit that arrives before its ping is applied once the ping is there', { timeout: 180000 }, async (t) => {
+    const { first, row } = await editBeforePing(t);
+    assert.ok(row?.content.includes('second'), `b shows: ${JSON.stringify(row)}`);
+    assert.equal(first, 409, 'the early edit is answered "not yet"');
+  });
+  cf('[3B S4] counterfactual: acknowledging the early edit loses it', { timeout: 180000 }, async (t) => {
+    const { row } = await editBeforePing(t, { patches: { b: [["throw new FederationNotYet('the ping is not here yet');", 'break;']] } });
+    assert.ok(row?.content.includes('first'), JSON.stringify(row));
+  });
+
+  // ------------------------------------------------- S5: versions decide
+
+  async function olderEditLast(t, opts) {
+    const L = await two(t, opts);
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
+    const id = await post(L, 'a', 'alice', w.id, 'version one');
+    await L.waitFor(() => remote(L, 'b', id), 'the ping on b');
+    L.link('a', 'b').set('slow:4000');
+    await edit(L, 'a', 'alice', id, 'version two');
+    await arrived(L, 'a', 'b', 'ping_edited', 1);
+    L.link('a', 'b').set('pass');
+    await edit(L, 'a', 'alice', id, 'version three');
+    await answered(L, 'a', 'b', 'ping_edited', 2);
+    await answered(L, 'a', 'b', 'ping_edited', 1);
+    await tick(L);
+    return remote(L, 'b', id).content;
+  }
+  test('[3B S5] an older edit arriving after a newer one does not replace it', { timeout: 180000 }, async (t) => {
+    const content = await olderEditLast(t);
+    assert.ok(content.includes('three'), `b shows: ${content}`);
+  });
+  cf('[3B S5] counterfactual: without the version rule, the older edit wins', { timeout: 180000 }, async (t) => {
+    const content = await olderEditLast(t, { filePatches: { b: { 'database-sqlite.js': [[
+      '&& (held.deleted || !remotePingIsNewer(held, { version: ver, editedAt }))) {', '&& held.deleted) {']] } } });
+    assert.ok(content.includes('two'), content);
+  });
+
+  // ------------------------------------------------- S6: removed stays removed
+
+  async function lateRemovedPost(t, opts) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    await L.waitFor(() => L.sql('a', 'SELECT handle FROM wave_remote_members WHERE wave_id = ?', w.id).length === 2, 'both listed on a');
+    L.link('b', 'a').set('down');
+    await post(L, 'b', 'bob', w.copies.b, 'bob, late');
+    await arrived(L, 'b', 'a', 'new_ping', 1);
+    const r = await L.api('a', 'DELETE', `/api/waves/${w.id}/travellers/${encodeURIComponent('bob@b.example')}`, { as: 'alice' });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(L.sql('a', 'SELECT handle FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob').length, 0, 'removed');
+    L.link('b', 'a').set('pass');
+    await passTime(L, [6, 16, 26]);
+    await L.waitFor(() => L.link('b', 'a').inbox('new_ping').some(e => e.status === 200), 'the late post delivered and answered');
+    return {
+      L, w,
+      listed: L.sql('a', 'SELECT handle FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob').length > 0,
+      shown: L.sql('a', "SELECT id FROM remote_pings WHERE content LIKE '%bob, late%' AND deleted = 0").length > 0,
+    };
+  }
+  test('[3B S6] a post that arrives after its author was removed does not put them back', { timeout: 240000 }, async (t) => {
+    const { L, w, listed, shown } = await lateRemovedPost(t);
+    assert.equal(listed, false, 'bob was put back in the wave by his own late post');
+    assert.equal(shown, false, 'the late post is shown');
+    // Invited again and accepted, he is back, and his posts arrive.
+    await inviteAndAccept(L, { origin: 'a', owner: 'alice', waveId: w.id, title: w.title, node: 'b', handle: 'bob' });
+    await L.waitFor(() => L.sql('a', 'SELECT handle FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob').length === 1, 'bob listed again');
+    const copy = L.sql('b', 'SELECT id FROM waves WHERE title = ?', w.title)[0].id;
+    const id = await post(L, 'b', 'bob', copy, 'bob, welcome back');
+    await L.waitFor(() => remote(L, 'a', id), 'his new post on a');
+  });
+  cf('[3B S6] counterfactual: without the removal record, the late post puts him back', { timeout: 240000 }, async (t) => {
+    const { listed } = await lateRemovedPost(t, { patches: { a: [[
+      "if (isOriginServer && typeof author?.handle === 'string' && db.isWaveRemoteMemberRemoved(",
+      "if (false && isOriginServer && typeof author?.handle === 'string' && db.isWaveRemoteMemberRemoved("]] } });
+    assert.equal(listed, true);
+  });
+
+  // ------------------------------------------------- S7: a late "left"
+
+  async function lateLeft(t, opts) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
+    // b's "bob left" fails on a once, and is retried later.
+    L.fault('a', 'removeWaveRemoteMember');
+    const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+    assert.ok(left.status < 300, JSON.stringify(left.body));
+    await answered(L, 'b', 'a', 'wave_member_left', 1);
+    // Meanwhile bea is invited and accepts.
+    await inviteAndAccept(L, { origin: 'a', owner: 'alice', waveId: w.id, title: w.title, node: 'b', handle: 'bea' });
+    await L.waitFor(() => L.sql('a', 'SELECT handle FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bea').length === 1, 'bea listed');
+    await passTime(L, [6, 16, 26]);
+    await L.waitFor(() => L.link('b', 'a').inbox('wave_member_left').some(e => e.status === 200), 'the late report applied');
+    return L.sql('a', 'SELECT node_name FROM wave_federation WHERE wave_id = ?', w.id).map(r => r.node_name);
+  }
+  test('[3B S7] a late report that the last person left does not drop a server someone else joined from', { timeout: 240000 }, async (t) => {
+    const servers = await lateLeft(t);
+    assert.ok(servers.includes('b.example'), `b dropped from the wave while bea is in it: ${JSON.stringify(servers)}`);
+  });
+  cf('[3B S7] counterfactual: trusting "nobody left" drops the server', { timeout: 240000 }, async (t) => {
+    const servers = await lateLeft(t, { patches: { a: [['if (remaining === 0 && !stillThere)', 'if (remaining === 0)']] } });
+    assert.ok(!servers.includes('b.example'), JSON.stringify(servers));
+  });
+
+  // ------------------------------------------------- S8: wave_servers order
+
+  async function lateServerList(t, opts = {}) {
+    const L = await three(t, { ...opts, extra: { a: LAB_IPC } });
+    const w = await sharedThree(L);
+    for (const [n, id] of [['a', w.id], ['b', w.copies.b], ['c', w.copies.c]]) L.sql(n, 'UPDATE waves SET encrypted = 1 WHERE id = ?', id);
+    // The list with c, failing on b once.
+    L.fault('b', 'setFederatedWaveServers');
+    const k = L.link('a', 'b').inbox('wave_servers').length;
+    L.nodes.a.child.send({ labAnnounce: w.id });
+    await answered(L, 'a', 'b', 'wave_servers', k + 1);
+    // carol leaves: c is out of the wave; the list without c reaches b.
+    const left = await L.api('c', 'DELETE', `/api/waves/${w.copies.c}/participants/u-carol-c`, { as: 'carol' });
+    assert.ok(left.status < 300, JSON.stringify(left.body));
+    await L.waitFor(() => !L.sql('a', 'SELECT node_name FROM wave_federation WHERE wave_id = ?', w.id).some(r => r.node_name === 'c.example'), 'c out on a');
+    // The failure held b's other messages for a while (3A); a minute lets the
+    // newer list go, while the older one waits for its 5-minute retry.
+    await passTime(L, [1]);
+    await L.waitFor(() => {
+      const s = L.sql('b', 'SELECT node_name FROM federated_wave_servers WHERE wave_id = ?', w.copies.b).map(r => r.node_name);
+      return s.length > 0 && !s.includes('c.example');
+    }, 'the newer list on b');
+    // The older list is retried, and arrives last.
+    await passTime(L, [6, 16, 26]);
+    await L.waitFor(() => L.link('a', 'b').inbox('wave_servers').slice(k).filter(e => e.status === 200).length >= 2, 'the older list retried');
+    return L.sql('b', 'SELECT node_name FROM federated_wave_servers WHERE wave_id = ?', w.copies.b).map(r => r.node_name);
+  }
+  test('[3B S8] an older list of a wave\'s servers arriving late does not replace a newer one', { timeout: 240000 }, async (t) => {
+    const s = await lateServerList(t);
+    assert.ok(!s.includes('c.example'), `b counts c in the wave again: ${JSON.stringify(s)}`);
+  });
+  cf('[3B S8] counterfactual: without the numbers, the late list puts c back', { timeout: 240000 }, async (t) => {
+    const s = await lateServerList(t, { patches: { b: [['  if (!db.takeWaveServersSeq(copy.id, seq)) return;\n', '']] } });
+    assert.ok(s.includes('c.example'), JSON.stringify(s));
+  });
+}
