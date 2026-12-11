@@ -4317,15 +4317,23 @@ export class DatabaseSQLite {
     }
 
     // 2026-12 (Batch 3B): state consistency between servers.
-    // - federated_ping_tombstones: a delete that arrived before its ping. The
-    //   ping, whenever and however it comes, is stored deleted. Kept 30 days,
-    //   longer than any sender retries (7 days).
+    // - federated_ping_tombstones: a delete that arrived before its ping, by
+    //   the server that sent it. The ping, whenever and however it comes, is
+    //   stored deleted, but only if that server could have deleted it: the
+    //   wave's own server (on a copy), or the author's (review 3B: keyed by
+    //   wave and ping alone, one server's early delete suppressed another
+    //   server's ping). Kept 30 days, longer than any sender retries (7 days).
     // - remote_pings.version: the version of the text held, so an older edit
     //   (or an older copy of the ping) arriving late doesn't replace a newer
     //   one. NULL for rows from before, and from servers that don't say.
     // - wave_remote_member_removals: on a wave's server, people elsewhere who
-    //   were removed or left. A post in their name doesn't put them back;
-    //   only accepting a new invitation does.
+    //   were removed or left, by handle and, when known, by their id there
+    //   (so a post under another handle is still theirs). A post in their
+    //   name doesn't put them back; only accepting a new invitation does.
+    // - wave_remote_members.membership_id: which acceptance a membership came
+    //   from, and federated_wave_memberships, the copy's note of it, sent
+    //   with a leave: a leave from an earlier membership, arriving after the
+    //   person was invited again and accepted, changes nothing (review 3B).
     // - wave_servers_order: the number of the last list of a wave's servers,
     //   sent (on its server) or applied (on a copy), so a late older list
     //   doesn't replace a newer one.
@@ -4335,15 +4343,22 @@ export class DatabaseSQLite {
         ping_id     TEXT NOT NULL,
         sender_node TEXT NOT NULL,
         created_at  TEXT NOT NULL,
-        PRIMARY KEY (wave_id, ping_id)
+        PRIMARY KEY (wave_id, ping_id, sender_node)
       );
       CREATE INDEX IF NOT EXISTS idx_federated_ping_tombstones_created ON federated_ping_tombstones(created_at);
       CREATE TABLE IF NOT EXISTS wave_remote_member_removals (
         wave_id    TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
         node_name  TEXT NOT NULL,
         handle     TEXT NOT NULL,
+        remote_user_id TEXT,
         removed_at TEXT NOT NULL,
         PRIMARY KEY (wave_id, node_name, handle)
+      );
+      CREATE TABLE IF NOT EXISTS federated_wave_memberships (
+        wave_id       TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        membership_id TEXT NOT NULL,
+        PRIMARY KEY (wave_id, user_id)
       );
       CREATE TABLE IF NOT EXISTS wave_servers_order (
         wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
@@ -4354,6 +4369,35 @@ export class DatabaseSQLite {
       const rcols = this.db.prepare('PRAGMA table_info(remote_pings)').all().map(c => c.name);
       if (rcols.length && !rcols.includes('version')) {
         this.db.exec('ALTER TABLE remote_pings ADD COLUMN version INTEGER');
+      }
+      const mcols = this.db.prepare('PRAGMA table_info(wave_remote_members)').all().map(c => c.name);
+      if (mcols.length && !mcols.includes('membership_id')) {
+        this.db.exec('ALTER TABLE wave_remote_members ADD COLUMN membership_id TEXT');
+      }
+      // Review 3B: tables from an earlier 3B build (never released) take the
+      // same shape as a fresh install.
+      const xcols = this.db.prepare('PRAGMA table_info(wave_remote_member_removals)').all().map(c => c.name);
+      if (xcols.length && !xcols.includes('remote_user_id')) {
+        this.db.exec('ALTER TABLE wave_remote_member_removals ADD COLUMN remote_user_id TEXT');
+      }
+      const tpk = this.db.prepare('PRAGMA table_info(federated_ping_tombstones)').all().filter(c => c.pk > 0).map(c => c.name);
+      if (tpk.length && !tpk.includes('sender_node')) {
+        this.db.transaction(() => {
+          this.db.exec(`
+            CREATE TABLE federated_ping_tombstones_new (
+              wave_id     TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+              ping_id     TEXT NOT NULL,
+              sender_node TEXT NOT NULL,
+              created_at  TEXT NOT NULL,
+              PRIMARY KEY (wave_id, ping_id, sender_node)
+            );
+            INSERT INTO federated_ping_tombstones_new (wave_id, ping_id, sender_node, created_at)
+              SELECT wave_id, ping_id, sender_node, created_at FROM federated_ping_tombstones;
+            DROP TABLE federated_ping_tombstones;
+            ALTER TABLE federated_ping_tombstones_new RENAME TO federated_ping_tombstones;
+            CREATE INDEX IF NOT EXISTS idx_federated_ping_tombstones_created ON federated_ping_tombstones(created_at);
+          `);
+        })();
       }
     }
 
@@ -9282,7 +9326,10 @@ export class DatabaseSQLite {
       authorId: rd.authorId,
       content: rd.content,
       privacy: null,
-      version: 1,
+      version: rd.version ?? 1,
+      // Batch 3B: the version as held (null if never said), for the history
+      // this server hands on; `version` above is for display.
+      remoteVersion: rd.version,
       createdAt: rd.createdAt,
       editedAt: rd.editedAt,
       deleted: rd.deleted,
@@ -11430,6 +11477,7 @@ export class DatabaseSQLite {
       createdAt: r.created_at,
       editedAt: r.edited_at,
       deleted: !!r.deleted,
+      version: Number.isInteger(r.version) ? r.version : null,
       reactions: JSON.parse(r.reactions || '{}'),
       cachedAt: r.cached_at,
       updatedAt: r.updated_at,
@@ -11541,9 +11589,9 @@ export class DatabaseSQLite {
     // v2.122.0 — the expiry travels with the ping. One already past is stored
     // as gone, so a late delivery or a backfill cannot bring it back.
     // Batch 3B: so is one whose delete arrived first (a tombstone), whatever
-    // path brings it.
+    // path brings it, from a server that may delete it.
     const expiry = normaliseExpiry(expiresAt);
-    const gone = (expiry && expiry <= now) || (!held && this.hasPingTombstone(waveId, id));
+    const gone = (expiry && expiry <= now) || (!held && this.pingTombstoneApplies(waveId, id, authorNode));
 
     const result = this.db.prepare(`
       INSERT INTO remote_pings (id, wave_id, origin_wave_id, origin_node, author_id, author_node, parent_id, content, created_at, edited_at, reactions, cached_at, updated_at, expires_at, deleted,
@@ -11604,8 +11652,24 @@ export class DatabaseSQLite {
       .run(waveId, String(pingId).slice(0, 300), senderNode, new Date().toISOString());
   }
 
-  hasPingTombstone(waveId, pingId) {
-    return !!this.db.prepare('SELECT 1 FROM federated_ping_tombstones WHERE wave_id = ? AND ping_id = ?').get(waveId, pingId);
+  /** Did `senderNode` itself delete `pingId` in `waveId` before it arrived? */
+  hasPingTombstone(waveId, pingId, senderNode) {
+    return !!this.db.prepare('SELECT 1 FROM federated_ping_tombstones WHERE wave_id = ? AND ping_id = ? AND sender_node = ?')
+      .get(waveId, pingId, senderNode);
+  }
+
+  /**
+   * Is the ping arriving deleted? Only by a tombstone from a server that may
+   * delete it: on a copy, the wave's own server (it speaks for the whole
+   * wave); anywhere, the author's own server. Another server's early delete
+   * counts for nothing (review 3B).
+   */
+  pingTombstoneApplies(waveId, pingId, authorNode) {
+    return !!this.db.prepare(`
+      SELECT 1 FROM federated_ping_tombstones t JOIN waves w ON w.id = t.wave_id
+       WHERE t.wave_id = ? AND t.ping_id = ?
+         AND ((w.origin_node IS NOT NULL AND t.sender_node = w.origin_node) OR t.sender_node = ?)
+    `).get(waveId, pingId, authorNode || '');
   }
 
   /** Longer than any sender retries (7 days), as the inbox receipts. */
@@ -14174,6 +14238,19 @@ export class DatabaseSQLite {
    * remember it. A list without a number (a server before 3B) applies only
    * while no numbered list has been.
    */
+  /**
+   * On a copy: replace the list of a wave's servers if `seq` is newer, and
+   * remember `seq` with it, as one operation (review 3B: the number was kept
+   * even if the list then failed to store).
+   */
+  replaceFederatedWaveServersIfNewer(waveId, seq, names) {
+    return this.db.transaction(() => {
+      if (!this.takeWaveServersSeq(waveId, seq)) return false;
+      this.setFederatedWaveServers(waveId, names);
+      return true;
+    })();
+  }
+
   takeWaveServersSeq(waveId, seq) {
     const held = this.db.prepare('SELECT seq FROM wave_servers_order WHERE wave_id = ?').get(waveId);
     if (!Number.isInteger(seq) || seq < 1) return !held;
@@ -18275,21 +18352,46 @@ export class DatabaseSQLite {
   // ---- Batch 3B: removed stays removed ----
 
   /** Someone elsewhere was removed from, or left, a wave here. */
-  recordWaveRemoteMemberRemoval(waveId, nodeName, handle) {
-    this.db.prepare(`INSERT INTO wave_remote_member_removals (wave_id, node_name, handle, removed_at) VALUES (?, ?, ?, ?)
-                     ON CONFLICT (wave_id, node_name, handle) DO UPDATE SET removed_at = excluded.removed_at`)
-      .run(waveId, nodeName, String(handle).toLowerCase(), new Date().toISOString());
+  recordWaveRemoteMemberRemoval(waveId, nodeName, handle, remoteUserId = null) {
+    const uid = typeof remoteUserId === 'string' && remoteUserId ? remoteUserId.slice(0, 100) : null;
+    this.db.prepare(`INSERT INTO wave_remote_member_removals (wave_id, node_name, handle, remote_user_id, removed_at) VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT (wave_id, node_name, handle) DO UPDATE SET removed_at = excluded.removed_at,
+                       remote_user_id = COALESCE(excluded.remote_user_id, wave_remote_member_removals.remote_user_id)`)
+      .run(waveId, nodeName, String(handle).toLowerCase(), uid, new Date().toISOString());
   }
 
-  isWaveRemoteMemberRemoved(waveId, nodeName, handle) {
-    return !!this.db.prepare('SELECT 1 FROM wave_remote_member_removals WHERE wave_id = ? AND node_name = ? AND handle = ?')
-      .get(waveId, nodeName, String(handle).toLowerCase());
+  /** Removed (or left) by handle, or by their id on their server when one was known. */
+  isWaveRemoteMemberRemoved(waveId, nodeName, { handle = null, userId = null } = {}) {
+    return !!this.db.prepare(`SELECT 1 FROM wave_remote_member_removals WHERE wave_id = ? AND node_name = ?
+                                AND (handle = ? OR (remote_user_id IS NOT NULL AND remote_user_id = ?))`)
+      .get(waveId, nodeName, handle == null ? null : String(handle).toLowerCase(), userId == null ? null : String(userId));
   }
 
   /** Only an accepted invitation brings them back. */
-  clearWaveRemoteMemberRemoval(waveId, nodeName, handle) {
-    this.db.prepare('DELETE FROM wave_remote_member_removals WHERE wave_id = ? AND node_name = ? AND handle = ?')
-      .run(waveId, nodeName, String(handle).toLowerCase());
+  clearWaveRemoteMemberRemoval(waveId, nodeName, handle, remoteUserId = null) {
+    this.db.prepare(`DELETE FROM wave_remote_member_removals WHERE wave_id = ? AND node_name = ?
+                       AND (handle = ? OR (remote_user_id IS NOT NULL AND remote_user_id = ?))`)
+      .run(waveId, nodeName, String(handle).toLowerCase(), typeof remoteUserId === 'string' ? remoteUserId : null);
+  }
+
+  /** On a wave's server: which acceptance this membership came from. */
+  setWaveRemoteMembershipId(waveId, nodeName, handle, membershipId) {
+    this.db.prepare('UPDATE wave_remote_members SET membership_id = ? WHERE wave_id = ? AND node_name = ? AND handle = ?')
+      .run(membershipId, waveId, nodeName, String(handle).toLowerCase());
+  }
+
+  /** On a copy: the wave's server's id for this person's membership, sent with a leave. */
+  setFederatedMembership(waveId, userId, membershipId) {
+    this.db.prepare(`INSERT INTO federated_wave_memberships (wave_id, user_id, membership_id) VALUES (?, ?, ?)
+                     ON CONFLICT (wave_id, user_id) DO UPDATE SET membership_id = excluded.membership_id`).run(waveId, userId, membershipId);
+  }
+
+  getFederatedMembership(waveId, userId) {
+    return this.db.prepare('SELECT membership_id FROM federated_wave_memberships WHERE wave_id = ? AND user_id = ?').get(waveId, userId)?.membership_id || null;
+  }
+
+  clearFederatedMembership(waveId, userId) {
+    this.db.prepare('DELETE FROM federated_wave_memberships WHERE wave_id = ? AND user_id = ?').run(waveId, userId);
   }
 
   /** The origin withdrew it: drop the question it put to this person. */

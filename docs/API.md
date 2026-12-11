@@ -1892,7 +1892,7 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
 
 - **`GET /api/waves/:id`** → `travellers: [{ address: 'h@server', handle, nodeName, displayName, avatar, joinedAt }]` on the wave's own server, for its people (same rule as `invited`).
 - **`DELETE /api/waves/:id/travellers/:address`**, the owner, a wave admin or a group admin → `{ success, removed, remainingThere }`. 409 `NOT_ALLIED` / `NODE_OUTDATED`, 502 `NODE_UNREACHABLE` (nothing changed). At `remainingThere: 0` the wave is no longer sent there.
-- **`DELETE /api/waves/:id/participants/:userId`** on a copy of a wave from another server: only yourself (403 `NOT_ORIGIN` otherwise); the wave's server is told (inbox `wave_member_left { originWaveId, handle, remaining }`), and a copy nobody is in is deleted.
+- **`DELETE /api/waves/:id/participants/:userId`** on a copy of a wave from another server: only yourself (403 `NOT_ORIGIN` otherwise); the wave's server is told (inbox `wave_member_left { originWaveId, handle, remaining, membershipId? }`; since Batch 3B `membershipId` is the one the invitation answer gave, and a leave naming an earlier membership changes nothing), and a copy nobody is in is deleted.
 - **Federation, `POST /api/federation/wave-members/remove`** (signed) `{ originWaveId, handle }`, from the wave's server only → `{ ok, removed, remaining }`; 404 `NO_COPY` from anyone else.
 - **`POST /api/federation/wave-invitations/answer`** takes `user: { id, displayName, avatar }` with an acceptance.
 - **End-to-end encryption on one server (v2.143.0).**
@@ -1959,7 +1959,7 @@ People on other servers are asked, on their own server. Nothing of the wave is s
 - **`GET /api/wave-invitations`** includes invitations from other servers: `{ id: 'finv-…', kind: 'federated', waveTitle, originNode, invitedBy: { id, handle: 'h@server', displayName, avatar }, members: [], memberCount, createdAt, expiresAt }`.
 - **`POST /api/wave-invitations/finv-…/accept`** answers the wave's server first; only then is the wave made here and its history fetched → `{ success, wave }`. 410 `INVITATION_GONE` (withdrawn, expired or the wave deleted; the invitation is removed), 409 `ORIGIN_OUTDATED` (that server runs a version before v2.137.0), 409 `NOT_ALLIED`, 502 `ORIGIN_UNREACHABLE` (kept; try again), 403 if either has blocked the other since.
 - **`POST /api/wave-invitations/finv-…/decline`** `{ block? }` tells the wave's server no, never whether it was a block. A block of someone on another server is kept by their address (`remote_blocks`).
-- **Federation, `POST /api/federation/wave-invitations/answer`** (signed) `{ originWaveId, handle, accepted }`, from the invitee's server → `{ ok, accepted, wave? }`. Answered only if this server asked that person on that server (404 `INVITATION_GONE` otherwise); accepting makes the server one of the wave's (`wave_federation`), so it gets pings and may fetch the history (`/api/federation/wave-backfill`). Accepting consumes the invitation in the same transaction as the server and its messages, so a 500 leaves it to be answered again (CORTEX-FED-002).
+- **Federation, `POST /api/federation/wave-invitations/answer`** (signed) `{ originWaveId, handle, accepted }`, from the invitee's server → `{ ok, accepted, membershipId?, wave? }` (`membershipId` since Batch 3B: the acceptance's own id, sent back with a later leave). Answered only if this server asked that person on that server (404 `INVITATION_GONE` otherwise); accepting makes the server one of the wave's (`wave_federation`), so it gets pings and may fetch the history (`/api/federation/wave-backfill`). Accepting consumes the invitation in the same transaction as the server and its messages, so a 500 leaves it to be answered again (CORTEX-FED-002).
 - **Inbox `wave_invite`** carries `invitedBy` and `memberCount`; the receiver stores a question (no copy, no participant), declines silently if the invitee blocked the inviter, and answers at once if they are already in it. **Inbox `wave_invite_withdrawn`** `{ originWaveId, handle }` removes the question.
 - **`POST /api/users/:id/block`** works for someone on another server (`id` from `remote_users`); `GET /api/users/blocked` lists them with `nodeName`. Before v2.137.0 such a block failed its foreign key and was not saved.
 
@@ -3896,9 +3896,9 @@ Receive signed messages from other servers. This is the main entry point for fed
 | Type | Description | Payload |
 |------|-------------|---------|
 | `wave_invite` | Invite local user to federated wave | `{ wave, participants, invitedUserHandle }` |
-| `new_ping` | New ping in federated wave | `{ ping, originWaveId, author }` |
+| `new_ping` | New ping in federated wave. To the wave's own server, `author.id` and `author.handle` are required (Batch 3B): a post that doesn't name its author is refused, as is one by someone removed from or who left the wave. | `{ ping, originWaveId, author }` |
 | `ping_edited` | Ping edited. From the wave's server to a copy, or (Batch 3B) from a copy's server to the wave's server for one of its own people's pings, which the wave's server then relays. Applied only if newer than the text held (`version`, else `editedAt`). | `{ pingId, originWaveId, content, editedAt, version }` |
-| `ping_deleted` | Ping deleted, in the same two directions. A delete for a ping not held yet is kept as a tombstone, so the ping is stored deleted when it arrives (Batch 3B). | `{ pingId, originWaveId }` |
+| `ping_deleted` | Ping deleted, in the same two directions. A delete for a ping not held yet is kept as a tombstone under the sender's name, so the ping is stored deleted when it arrives if that server may delete it: the wave's own server (on a copy) or the author's (Batch 3B). | `{ pingId, originWaveId }` |
 | `user_profile` | User profile update | `{ user }` |
 | `heartbeat` | Connectivity test | `{}` |
 

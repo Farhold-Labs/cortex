@@ -20277,12 +20277,12 @@ async function answerRemoteWaveInvitation(originNode, originWaveId, handle, acce
  * (v2.138.0): tell the wave's server, so it stops listing them and, once
  * nobody here is left, stops sending the wave here. Queued if unreachable.
  */
-function tellOriginMemberLeft(copy, handle, remaining) {
+function tellOriginMemberLeft(copy, handle, remaining, membershipId = null) {
   if (!FEDERATION_ENABLED || !copy?.originNode || !handle) return;
   const node = db.getFederationNodeByName(copy.originNode);
   if (!federationMayQueue(node)) return;
   const envelope = createFederationEnvelope(`wave-member-left-${uuidv4()}`, 'wave_member_left',
-    { originWaveId: copy.originWaveId, handle, remaining });
+    { originWaveId: copy.originWaveId, handle, remaining, ...(membershipId ? { membershipId } : {}) });
   sendFederation(node.nodeName, 'wave_member_left', envelope);
 }
 
@@ -20427,7 +20427,8 @@ function travellerPingRefusal(wave, ping, sourceNode, { editing }) {
   if (ping.authorNode !== sourceNode.nodeName) return 'not a ping of the sender\'s people';
   if (editing) {
     const who = db.getRemoteUser(ping.authorId);
-    if (who && who.nodeName === sourceNode.nodeName && db.isWaveRemoteMemberRemoved(wave.id, sourceNode.nodeName, who.handle)) {
+    const handle = who && who.nodeName === sourceNode.nodeName ? who.handle : null;
+    if (db.isWaveRemoteMemberRemoved(wave.id, sourceNode.nodeName, { handle, userId: ping.authorId })) {
       return 'author is no longer in this wave';
     }
   }
@@ -22063,14 +22064,22 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
       case 'wave_member_left': {
         // Someone on sourceNode left our wave (v2.138.0). Only a server in
         // the wave can say so, and only about its own people.
-        const { originWaveId, handle, remaining } = payload || {};
+        const { originWaveId, handle, remaining, membershipId } = payload || {};
         if (typeof originWaveId !== 'string' || typeof handle !== 'string') { reject('malformed payload'); break; }
         const ours = db.getWave(originWaveId);
         if (!ours || ours.federationState !== 'origin') { reject('not a wave of ours'); break; }
         if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) { reject('sender is not in this wave'); break; }
+        // Review 3B: a leave from an earlier membership, arriving after they
+        // were invited again and accepted, is not about this one. It changes
+        // nothing: no removal, no record, no renewal, no server dropped.
+        const member = db.getWaveRemoteMember(ours.id, sourceNode.nodeName, handle);
+        if (member?.membership_id && typeof membershipId === 'string' && membershipId !== member.membership_id) {
+          console.log(`ℹ️ ${type} from ${sourceNode.nodeName} is for an earlier membership in ${ours.id} — no change`);
+          break;
+        }
         const wasListed = db.removeWaveRemoteMember(ours.id, sourceNode.nodeName, handle);
         // Batch 3B: they left; a post in their name doesn't put them back.
-        if (!/[@\s]/.test(handle) && handle.length <= 64) db.recordWaveRemoteMemberRemoval(ours.id, sourceNode.nodeName, handle);
+        if (!/[@\s]/.test(handle) && handle.length <= 64) db.recordWaveRemoteMemberRemoval(ours.id, sourceNode.nodeName, handle, member?.remote_user_id);
         // Batch 3B: "nobody is left there" is as of when it was sent. A report
         // that arrives late, after someone else there accepted, must not drop
         // their server: it is dropped only if nobody of it is listed here now.
@@ -22339,7 +22348,15 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // and delivered after it, or one their server sends anyway. It is
         // judged as things are now (R4.2); only a new invitation, accepted,
         // brings them back.
-        if (isOriginServer && typeof author?.handle === 'string' && db.isWaveRemoteMemberRemoved(localWave.id, sourceNode.nodeName, author.handle)) {
+        // Review 3B: that needs to know who wrote it. On our wave a server's
+        // post names its author, by id and handle, as every Cortex server
+        // does; one that doesn't can't be checked, and is refused.
+        if (isOriginServer && (typeof author?.handle !== 'string' || !author.handle || typeof author?.id !== 'string' || !author.id)) {
+          console.warn(`[federation] ${sourceNode.nodeName} sent a ping into wave ${localWave.id} without saying who wrote it — refused`);
+          reject('author not identified');
+          break;
+        }
+        if (isOriginServer && db.isWaveRemoteMemberRemoved(localWave.id, sourceNode.nodeName, { handle: author.handle, userId: author.id })) {
           console.warn(`[federation] ${sourceNode.nodeName} sent a ping by someone no longer in wave ${localWave.id} — refused`);
           reject('author is no longer in this wave');
           break;
@@ -22500,7 +22517,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         }
         if (!existingPing) {
           // Batch 3B (G9): deleted before it arrived: nothing to edit, ever.
-          if (db.hasPingTombstone(editLocalWave.id, editPingId)) break;
+          // Only the sender's own early delete settles it (review 3B): another
+          // server's says nothing about this ping.
+          if (db.hasPingTombstone(editLocalWave.id, editPingId, sourceNode.nodeName)) break;
           // Not here yet: not acknowledged, so the sender tries again later,
           // when the ping has had time to come. Until 3B it was dropped and
           // marked processed, and the edit was lost.
@@ -22825,7 +22844,10 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         if (!doomedPing) {
           // Batch 3B (G9, owner decision 2026-12-09): the delete came first.
           // Kept, so the ping is stored deleted whenever it comes. Until 3B
-          // it was dropped, and the ping arriving later was shown.
+          // it was dropped, and the ping arriving later was shown. Kept under
+          // the sender's name: it counts only for a ping that server may
+          // delete, which is judged when the ping arrives
+          // (db.pingTombstoneApplies; review 3B).
           db.addPingTombstone(deleteLocalWave.id, deletePingId, sourceNode.nodeName);
           console.log(`🪦 ${deletePingId} in ${deleteLocalWave.id} deleted before it arrived; kept as a tombstone`);
           break;
@@ -23085,6 +23107,7 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   const user = db.findUserByHandle(handle);
   let removed = false;
   if (user && user.handle?.toLowerCase() === handle.toLowerCase() && participation.isParticipant(copy.id, user.id)) {
+    db.clearFederatedMembership(copy.id, user.id);
     participation.removeParticipant(copy.id, user.id);
     removed = true;
     broadcastToWave(copy.id, { type: 'participant_removed', waveId: copy.id, userId: user.id, removedBy: null, wasSelf: false });
@@ -23142,6 +23165,7 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   // invitation is consumed with them, so a rollback leaves it to be answered
   // again. It is looked up again here: the check above awaited, and another
   // answer may have consumed it, or it may have expired, meanwhile.
+  const membershipId = uuidv4();
   const joined = commitWithOutbox(() => {
     const still = db.findRemoteWaveInvitation(wave.id, sourceNode.nodeName, handle);
     if (!still || still.id !== invitation.id || !db.deleteRemoteWaveInvitation(invitation.id)) return false;
@@ -23151,13 +23175,16 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
     // invitation asked and accepted is the one thing that brings back
     // someone who was removed or left.
     const who = req.body.user || {};
-    db.clearWaveRemoteMemberRemoval(wave.id, sourceNode.nodeName, handle);
+    db.clearWaveRemoteMemberRemoval(wave.id, sourceNode.nodeName, handle, typeof who.id === 'string' ? who.id.slice(0, 100) : null);
     db.addWaveRemoteMember(wave.id, {
       nodeName: sourceNode.nodeName, handle,
       remoteUserId: typeof who.id === 'string' ? who.id.slice(0, 100) : null,
       displayName: typeof who.displayName === 'string' ? sanitizeInput(who.displayName).slice(0, 100) : null,
       avatar: typeof who.avatar === 'string' ? who.avatar.slice(0, 8) : null,
     });
+    // Review 3B: this acceptance's own id; their server sends it with a
+    // leave, so a late leave from an earlier membership can be told apart.
+    db.setWaveRemoteMembershipId(wave.id, sourceNode.nodeName, handle, membershipId);
     broadcastToWave(wave.id, { type: 'wave_updated', wave: { id: wave.id } });
     if (encryptedWave) announceWaveServers(wave.id);
     return true;
@@ -23167,6 +23194,7 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   res.json({
     ok: true,
     accepted: true,
+    membershipId,
     wave: {
       id: wave.id,
       title: wave.title,
@@ -25915,6 +25943,10 @@ function buildWaveBroadcastPayload(wave) {
         editedAt: d.editedAt || d.edited_at,
         reactions,
         expiresAt: d.expiresAt || null,
+        // Batch 3B (review): the version held, so a copy that has newer text
+        // keeps it. Only a version known: a traveller's ping held without
+        // one says nothing.
+        ...(() => { const v = d.isRemote ? d.remoteVersion : d.version; return Number.isInteger(v) ? { version: v } : {}; })(),
         author: {
           id: d.authorId || d.author_id,
           handle: d.sender_handle,
@@ -26302,7 +26334,8 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
   // The removal here and the notice to the wave's servers commit together (CORTEX-FED-002).
   commitWithOutbox(() => {
     // Batch 3B: removed stays removed, whatever arrives later in their name.
-    db.recordWaveRemoteMemberRemoval(wave.id, parsed.nodeName, parsed.handle);
+    db.recordWaveRemoteMemberRemoval(wave.id, parsed.nodeName, parsed.handle,
+      db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle)?.remote_user_id);
     if (db.removeWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle) && db.isWaveEncrypted(wave.id)) {
       db.markWaveRekeyNeeded(wave.id); notifyRekeyNeeded([wave.id]); // v2.153.0
     }
@@ -27731,6 +27764,10 @@ async function acceptFederatedInvitation(req, res, invitation) {
   }
   participation.addParticipant(localWave.id, user.id);
   db.addWaveFederationNode(localWave.id, originNode.nodeName);
+  // Review 3B: sent with a leave, so the wave's server knows which membership it ends.
+  const membershipId = answer.body?.membershipId;
+  if (typeof membershipId === 'string' && membershipId.length <= 100) db.setFederatedMembership(localWave.id, user.id, membershipId);
+  else db.clearFederatedMembership(localWave.id, user.id);
   if (origin.encrypted === true) storeWaveServers(localWave, originNode.nodeName, origin.servers, origin.serversSeq); // v2.154.0
   db.deleteFederatedWaveInvitation(invitation.id);
   broadcastToUser(user.id, { type: 'wave_invitations_changed' });
@@ -28155,7 +28192,8 @@ app.delete('/api/waves/:id/participants/:userId', authenticateToken, guardAsyncR
     const remaining = commitWithOutbox(() => {
       const me = db.findUserById(userId);
       const left = participation.getWaveParticipants(waveId).filter(id => id !== userId).length;
-      tellOriginMemberLeft(wave, me?.handle, left);
+      tellOriginMemberLeft(wave, me?.handle, left, db.getFederatedMembership(waveId, userId));
+      db.clearFederatedMembership(waveId, userId);
       participation.removeParticipant(waveId, userId);
       broadcastToWave(waveId, { type: 'participant_removed', waveId, userId, removedBy: userId, wasSelf: true });
       return left;
@@ -28767,10 +28805,11 @@ function waveServersList(waveId) {
  */
 function storeWaveServers(copy, originNode, list, seq) {
   if (!Array.isArray(list)) return;
-  if (!db.takeWaveServersSeq(copy.id, seq)) return;
   const me = currentNodeName();
   const names = list.filter(n => typeof n === 'string' && n.length > 0 && n.length <= 255 && n !== me).slice(0, 200);
-  db.setFederatedWaveServers(copy.id, [...new Set([originNode, ...names])]);
+  // The list and its number, together (review 3B): accepting an invitation
+  // calls this outside any inbox transaction.
+  db.replaceFederatedWaveServersIfNewer(copy.id, seq, [...new Set([originNode, ...names])]);
 }
 
 function announceWaveServers(waveId) {

@@ -268,8 +268,8 @@ if (lab.isolate(__filename)) {
   });
   cf('[3B S6] counterfactual: without the removal record, the late post puts him back', { timeout: 240000 }, async (t) => {
     const { listed } = await lateRemovedPost(t, { patches: { a: [[
-      "if (isOriginServer && typeof author?.handle === 'string' && db.isWaveRemoteMemberRemoved(",
-      "if (false && isOriginServer && typeof author?.handle === 'string' && db.isWaveRemoteMemberRemoved("]] } });
+      'if (isOriginServer && db.isWaveRemoteMemberRemoved(',
+      'if (false && isOriginServer && db.isWaveRemoteMemberRemoved(']] } });
     assert.equal(listed, true);
   });
 
@@ -331,7 +331,175 @@ if (lab.isolate(__filename)) {
     assert.ok(!s.includes('c.example'), `b counts c in the wave again: ${JSON.stringify(s)}`);
   });
   cf('[3B S8] counterfactual: without the numbers, the late list puts c back', { timeout: 240000 }, async (t) => {
-    const s = await lateServerList(t, { patches: { b: [['  if (!db.takeWaveServersSeq(copy.id, seq)) return;\n', '']] } });
+    const s = await lateServerList(t, { filePatches: { b: { 'database-sqlite.js': [['      if (!this.takeWaveServersSeq(waveId, seq)) return false;\n', '']] } } });
     assert.ok(s.includes('c.example'), JSON.stringify(s));
+  });
+  // ------------------------------------------------- review 3B (2026-12-11)
+
+  // Finding 1: an early delete counts only from a server that may delete the
+  // ping. c's delete of bob's ping, before bob's ping reaches a, must not
+  // keep bob's ping from a and the other copies, nor settle bob's own edit
+  // that also comes first.
+  async function foreignEarlyDelete(t, opts = {}) {
+    const L = await three(t, { ...opts, extra: { c: LAB_IPC } });
+    const w = await sharedThree(L);
+    L.fault('a', 'cacheRemotePing'); // bob's ping fails on a once: retried in 5 minutes
+    const id = await post(L, 'b', 'bob', w.copies.b, 'bob, on his way');
+    await answered(L, 'b', 'a', 'new_ping', 1);
+    L.nodes.c.child.send({ labSend: { to: 'a.example', type: 'ping_deleted', payload: { pingId: id, originWaveId: w.id } } });
+    await L.waitFor(() => L.link('c', 'a').inbox('ping_deleted').some(e => e.status !== null), 'c\'s early delete answered');
+    await edit(L, 'b', 'bob', id, 'bob, arrived');
+    await passTime(L, [1]);
+    await answered(L, 'b', 'a', 'ping_edited', 1);
+    const bEdit = L.link('b', 'a').inbox('ping_edited')[0].status;
+    assert.equal(remote(L, 'a', id), null, 'the ping had not arrived yet');
+    await passTime(L, [6, 6, 16]);
+    await arrive(L, () => remote(L, 'a', id), 'bob\'s ping on a');
+    await tick(L);
+    return { L, id, bEdit, onA: remote(L, 'a', id) };
+  }
+  test('[3B review] another server\'s early delete does not keep a traveller\'s ping away', { timeout: 300000 }, async (t) => {
+    const { L, id, bEdit, onA } = await foreignEarlyDelete(t);
+    assert.equal(bEdit, 409, 'bob\'s early edit waits ("not yet"), not settled by c\'s tombstone');
+    assert.equal(onA.deleted, 0, `bob's ping arrived deleted on a: ${JSON.stringify(onA)}`);
+    await arrive(L, () => remote(L, 'a', id)?.content.includes('arrived'), 'bob\'s edit applied on a');
+    await arrive(L, () => remote(L, 'c', id)?.content.includes('arrived'), 'bob\'s ping and edit on c');
+  });
+  cf('[3B review] counterfactual: a tombstone from any server keeps the ping away', { timeout: 300000 }, async (t) => {
+    const { onA } = await foreignEarlyDelete(t, { filePatches: { a: { 'database-sqlite.js': [[
+      'AND ((w.origin_node IS NOT NULL AND t.sender_node = w.origin_node) OR t.sender_node = ?)', 'AND (? IS NOT NULL)']] } } });
+    assert.equal(onA.deleted, 1, JSON.stringify(onA));
+  });
+
+  // Finding 2: removal holds for an author the post can't name, or names
+  // under another handle.
+  async function removedUnnamed(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, extra: { b: LAB_IPC }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    const r = await L.api('a', 'DELETE', `/api/waves/${w.id}/travellers/${encodeURIComponent('bob@b.example')}`, { as: 'alice' });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const at = new Date().toISOString();
+    // Unnamed (no handle, no server: the ping's own authorId), no author at
+    // all, and bob's id under another handle.
+    for (const [pid, author] of [
+      ['lab-noname-1', { id: 'u-bob-b' }],
+      ['lab-noauthor-1', null],
+      ['lab-rename-1', { id: 'u-bob-b', handle: 'bobby', nodeName: 'b.example' }],
+    ]) L.nodes.b.child.send({ labSend: { to: 'a.example', type: 'new_ping', payload: { ping: { id: pid, authorId: 'u-bob-b', content: `as ${pid}`, createdAt: at }, originWaveId: w.id, author } } });
+    await L.waitFor(() => L.link('b', 'a').inbox('new_ping').filter(e => e.status !== null).length >= 3, 'all three answered');
+    await tick(L);
+    return {
+      stored: L.sql('a', "SELECT id FROM remote_pings WHERE id IN ('lab-noname-1', 'lab-noauthor-1', 'lab-rename-1') AND deleted = 0").map(x => x.id),
+      receipts: L.sql('a', "SELECT status, last_error FROM federation_inbox_receipts WHERE source_node = 'b.example' AND envelope_id LIKE 'lab-%'"),
+    };
+  }
+  test('[3B review] a removed traveller is not back by a post without a handle, or under another', { timeout: 240000 }, async (t) => {
+    const { stored, receipts } = await removedUnnamed(t);
+    assert.deepEqual(stored, [], 'a post by someone removed was taken');
+    assert.equal(receipts.length, 3);
+    assert.ok(receipts.every(x => x.status === 'rejected'), JSON.stringify(receipts));
+  });
+  cf('[3B review] counterfactual: by handle alone, the unnamed and renamed posts are taken', { timeout: 240000 }, async (t) => {
+    const { stored } = await removedUnnamed(t, {
+      patches: { a: [["if (isOriginServer && (typeof author?.handle !== 'string'", "if (false && isOriginServer && (typeof author?.handle !== 'string'"]] },
+      filePatches: { a: { 'database-sqlite.js': [['AND (handle = ? OR (remote_user_id IS NOT NULL AND remote_user_id = ?))`)\n      .get(', 'AND (handle = ? OR ? IS NULL)`)\n      .get(']] } },
+    });
+    // Without an author at all the old code fails (and retries) rather than
+    // storing it; the two that name bob badly are taken.
+    assert.deepEqual([...stored].sort(), ['lab-noname-1', 'lab-rename-1'], JSON.stringify(stored));
+  });
+
+  // Finding 3: a leave from an earlier membership, arriving after the person
+  // was removed, invited again and accepted, leaves the new one alone.
+  async function staleLeave(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const first = member()?.membership_id;
+    // bob leaves; the notice fails on a once, and is retried in 5 minutes.
+    L.fault('a', 'getWaveRemoteMember');
+    const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+    assert.ok(left.status < 300, JSON.stringify(left.body));
+    await answered(L, 'b', 'a', 'wave_member_left', 1);
+    assert.ok(member(), 'still listed: the leave has not been taken yet');
+    // Meanwhile the owner removes him, invites him again, and he accepts.
+    const r = await L.api('a', 'DELETE', `/api/waves/${w.id}/travellers/${encodeURIComponent('bob@b.example')}`, { as: 'alice' });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    await inviteAndAccept(L, { origin: 'a', owner: 'alice', waveId: w.id, title: w.title, node: 'b', handle: 'bob' });
+    const second = member()?.membership_id;
+    assert.ok(first && second && first !== second, `two memberships: ${first} ${second}`);
+    // The old leave arrives last.
+    await passTime(L, [6, 16, 26]);
+    await L.waitFor(() => L.link('b', 'a').inbox('wave_member_left').some(e => e.status === 200), 'the old leave taken');
+    await tick(L);
+    return {
+      listed: !!member(),
+      removed: L.sql('a', 'SELECT 1 FROM wave_remote_member_removals WHERE wave_id = ? AND handle = ?', w.id, 'bob').length > 0,
+    };
+  }
+  test('[3B review] a late leave from an earlier membership does not end the new one', { timeout: 300000 }, async (t) => {
+    const { listed, removed } = await staleLeave(t);
+    assert.equal(listed, true, 'bob removed by his own old leave');
+    assert.equal(removed, false, 'a removal recorded for a membership that stands');
+  });
+  cf('[3B review] counterfactual: without the membership id, the old leave ends the new membership', { timeout: 300000 }, async (t) => {
+    const { listed } = await staleLeave(t, { patches: { a: [[
+      "if (member?.membership_id && typeof membershipId === 'string' && membershipId !== member.membership_id) {",
+      'if (false) {']] } });
+    assert.equal(listed, false);
+  });
+
+  // Finding 4: the history a broadcast carries has the version held.
+  async function broadcastVersion(t, opts = {}) {
+    const L = await two(t, opts);
+    const made = await L.api('a', 'POST', '/api/waves', { as: 'alice', body: { title: 'Versioned broadcast', privacy: 'private' } });
+    assert.ok(made.body?.id, JSON.stringify(made.body));
+    const id = await post(L, 'a', 'alice', made.body.id, 'draft one');
+    await edit(L, 'a', 'alice', id, 'draft two');
+    await edit(L, 'a', 'alice', id, 'draft three');
+    const v = L.sql('a', 'SELECT version FROM pings WHERE id = ?', id)[0].version;
+    assert.ok(v >= 3, `version on a: ${v}`);
+    const r = await L.api('a', 'POST', `/api/waves/${made.body.id}/broadcast`, { as: 'admin', body: { everyone: true } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    await arrive(L, () => remote(L, 'b', id), 'the broadcast\'s history on b');
+    return { v, held: L.sql('b', 'SELECT version, content FROM remote_pings WHERE id = ?', id)[0] };
+  }
+  test('[3B review] a broadcast\'s history carries each ping\'s version', { timeout: 180000 }, async (t) => {
+    const { v, held } = await broadcastVersion(t);
+    assert.equal(held.version, v, JSON.stringify(held));
+    assert.ok(held.content.includes('three'));
+  });
+  cf('[3B review] counterfactual: without it, the copy holds no version', { timeout: 180000 }, async (t) => {
+    const { held } = await broadcastVersion(t, { patches: { a: [[
+      '...(() => { const v = d.isRemote ? d.remoteVersion : d.version; return Number.isInteger(v) ? { version: v } : {}; })(),', '']] } });
+    assert.equal(held.version, null, JSON.stringify(held));
+  });
+
+  // Finding 5: accepting an invitation keeps a list of servers and its number
+  // together: if the list can't be stored, neither is the number.
+  async function acceptListFails(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
+    L.sql('a', 'UPDATE waves SET encrypted = 1 WHERE id = ?', w.id);
+    L.fault('b', 'setFederatedWaveServers');
+    const r = await L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bea@b.example'] } });
+    assert.ok(r.status < 300, JSON.stringify(r.body));
+    const inv = await L.waitFor(async () => ((await L.api('b', 'GET', '/api/wave-invitations', { as: 'bea' })).body?.invitations || [])[0], 'bea invited');
+    const acc = await L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bea' });
+    assert.ok(acc.status >= 500, `the fault fired on accepting: ${acc.status} ${JSON.stringify(acc.body)}`);
+    return {
+      seq: L.sql('b', 'SELECT seq FROM wave_servers_order WHERE wave_id = ?', w.copies.b)[0]?.seq ?? null,
+      servers: L.sql('b', 'SELECT node_name FROM federated_wave_servers WHERE wave_id = ?', w.copies.b).length,
+    };
+  }
+  test('[3B review] a list of servers that fails to store on accepting leaves no number behind', { timeout: 180000 }, async (t) => {
+    const { seq, servers } = await acceptListFails(t);
+    assert.ok(seq === null || servers > 0, `number ${seq} kept with no list`);
+  });
+  cf('[3B review] counterfactual: number first, list after, the number outlives the failed list', { timeout: 180000 }, async (t) => {
+    const { seq, servers } = await acceptListFails(t, { filePatches: { b: { 'database-sqlite.js': [[
+      '    return this.db.transaction(() => {\n      if (!this.takeWaveServersSeq(waveId, seq)) return false;',
+      '    return (() => {\n      if (!this.takeWaveServersSeq(waveId, seq)) return false;']] } } });
+    assert.ok(seq !== null && servers === 0, `seq ${seq} servers ${servers}`);
   });
 }

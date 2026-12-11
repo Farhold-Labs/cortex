@@ -19,29 +19,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
       It then relays the change to the other servers, in the same transaction.
     - **Staff removing a ping on a copy act for that server only,** as before: a copy isn't the wave's authority.
-  - **A delete that arrives before its ping is kept as a tombstone** (`federated_ping_tombstones`, new). The ping is stored deleted whenever it comes: delivered late, pulled with the history, or in a broadcast's history. Before, the delete was dropped and marked processed, and the ping arriving later was shown. Tombstones are kept 30 days, longer than any sender retries.
+  - **A delete that arrives before its ping is kept as a tombstone** (`federated_ping_tombstones`, new), under the name of the server that sent it. The ping is stored deleted whenever it comes (delivered late, pulled with the history, or in a broadcast's history), but only if that server could have deleted it: the wave's own server, on a copy, or the author's own server. Before, the delete was dropped and marked processed, and the ping arriving later was shown. Tombstones are kept 30 days, longer than any sender retries.
+    - **Independent review:** a tombstone first counted for whoever sent it, so a server in a wave could delete, in advance, a ping another server's person had not yet delivered, and settle that person's early edit. Now another server's early delete counts for nothing.
+    - **Lab test:** `[3B review]`, with a counterfactual.
   - **An edit that arrives before its ping is answered 409 `NOT_YET`.**
     - **Before:** it was dropped and marked processed, and the edit was lost for good.
     - **Now:** it isn't marked done, and senders retry it with backoff for up to 7 days. Senders since 3A do this, and so do older ones, because they retry any non-2xx.
   - **Versions decide** (`remote_pings.version`, new).
     - **Held text is replaced only by newer text:** a higher version when both sides have one, otherwise a later edit time.
     - **Before:** whatever arrived last won. A retried older edit, or the original ping offered again (by a retry, a history pull or a broadcast), replaced the newer text.
-    - **New pings and history pages now carry their version.**
+    - **New pings, history pages and a broadcast's history now carry their version.** The broadcast's history first left it out (found by the independent review; lab test and counterfactual).
   - **Someone removed from a wave stays removed.**
     - **Before:** the wave's server listed any author it received a post from, the path kept for travellers from before v2.137.0. So a post queued before someone's removal and delivered after it (3A retries for up to 7 days), or any post their server sent in their name, put them back in the wave. Their server would then get the wave's keys at the next renewal.
-    - **Now:** removals and departures are recorded (`wave_remote_member_removals`, new). Such a post is refused, and so is an edit from someone removed. Only a new invitation that they accept brings them back.
+    - **Now:** removals and departures are recorded (`wave_remote_member_removals`, new), by handle and by the person's id on their server. Such a post is refused, and so is an edit from someone removed. Only a new invitation that they accept brings them back.
+    - **The wave's server now refuses a post from another server that doesn't say who wrote it (`author.id` and `author.handle`).** Every Cortex server sends both. The independent review found that a post without a handle skipped the check, and a post under another handle would have passed too.
+    - **Each accepted invitation has its own id** (`wave_remote_members.membership_id`, and `federated_wave_memberships` on the person's server). A leave carries it. So a leave sent before the person was removed, invited again and accepted, but arriving after, no longer ends the new membership. Found by the independent review; lab test and counterfactual.
   - **A late "the last person here left" no longer drops a server someone else there has joined from since.** The wave's server now checks its own list of that server's people.
   - **Lists of a wave's servers are numbered** (`wave_servers_order`, new). A copy applies a list only if it is newer than the one it holds.
     - **Before:** a delayed or retried older list could put back a server that had left the wave. The copy then counted it among the wave's servers and answered its key lookups.
     - **Lists without a number,** from a server before 3B, still apply until a numbered list has arrived.
+    - **A list and its number are stored together.** Accepting an invitation used to keep the number even when the list itself failed to store (independent review).
 
 ### Upgrading
 - **This release migrates:**
-  - three tables are added (`federated_ping_tombstones`, `wave_remote_member_removals` and `wave_servers_order`);
-  - one column is added (`remote_pings.version`).
+  - four tables are added (`federated_ping_tombstones`, `wave_remote_member_removals`, `wave_servers_order` and `federated_wave_memberships`);
+  - two columns are added (`remote_pings.version` and `wave_remote_members.membership_id`).
 
   All are additive and created at boot, and v2.183.0 ignores them if you roll back. **Back up the database first.**
-- **Every server must be on this release** before travellers' edits and deletes reach the wave's server. A v2.183.0 server refuses them, and the sender lists them as refused. All current allies are upgraded together.
+- **Every server must be on this release** before travellers' edits and deletes reach the wave's server. A v2.183.0 server refuses them, and the sender lists them as refused. Until every server is upgraded, copies can disagree about edits and deletes; nothing converges them during the upgrade. All current allies are upgraded together.
+- **A copy that has applied a numbered list of a wave's servers ignores later unnumbered ones.** Rolling the wave's server back to v2.183.0 leaves such copies on their last numbered list until it is upgraded again.
 
 ## [2.183.0] - 2026-12-10
 
