@@ -20272,7 +20272,24 @@ async function answerRemoteWaveInvitation(originNode, originWaveId, handle, acce
       ...(accepted === true ? { membershipIds: true } : {}) });
   let body = null;
   try { body = await response.json(); } catch { /* none */ }
+  // Batch 3B (review round 3): having said this server keeps the membership
+  // id, it keeps it on every acceptance, including one answered on its own
+  // for someone already in the copy (wave_invite). A copy made only after
+  // this answer is handled by its caller, which keeps the id once it exists.
+  if (accepted === true && response.status >= 200 && response.status < 300) {
+    const copy = db.getWaveByOrigin(originNode.nodeName, originWaveId);
+    const local = db.findUserByHandle(handle);
+    if (copy && local && local.handle?.toLowerCase() === String(handle).toLowerCase() && participation.isParticipant(copy.id, local.id)) {
+      keepFederatedMembership(copy.id, local.id, body?.membershipId);
+    }
+  }
   return { status: response.status, body };
+}
+
+/** On a copy: the wave's server's id for this membership, or none (an older wave's server). */
+function keepFederatedMembership(copyId, userId, membershipId) {
+  if (typeof membershipId === 'string' && membershipId && membershipId.length <= 100) db.setFederatedMembership(copyId, userId, membershipId);
+  else db.clearFederatedMembership(copyId, userId);
 }
 
 /**
@@ -22013,7 +22030,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
             displayName: inviter.displayName, avatar: inviter.avatar, avatarUrl: inviter.avatarUrl });
         }
 
-        const answer = (accepted) => answerRemoteWaveInvitation(sourceNode, wave.id, invitedUser.handle, accepted)
+        const answer = (accepted) => answerRemoteWaveInvitation(sourceNode, wave.id, invitedUser.handle, accepted, accepted ? invitedUser : null)
           .catch(err => console.warn(`[federation] answering ${sourceNode.nodeName}: ${err.message}`));
 
         // Blocked: declined, and the inviter is not told why.
@@ -27776,9 +27793,7 @@ async function acceptFederatedInvitation(req, res, invitation) {
   participation.addParticipant(localWave.id, user.id);
   db.addWaveFederationNode(localWave.id, originNode.nodeName);
   // Review 3B: sent with a leave, so the wave's server knows which membership it ends.
-  const membershipId = answer.body?.membershipId;
-  if (typeof membershipId === 'string' && membershipId.length <= 100) db.setFederatedMembership(localWave.id, user.id, membershipId);
-  else db.clearFederatedMembership(localWave.id, user.id);
+  keepFederatedMembership(localWave.id, user.id, answer.body?.membershipId);
   if (origin.encrypted === true) storeWaveServers(localWave, originNode.nodeName, origin.servers, origin.serversSeq); // v2.154.0
   db.deleteFederatedWaveInvitation(invitation.id);
   broadcastToUser(user.id, { type: 'wave_invitations_changed' });

@@ -483,7 +483,7 @@ if (lab.isolate(__filename)) {
   // ignores one it is given, so its leaves never carry one.
   const OLD_COPY = { b: [
     ['      ...(accepted === true ? { membershipIds: true } : {}) });', '      });'],
-    ['  const membershipId = answer.body?.membershipId;\n', '  const membershipId = undefined;\n'],
+    ['function keepFederatedMembership(copyId, userId, membershipId) {\n', 'function keepFederatedMembership(copyId, userId, membershipId) {\n  membershipId = undefined;\n'],
   ] };
   async function oldPeerLeave(t, opts = {}) {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts,
@@ -505,6 +505,42 @@ if (lab.isolate(__filename)) {
   cf('[3B review r2] counterfactual: numbering every acceptance strands an older server\'s leaves', { timeout: 240000 }, async (t) => {
     const { listed } = await oldPeerLeave(t, { patches: { a: [['req.body.membershipIds === true ? uuidv4() : null', 'uuidv4()']] } });
     assert.equal(listed, true);
+  });
+
+  // Round 3: an acceptance the copy answers on its own (an invitation for
+  // someone already in the copy, here after the wave's server lost track of
+  // him) keeps the id it is given, so his later leave names it and ends the
+  // membership.
+  async function autoAccepted(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const kept = () => L.sql('b', 'SELECT membership_id FROM federated_wave_memberships WHERE wave_id = ? AND user_id = ?', w.copies.b, 'u-bob-b')[0]?.membership_id || null;
+    const before = member()?.membership_id;
+    // The two servers disagree: a no longer lists bob; b still has him.
+    L.sql('a', 'DELETE FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob');
+    const r = await L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+    assert.ok(r.status < 300, JSON.stringify(r.body));
+    // b answers on its own: he is already in its copy.
+    await L.waitFor(() => member()?.membership_id && member().membership_id !== before, 'bob listed again on a, with a new id');
+    const now = member().membership_id;
+    const keptIt = await L.waitFor(() => kept() === now, 'b keeping the new id', 10000).then(() => true, () => false);
+    const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+    assert.ok(left.status < 300, JSON.stringify(left.body));
+    await L.waitFor(() => L.link('b', 'a').inbox('wave_member_left').some(e => e.status === 200), 'his leave taken');
+    await tick(L);
+    return { keptIt, listed: !!member() };
+  }
+  test('[3B review r3] a membership accepted on its own by the copy ends when the person leaves', { timeout: 240000 }, async (t) => {
+    const { keptIt, listed } = await autoAccepted(t);
+    assert.equal(keptIt, true, 'b did not keep the id it was given');
+    assert.equal(listed, false, 'bob is still listed on a after leaving');
+  });
+  cf('[3B review r3] counterfactual: discarding the id from an automatic acceptance strands the leave', { timeout: 240000 }, async (t) => {
+    const { keptIt, listed } = await autoAccepted(t, { patches: { b: [[
+      '      keepFederatedMembership(copy.id, local.id, body?.membershipId);\n', '']] } });
+    assert.equal(keptIt, false);
+    assert.equal(listed, true, 'the leave was taken although its id was discarded');
   });
 
   // Finding 4: the history a broadcast carries has the version held.
