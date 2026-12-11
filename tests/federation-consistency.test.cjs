@@ -444,9 +444,67 @@ if (lab.isolate(__filename)) {
   });
   cf('[3B review] counterfactual: without the membership id, the old leave ends the new membership', { timeout: 300000 }, async (t) => {
     const { listed } = await staleLeave(t, { patches: { a: [[
-      "if (member?.membership_id && typeof membershipId === 'string' && membershipId !== member.membership_id) {",
+      'if (member?.membership_id && membershipId !== member.membership_id) {',
       'if (false) {']] } });
     assert.equal(listed, false);
+  });
+
+  // Round 2: across the upgrade. A leave queued by a server before 3B has no
+  // membership id; arriving after the person accepted again through the
+  // upgraded server, it must not end that numbered membership. A leave from
+  // a server that never sends ids still ends one it made.
+  async function unnumberedLeave(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, extra: { b: LAB_IPC }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    assert.ok(member()?.membership_id, 'an upgraded server\'s acceptance is numbered');
+    // The leave as a v2.183.0 server queued it: { originWaveId, handle, remaining }.
+    L.nodes.b.child.send({ labSend: { to: 'a.example', type: 'wave_member_left', payload: { originWaveId: w.id, handle: 'bob', remaining: 1 } } });
+    await L.waitFor(() => L.link('b', 'a').inbox('wave_member_left').some(e => e.status === 200), 'the old leave taken');
+    await tick(L);
+    return {
+      listed: !!member(),
+      removed: L.sql('a', 'SELECT 1 FROM wave_remote_member_removals WHERE wave_id = ? AND handle = ?', w.id, 'bob').length > 0,
+    };
+  }
+  test('[3B review r2] a leave queued before the upgrade does not end a membership accepted after it', { timeout: 240000 }, async (t) => {
+    const { listed, removed } = await unnumberedLeave(t);
+    assert.equal(listed, true, 'bob removed by a leave without an id');
+    assert.equal(removed, false);
+  });
+  cf('[3B review r2] counterfactual: taking a leave without an id as legacy ends the new membership', { timeout: 240000 }, async (t) => {
+    const { listed } = await unnumberedLeave(t, { patches: { a: [[
+      'if (member?.membership_id && membershipId !== member.membership_id) {',
+      "if (member?.membership_id && typeof membershipId === 'string' && membershipId !== member.membership_id) {"]] } });
+    assert.equal(listed, false);
+  });
+
+  // b as a server before 3B: it doesn't say it keeps membership ids, and
+  // ignores one it is given, so its leaves never carry one.
+  const OLD_COPY = { b: [
+    ['      ...(accepted === true ? { membershipIds: true } : {}) });', '      });'],
+    ['  const membershipId = answer.body?.membershipId;\n', '  const membershipId = undefined;\n'],
+  ] };
+  async function oldPeerLeave(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts,
+      patches: { ...OLD_COPY, ...(opts.patches || {}) } });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const numbered = !!member()?.membership_id;
+    const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+    assert.ok(left.status < 300, JSON.stringify(left.body));
+    await L.waitFor(() => L.link('b', 'a').inbox('wave_member_left').some(e => e.status === 200), 'the leave taken');
+    await tick(L);
+    return { numbered, listed: !!member() };
+  }
+  test('[3B review r2] a server that sends no membership ids still ends its people\'s memberships by leaving', { timeout: 240000 }, async (t) => {
+    const { numbered, listed } = await oldPeerLeave(t);
+    assert.equal(numbered, false, 'not numbered for a server that won\'t send the id back');
+    assert.equal(listed, false, 'bob\'s leave from an older server was not taken');
+  });
+  cf('[3B review r2] counterfactual: numbering every acceptance strands an older server\'s leaves', { timeout: 240000 }, async (t) => {
+    const { listed } = await oldPeerLeave(t, { patches: { a: [['req.body.membershipIds === true ? uuidv4() : null', 'uuidv4()']] } });
+    assert.equal(listed, true);
   });
 
   // Finding 4: the history a broadcast carries has the version held.

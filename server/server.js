@@ -20266,7 +20266,10 @@ async function answerRemoteWaveInvitation(originNode, originWaveId, handle, acce
   // v2.138.0: an acceptance says who, so the wave's server can list them.
   const response = await sendSignedFederationRequest(originNode, 'POST', '/api/federation/wave-invitations/answer',
     { originWaveId, handle, accepted: accepted === true,
-      ...(accepted === true && user ? { user: { id: user.id, displayName: user.displayName || user.handle, avatar: user.avatar || null } } : {}) });
+      ...(accepted === true && user ? { user: { id: user.id, displayName: user.displayName || user.handle, avatar: user.avatar || null } } : {}),
+      // Batch 3B (review round 2): this server keeps the membership id it is
+      // given and sends it with a leave, so the wave's server may hold it to it.
+      ...(accepted === true ? { membershipIds: true } : {}) });
   let body = null;
   try { body = await response.json(); } catch { /* none */ }
   return { status: response.status, body };
@@ -22071,9 +22074,13 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) { reject('sender is not in this wave'); break; }
         // Review 3B: a leave from an earlier membership, arriving after they
         // were invited again and accepted, is not about this one. It changes
-        // nothing: no removal, no record, no renewal, no server dropped.
+        // nothing: no removal, no record, no renewal, no server dropped. A
+        // membership with an id was made by a server that sends it with every
+        // leave, so a leave without it is earlier too: one queued before that
+        // server was upgraded (review round 2). A membership without an id
+        // takes a leave without one, as before.
         const member = db.getWaveRemoteMember(ours.id, sourceNode.nodeName, handle);
-        if (member?.membership_id && typeof membershipId === 'string' && membershipId !== member.membership_id) {
+        if (member?.membership_id && membershipId !== member.membership_id) {
           console.log(`ℹ️ ${type} from ${sourceNode.nodeName} is for an earlier membership in ${ours.id} — no change`);
           break;
         }
@@ -23165,7 +23172,11 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   // invitation is consumed with them, so a rollback leaves it to be answered
   // again. It is looked up again here: the check above awaited, and another
   // answer may have consumed it, or it may have expired, meanwhile.
-  const membershipId = uuidv4();
+  // Batch 3B (review): only a server that says it sends the id back with a
+  // leave gets one. A membership without one (a server before 3B, or from
+  // before) takes a leave without one, as before; a membership with one
+  // takes only a leave naming it (review round 2).
+  const membershipId = req.body.membershipIds === true ? uuidv4() : null;
   const joined = commitWithOutbox(() => {
     const still = db.findRemoteWaveInvitation(wave.id, sourceNode.nodeName, handle);
     if (!still || still.id !== invitation.id || !db.deleteRemoteWaveInvitation(invitation.id)) return false;
@@ -23194,7 +23205,7 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   res.json({
     ok: true,
     accepted: true,
-    membershipId,
+    ...(membershipId ? { membershipId } : {}),
     wave: {
       id: wave.id,
       title: wave.title,
