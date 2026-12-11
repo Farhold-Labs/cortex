@@ -38,6 +38,15 @@ if (lab.isolate(__filename)) {
   async function passTime(L, minutes) {
     for (const m of minutes) { await L.advance(m * MIN); await tick(L); }
   }
+  // A send can fail at the connection (the lab's links close idle sockets at
+  // once); the queue then retries it after 5 minutes, as designed. Waits for
+  // something to arrive allow that one retry: a server that never sends it
+  // still fails them.
+  async function arrive(L, fn, what) {
+    try { return await L.waitFor(fn, what, 15000); } catch { /* a retry may be due */ }
+    await passTime(L, [6]);
+    return L.waitFor(fn, what, 20000);
+  }
   const post = async (L, node, who, waveId, content) => {
     const r = await L.api(node, 'POST', '/api/pings', { as: who, body: { wave_id: waveId, content } });
     assert.ok(r.status < 300 && r.body?.id, `posting on ${node} failed: ${r.status} ${JSON.stringify(r.body)}`);
@@ -81,20 +90,20 @@ if (lab.isolate(__filename)) {
     const L = await three(t);
     const w = await sharedThree(L);
     const id = await post(L, 'b', 'bob', w.copies.b, 'bob first words');
-    await L.waitFor(() => remote(L, 'a', id) && remote(L, 'c', id), 'bob\'s ping on a and c');
+    await arrive(L, () => remote(L, 'a', id) && remote(L, 'c', id), 'bob\'s ping on a and c');
     await edit(L, 'b', 'bob', id, 'bob better words');
-    await L.waitFor(() => remote(L, 'a', id)?.content.includes('better') && remote(L, 'c', id)?.content.includes('better'),
-      'the edit on the wave\'s server and the other copy', 20000);
+    await arrive(L, () => remote(L, 'a', id)?.content.includes('better') && remote(L, 'c', id)?.content.includes('better'),
+      'the edit on the wave\'s server and the other copy');
   });
 
   test('[3B S2] a traveller\'s delete on their own server reaches the wave\'s server and the other copies', { timeout: 180000 }, async (t) => {
     const L = await three(t);
     const w = await sharedThree(L);
     const id = await post(L, 'b', 'bob', w.copies.b, 'bob regrets this');
-    await L.waitFor(() => remote(L, 'a', id) && remote(L, 'c', id), 'bob\'s ping on a and c');
+    await arrive(L, () => remote(L, 'a', id) && remote(L, 'c', id), 'bob\'s ping on a and c');
     await del(L, 'b', 'bob', id);
-    await L.waitFor(() => remote(L, 'a', id)?.deleted === 1 && remote(L, 'c', id)?.deleted === 1,
-      'the delete on the wave\'s server and the other copy', 20000);
+    await arrive(L, () => remote(L, 'a', id)?.deleted === 1 && remote(L, 'c', id)?.deleted === 1,
+      'the delete on the wave\'s server and the other copy');
   });
 
   async function foreignEdits(t, opts = {}) {
@@ -102,7 +111,7 @@ if (lab.isolate(__filename)) {
     const w = await sharedThree(L);
     const bobs = await post(L, 'b', 'bob', w.copies.b, 'bob owns this');
     const alices = await post(L, 'a', 'alice', w.id, 'alice owns this');
-    await L.waitFor(() => remote(L, 'a', bobs) && remote(L, 'c', alices), 'both pings around');
+    await arrive(L, () => remote(L, 'a', bobs) && remote(L, 'c', alices), 'both pings around');
     const n = L.link('c', 'a').inbox().length;
     for (const [type, payload] of [
       ['ping_edited', { pingId: bobs, originWaveId: w.id, content: 'c rewrote bob', editedAt: new Date(Date.now() + 60000).toISOString(), version: 99 }],
@@ -137,7 +146,7 @@ if (lab.isolate(__filename)) {
     const L = await three(t);
     const w = await sharedThree(L);
     const id = await post(L, 'b', 'bob', w.copies.b, 'bob before suspension');
-    await L.waitFor(() => remote(L, 'a', id), 'bob\'s ping on a');
+    await arrive(L, () => remote(L, 'a', id), 'bob\'s ping on a');
     const s = await L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', body: { status: 'suspended' } });
     assert.equal(s.status, 200, JSON.stringify(s.body));
     await edit(L, 'b', 'bob', id, 'bob while suspended');
@@ -204,7 +213,7 @@ if (lab.isolate(__filename)) {
     const L = await two(t, opts);
     const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
     const id = await post(L, 'a', 'alice', w.id, 'version one');
-    await L.waitFor(() => remote(L, 'b', id), 'the ping on b');
+    await arrive(L, () => remote(L, 'b', id), 'the ping on b');
     L.link('a', 'b').set('slow:4000');
     await edit(L, 'a', 'alice', id, 'version two');
     await arrived(L, 'a', 'b', 'ping_edited', 1);
@@ -255,7 +264,7 @@ if (lab.isolate(__filename)) {
     await L.waitFor(() => L.sql('a', 'SELECT handle FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob').length === 1, 'bob listed again');
     const copy = L.sql('b', 'SELECT id FROM waves WHERE title = ?', w.title)[0].id;
     const id = await post(L, 'b', 'bob', copy, 'bob, welcome back');
-    await L.waitFor(() => remote(L, 'a', id), 'his new post on a');
+    await arrive(L, () => remote(L, 'a', id), 'his new post on a');
   });
   cf('[3B S6] counterfactual: without the removal record, the late post puts him back', { timeout: 240000 }, async (t) => {
     const { listed } = await lateRemovedPost(t, { patches: { a: [[
