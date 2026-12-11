@@ -107,9 +107,11 @@ async function run({ noInvitationCheck = false, noHomeBlockCheck = false, noEncr
     const f = path.join(serverDir, 'server.js');
     let src = fs.readFileSync(f, 'utf8');
     if (noInvitationCheck) {
-      const check = "&& db.findRemoteWaveInvitation(wave.id, sourceNode.nodeName, handle);";
+      // Since Batch 3B (review round 5) the lookup is findInvitation(), which
+      // answers only the invitation named, or the pending one by person.
+      const check = '  const invitation = findInvitation();\n';
       assert.ok(src.includes(check), 'counterfactual: could not find the invitation check');
-      src = src.replace(check, "&& (db.findRemoteWaveInvitation(wave.id, sourceNode.nodeName, handle) || { id: 'claimed' });");
+      src = src.replace(check, "  const invitation = findInvitation() || { id: 'claimed' };\n");
       // The acceptance checks again inside its transaction (review 3A round 4).
       const recheck = '    if (!still || still.id !== invitation.id || !db.deleteRemoteWaveInvitation(invitation.id)) return false;\n';
       assert.ok(src.includes(recheck), 'counterfactual: could not find the recheck');
