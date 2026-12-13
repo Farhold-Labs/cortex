@@ -1,6 +1,6 @@
 # Direct calls: ring a contact
 
-Decided 2026-11-22. **Phase 1 built in v2.145.0**; phases 2 and 3 not built.
+Decided 2026-11-22. **Phase 1 built in v2.145.0, phase 2 in v2.146.0** (with call volume and the ongoing-call service in v2.148.0); phase 3, the iPhone, not built.
 
 ## Why
 
