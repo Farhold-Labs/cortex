@@ -20210,7 +20210,7 @@ async function readBoundedBody(response, limit, controller) {
 // transaction and rolls back the invitation with it. An async function would
 // have turned that throw into a rejected promise the transaction never saw.
 // The promise it returns settles once the first try is over.
-function sendWaveInvite(targetNode, wave, participants, invitedUserHandle, inviter = null, invitationId = null) {
+function sendWaveInvite(targetNode, wave, participants, invitedUserHandle, inviter = null, invitationId = null, invitationSeq = null) {
   const messageId = `wave-invite-${uuidv4()}`;
   const ourIdentity = db.getServerIdentity();
 
@@ -20238,6 +20238,8 @@ function sendWaveInvite(targetNode, wave, participants, invitedUserHandle, invit
     invitedUserHandle,
     // Review 3B round 5: which invitation, so an answer is about this one.
     ...(invitationId ? { invitationId } : {}),
+    // Review 3B round 6: its number, so a late older one doesn't replace it there.
+    ...(invitationId && Number.isInteger(invitationSeq) ? { invitationSeq } : {}),
     // v2.137.0: who is asking. The invitee's server shows it, checks its
     // blocks against it, and answers through /api/federation/wave-invitations/answer.
     invitedBy: inviter ? {
@@ -20324,11 +20326,12 @@ function dropEmptyFederatedCopy(copy) {
  * the outbox since 2026-12 (CORTEX-FED-002): it was best effort, and an
  * invitation withdrawn while their server was unreachable stayed open there.
  */
-function sendRemoteInvitationWithdrawn(nodeName, originWaveId, handle, invitationId = null) {
+function sendRemoteInvitationWithdrawn(nodeName, originWaveId, handle, invitationId = null, invitationSeq = null) {
   const node = db.getFederationNodeByName(nodeName);
   if (!federationMayQueue(node)) return;
   const envelope = createFederationEnvelope(`wave-invite-withdrawn-${uuidv4()}`, 'wave_invite_withdrawn',
-    { originWaveId, handle, ...(invitationId ? { invitationId } : {}) });
+    { originWaveId, handle, ...(invitationId ? { invitationId } : {}),
+      ...(invitationId && Number.isInteger(invitationSeq) ? { invitationSeq } : {}) });
   sendFederation(nodeName, 'wave_invite_withdrawn', envelope);
 }
 
@@ -20367,7 +20370,7 @@ function inviteRemotePeople(wave, inviterId, federatedParticipants) {
       const asked = db.createRemoteWaveInvitation({ waveId: wave.id, nodeName: fp.nodeName, handle: fp.handle, invitedBy: inviterId })
         || db.findRemoteWaveInvitation(wave.id, fp.nodeName, fp.handle);
       outcome.invited.push(address);
-      outcome.sends.push(sendWaveInvite(fp.node, wave, participants, fp.handle, inviter, asked?.id || null)
+      outcome.sends.push(sendWaveInvite(fp.node, wave, participants, fp.handle, inviter, asked?.id || null, asked?.seq ?? null)
         .then(sent => ({ address, sent }))
         .catch(err => { console.error(`Failed to send wave invite to ${fp.nodeName}:`, err.message); return { address, sent: false }; }));
     }
@@ -22035,6 +22038,14 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         }
 
         const invitationId = isInvitationIdShape(payload.invitationId) ? payload.invitationId : null;
+        // Review 3B round 6: numbered by the wave's server. One older than an
+        // invitation already seen for them, or answered or withdrawn here
+        // already, was delivered late: it is not put to them, nor answered.
+        const invitationSeq = Number.isInteger(payload.invitationSeq) && payload.invitationSeq > 0 ? payload.invitationSeq : null;
+        if (!db.admitFederatedInvitation(sourceNode.nodeName, String(wave.id).slice(0, 200), invitedUser.id, invitationId, invitationSeq)) {
+          console.log(`ℹ️ wave_invite from ${sourceNode.nodeName}: an earlier invitation, delivered late — not asked`);
+          break;
+        }
         const answer = (accepted, opts) => answerRemoteWaveInvitation(sourceNode, wave.id, invitedUser.handle, accepted, accepted ? invitedUser : null, { ...opts, invitationId })
           .catch(err => console.warn(`[federation] answering ${sourceNode.nodeName}: ${err.message}`));
 
@@ -22147,6 +22158,10 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         const user = db.findUserByHandle(handle);
         if (!user || user.handle?.toLowerCase() !== handle.toLowerCase()) break;
         const withdrawnId = isInvitationIdShape(payload?.invitationId) ? payload.invitationId : null;
+        // Review 3B round 6: remembered, so the invitation, if it arrives
+        // after its withdrawal, is not put to them.
+        const withdrawnSeq = Number.isInteger(payload?.invitationSeq) && payload.invitationSeq > 0 ? payload.invitationSeq : null;
+        db.closeFederatedInvitation(sourceNode.nodeName, originWaveId, user.id, withdrawnId, withdrawnSeq);
         if (db.deleteFederatedWaveInvitationFrom(sourceNode.nodeName, originWaveId, user.id, withdrawnId)) {
           broadcastToUser(user.id, { type: 'wave_invitations_changed' });
         }
@@ -23154,9 +23169,15 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   if (!copy) return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });
   const user = db.findUserByHandle(handle);
   let removed = false;
+  const sameUser = user && user.handle?.toLowerCase() === handle.toLowerCase();
+  // Review 3B round 6: the membership removed, by its id. Its acceptance's
+  // answer, if still on its way, then changes nothing here.
+  if (sameUser && isMembershipIdShape(req.body?.membershipId)) {
+    db.recordFederatedMembershipRemoval(sourceNode.nodeName, originWaveId, user.id, req.body.membershipId);
+  }
   // Their membership ids stay (review 3B round 4): one may belong to an
   // acceptance still on its way, which their next leave must name.
-  if (user && user.handle?.toLowerCase() === handle.toLowerCase() && participation.isParticipant(copy.id, user.id)) {
+  if (sameUser && participation.isParticipant(copy.id, user.id)) {
     participation.removeParticipant(copy.id, user.id);
     removed = true;
     broadcastToWave(copy.id, { type: 'participant_removed', waveId: copy.id, userId: user.id, removedBy: null, wasSelf: false });
@@ -23223,6 +23244,10 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   // only. A late answer to an invitation since withdrawn or expired must not
   // answer the one that replaced it. One naming none (a server before 3B,
   // or a question it stored before upgrading) is matched by person, as before.
+  // Review round 6: one that names an invitation badly is refused, not taken as naming none.
+  if (req.body.invitationId !== undefined && req.body.invitationId !== null && !isInvitationIdShape(req.body.invitationId)) {
+    return res.status(400).json({ error: 'Malformed invitationId' });
+  }
   const invitationId = isInvitationIdShape(req.body.invitationId) ? req.body.invitationId : null;
   const findInvitation = () => {
     if (!wave || wave.federationState !== 'origin') return null;
@@ -26410,8 +26435,10 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
 
   let answer;
   try {
+    // Review 3B round 6: which membership, so an acceptance answered late there changes nothing.
+    const membershipId = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle)?.membership_id || null;
     const response = await sendSignedFederationRequest(node, 'POST', '/api/federation/wave-members/remove',
-      { originWaveId: wave.id, handle: parsed.handle });
+      { originWaveId: wave.id, handle: parsed.handle, ...(membershipId ? { membershipId } : {}) });
     answer = { status: response.status, body: await response.json().catch(() => null) };
   } catch (err) {
     console.warn(`[federation] removing at ${node.nodeName}: ${err.message}`);
@@ -27813,12 +27840,21 @@ async function acceptFederatedInvitation(req, res, invitation) {
   }
 
   let answer;
+  // Review 3B round 4: the same id each time this invitation is accepted,
+  // so asking again after a lost answer is the same acceptance.
+  const membershipId = db.federatedInvitationMembershipId(invitation.id, uuidv4);
+  const sentInvitationId = invitation.origin_invitation_id || null;
+  // Review 3B round 6: the answer may arrive late, after a new invitation
+  // replaced this one here. Only the question answered is dropped, never
+  // its replacement; and it is not put to them again.
+  const dropAnswered = () => {
+    const held = db.getFederatedWaveInvitation(invitation.id);
+    if (held && (held.origin_invitation_id || null) === sentInvitationId) db.deleteFederatedWaveInvitation(invitation.id);
+    db.closeFederatedInvitation(invitation.origin_node, invitation.origin_wave_id, user.id, sentInvitationId);
+  };
   try {
-    // Review 3B round 4: the same id each time this invitation is accepted,
-    // so asking again after a lost answer is the same acceptance.
-    const membershipId = db.federatedInvitationMembershipId(invitation.id, uuidv4);
     answer = await answerRemoteWaveInvitation(originNode, invitation.origin_wave_id, user.handle, true, user,
-      { membershipId, invitationId: invitation.origin_invitation_id || null });
+      { membershipId, invitationId: sentInvitationId });
   } catch (err) {
     console.warn(`[federation] accepting at ${originNode.nodeName}: ${err.message}`);
     return res.status(502).json({ error: `${invitation.origin_node} can't be reached right now. Try again later.`, code: 'ORIGIN_UNREACHABLE' });
@@ -27835,12 +27871,21 @@ async function acceptFederatedInvitation(req, res, invitation) {
       broadcastToUser(user.id, { type: 'wave_invitations_changed' });
       return res.status(409).json({ error: 'This invitation was renewed. Accept it again to join.', code: 'INVITATION_RENEWED' });
     }
-    db.deleteFederatedWaveInvitation(invitation.id);
+    dropAnswered();
     broadcastToUser(user.id, { type: 'wave_invitations_changed' });
     return res.status(410).json({ error: 'This invitation was withdrawn or has expired', code: 'INVITATION_GONE' });
   }
   if (answer.status < 200 || answer.status >= 300) {
     return res.status(502).json({ error: `${invitation.origin_node} can't take the answer right now. Try again later.`, code: 'ORIGIN_UNREACHABLE' });
+  }
+  // Review 3B round 6: accepted there, but the wave's server has since
+  // removed that membership (its notice came first): nothing changes here.
+  // From this check to the participation below nothing else runs.
+  if (db.isFederatedMembershipRemoved(originNode.nodeName, invitation.origin_wave_id, user.id, membershipId)) {
+    dropAnswered();
+    broadcastToUser(user.id, { type: 'wave_invitations_changed' });
+    console.log(`📭 An acceptance into ${invitation.origin_wave_id} answered after its membership was removed there: not joined`);
+    return res.status(410).json({ error: 'You were removed from it meanwhile', code: 'INVITATION_GONE', removed: true });
   }
 
   const origin = answer.body?.wave || {};
@@ -27868,7 +27913,7 @@ async function acceptFederatedInvitation(req, res, invitation) {
   participation.addParticipant(localWave.id, user.id);
   db.addWaveFederationNode(localWave.id, originNode.nodeName);
   if (origin.encrypted === true) storeWaveServers(localWave, originNode.nodeName, origin.servers, origin.serversSeq); // v2.154.0
-  db.deleteFederatedWaveInvitation(invitation.id);
+  dropAnswered();
   broadcastToUser(user.id, { type: 'wave_invitations_changed' });
   if (db.logActivity) db.logActivity(user.id, 'accept_wave_invitation', 'wave', localWave.id, getRequestMeta(req));
 
@@ -27945,6 +27990,7 @@ app.post('/api/wave-invitations/:id/decline', authenticateToken, (req, res) => {
     const remote = db.getFederatedWaveInvitation(id);
     if (!remote || remote.invited_user_id !== req.user.userId) return res.status(404).json({ error: 'Invitation not found' });
     db.deleteFederatedWaveInvitation(remote.id);
+    db.closeFederatedInvitation(remote.origin_node, remote.origin_wave_id, remote.invited_user_id, remote.origin_invitation_id || null);
     let inviter = {};
     try { inviter = JSON.parse(remote.inviter || '{}'); } catch { /* keep empty */ }
     if (req.body?.block === true && inviter.handle) {
@@ -27986,7 +28032,7 @@ app.delete('/api/wave-invitations/:id', authenticateToken, (req, res) => {
     // Withdrawn here and the notice to their server commit together (CORTEX-FED-002).
     commitWithOutbox(() => {
       db.deleteRemoteWaveInvitation(remote.id);
-      sendRemoteInvitationWithdrawn(remote.node_name, rWave.id, remote.handle, remote.id);
+      sendRemoteInvitationWithdrawn(remote.node_name, rWave.id, remote.handle, remote.id, remote.seq ?? null);
     });
     broadcastToWave(rWave.id, { type: 'wave_invitations_changed', waveId: rWave.id });
     return res.json({ success: true });

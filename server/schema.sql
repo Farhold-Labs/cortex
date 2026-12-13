@@ -1537,7 +1537,7 @@ CREATE TABLE IF NOT EXISTS remote_wave_invitations (
         handle      TEXT NOT NULL,
         invited_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
         created_at  TEXT NOT NULL,
-        expires_at  TEXT NOT NULL,
+        expires_at  TEXT NOT NULL, seq INTEGER,
         UNIQUE (wave_id, node_name, handle)
       );
 CREATE INDEX IF NOT EXISTS idx_remote_wave_invitations_wave ON remote_wave_invitations(wave_id);
@@ -1864,6 +1864,33 @@ CREATE TABLE IF NOT EXISTS wave_remote_membership_ends (
         PRIMARY KEY (wave_id, node_name, membership_id)
       );
 CREATE INDEX IF NOT EXISTS idx_wave_remote_membership_ends_at ON wave_remote_membership_ends(ended_at);
+
+CREATE TABLE IF NOT EXISTS remote_invitation_order (
+        wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
+        seq     INTEGER NOT NULL
+      );
+
+CREATE TABLE IF NOT EXISTS federated_invitation_marks (
+        origin_node    TEXT NOT NULL,
+        origin_wave_id TEXT NOT NULL,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        seq            INTEGER NOT NULL,
+        invitation_id  TEXT NOT NULL,
+        closed         INTEGER NOT NULL DEFAULT 0,
+        updated_at     TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id)
+      );
+CREATE INDEX IF NOT EXISTS idx_federated_invitation_marks_at ON federated_invitation_marks(updated_at);
+
+CREATE TABLE IF NOT EXISTS federated_membership_removals (
+        origin_node    TEXT NOT NULL,
+        origin_wave_id TEXT NOT NULL,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        membership_id  TEXT NOT NULL,
+        removed_at     TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
+      );
+CREATE INDEX IF NOT EXISTS idx_federated_membership_removals_at ON federated_membership_removals(removed_at);
 
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN

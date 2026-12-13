@@ -670,6 +670,145 @@ if (lab.isolate(__filename)) {
     assert.equal(x.stillPending, false);
   });
 
+  // Round 6: an older invitation delivered late. alice asks bob, withdraws
+  // it and asks again; then the first one arrives once more (a retry the
+  // outbox held). b must keep the new question, which bob can accept. And a
+  // withdrawal that arrives before its invitation keeps it from being put.
+  const ADMIT_LINE = 'if (!db.admitFederatedInvitation(sourceNode.nodeName, String(wave.id).slice(0, 200), invitedUser.id, invitationId, invitationSeq)) {';
+  async function lateInvitation(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea', 'cy'] }, extra: { a: LAB_IPC }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const pending = () => L.sql('a', 'SELECT id, seq FROM remote_wave_invitations WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const held = () => L.sql('b', "SELECT origin_invitation_id FROM federated_wave_invitations WHERE invited_user_id = 'u-bob-b'").map(r => r.origin_invitation_id);
+    const asked = () => L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+    const invite = (invitationId, invitationSeq) => ({ to: 'b.example', type: 'wave_invite', payload: {
+      wave: { id: w.id, title: w.title }, participants: [], invitedUserHandle: 'bob',
+      invitedBy: { id: 'u-alice-a', handle: 'alice' }, invitationId, invitationSeq } });
+    const sent = () => L.link('a', 'b').inbox().filter(e => e.status === 200).length;
+    const deliver = async (msg) => {
+      const before = sent();
+      L.nodes.a.child.send({ labSend: msg });
+      await L.waitFor(() => sent() > before, `${msg.type} delivered`);
+      await tick(L);
+    };
+    assert.ok((await asked()).status < 300);
+    await L.waitFor(() => held().length === 1, 'bob invited');
+    const first = pending();
+    assert.ok(first?.seq > 0, `numbered: ${JSON.stringify(first)}`);
+    const w1 = await L.api('a', 'DELETE', `/api/wave-invitations/${first.id}`, { as: 'alice' });
+    assert.equal(w1.status, 200, JSON.stringify(w1.body));
+    await L.waitFor(() => held().length === 0, 'the withdrawal taken');
+    assert.ok((await asked()).status < 300);
+    const second = pending();
+    assert.ok(second && second.id !== first.id && second.seq > first.seq, JSON.stringify({ first, second }));
+    await L.waitFor(() => held().includes(second.id), 'b holding the new invitation');
+    // The first invitation, once more.
+    await deliver(invite(first.id, first.seq));
+    const heldAfterLate = held();
+    const bobs = ((await L.api('b', 'GET', '/api/wave-invitations', { as: 'bob' })).body?.invitations || []);
+    const acc = bobs[0] ? await L.api('b', 'POST', `/api/wave-invitations/${bobs[0].id}/accept`, { as: 'bob' }) : null;
+    await tick(L);
+    const out = { heldAfterLate, accepted: acc?.status ?? null, listed: !!member(), pendingAfter: pending()?.id || null,
+      heldAfter: held(), second: second.id, first: first.id };
+    // A withdrawal ahead of its invitation (cy is not in the wave, so would be asked).
+    const ahead = `rinv-lab-ahead-${Date.now()}`;
+    await deliver({ to: 'b.example', type: 'wave_invite_withdrawn', payload: { originWaveId: w.id, handle: 'cy', invitationId: ahead, invitationSeq: second.seq + 5 } });
+    await deliver({ to: 'b.example', type: 'wave_invite', payload: { ...invite(ahead, second.seq + 5).payload, invitedUserHandle: 'cy' } });
+    out.cyAsked = L.sql('b', "SELECT 1 FROM federated_wave_invitations WHERE invited_user_id = 'u-cy-b'").length > 0;
+    return out;
+  }
+  test('[3B review r6] an older invitation delivered late does not replace the one that followed it', { timeout: 240000 }, async (t) => {
+    const x = await lateInvitation(t);
+    assert.deepEqual(x.heldAfterLate, [x.second], `b swapped in the late invitation: ${JSON.stringify(x)}`);
+    assert.equal(x.accepted, 200, JSON.stringify(x));
+    assert.equal(x.listed, true, 'bob not listed after accepting the current invitation');
+    assert.equal(x.pendingAfter, null, 'the new invitation is still pending on a');
+    assert.deepEqual(x.heldAfter, []);
+    assert.equal(x.cyAsked, false, 'an invitation withdrawn before it arrived was put to cy');
+  });
+  cf('[3B review r6] counterfactual: without the numbers, the late invitation replaces the new one and strands it', { timeout: 240000 }, async (t) => {
+    const x = await lateInvitation(t, { patches: { b: [[ADMIT_LINE, 'if (false) {']] } });
+    assert.deepEqual(x.heldAfterLate, [x.first], JSON.stringify(x));
+    assert.equal(x.accepted, 410, JSON.stringify(x));
+    assert.equal(x.listed, false);
+    assert.equal(x.pendingAfter, x.second, 'the new invitation was answered');
+    assert.deepEqual(x.heldAfter, [], 'b dropped its only question while a still asks');
+    assert.equal(x.cyAsked, true);
+  });
+
+  // Round 6: an acceptance whose successful answer is held. a commits it;
+  // meanwhile alice removes bob and asks him again, and b takes both. The
+  // late answer must neither put bob in b's copy nor drop the new question.
+  const REMOVED_CHECK = 'if (db.isFederatedMembershipRemoved(originNode.nodeName, invitation.origin_wave_id, user.id, membershipId)) {';
+  const KEEP_RENEWED = 'if (held && (held.origin_invitation_id || null) === sentInvitationId) db.deleteFederatedWaveInvitation(invitation.id);';
+  async function lateSuccess(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const pending = () => L.sql('a', 'SELECT id FROM remote_wave_invitations WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0]?.id || null;
+    const held = () => L.sql('b', "SELECT origin_invitation_id FROM federated_wave_invitations WHERE invited_user_id = 'u-bob-b'").map(r => r.origin_invitation_id);
+    const asked = () => L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+    const bobsInvitation = async () => ((await L.api('b', 'GET', '/api/wave-invitations', { as: 'bob' })).body?.invitations || [])[0];
+    assert.ok((await asked()).status < 300);
+    const inv = await L.waitFor(bobsInvitation, 'bob invited');
+    const first = pending();
+    const allAnswers = () => L.link('b', 'a').log.filter(e => e.path === '/api/federation/wave-invitations/answer');
+    const earlier = allAnswers().length;
+    L.link('b', 'a').set('late:10000');
+    const accepting = L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bob' });
+    await L.waitFor(() => allAnswers().length > earlier && allAnswers().at(-1).status === 200, 'a committed bob\'s acceptance');
+    L.link('b', 'a').set('pass');
+    assert.ok(member()?.membership_id, 'bob listed on a');
+    // Meanwhile: removed, and asked again.
+    const r = await L.api('a', 'DELETE', `/api/waves/${w.id}/travellers/${encodeURIComponent('bob@b.example')}`, { as: 'alice' });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.ok((await asked()).status < 300);
+    const second = pending();
+    assert.ok(second && second !== first, `a new invitation: ${first} ${second}`);
+    await L.waitFor(() => held().includes(second), 'b holding the new invitation');
+    const answeredEarly = allAnswers().at(-1).answeredAt;
+    const late = await accepting;
+    await tick(L);
+    const bobsWaves = ((await L.api('b', 'GET', '/api/waves', { as: 'bob' })).body || []);
+    const list = Array.isArray(bobsWaves) ? bobsWaves : (bobsWaves.waves || []);
+    const out = { answeredEarly, late: late.status, code: late.body?.code, bobInCopy: list.some(x => x.id === w.copies.b),
+      heldAfter: held(), second, pendingOnA: pending(), listed: !!member() };
+    if (out.heldAfter.includes(second)) {
+      const again = await bobsInvitation();
+      const acc = await L.api('b', 'POST', `/api/wave-invitations/${again.id}/accept`, { as: 'bob' });
+      out.newAccepted = acc.status;
+      out.listedAfter = !!member();
+      const after = ((await L.api('b', 'GET', '/api/waves', { as: 'bob' })).body || []);
+      out.bobInCopyAfter = (Array.isArray(after) ? after : (after.waves || [])).some(x => x.id === w.copies.b);
+    }
+    return out;
+  }
+  test('[3B review r6] an acceptance answered after its membership was removed changes nothing, and keeps the new invitation', { timeout: 240000 }, async (t) => {
+    const x = await lateSuccess(t);
+    assert.equal(x.answeredEarly, null, 'the answer was not held until after the removal and new invitation');
+    assert.equal(x.late, 410, JSON.stringify(x));
+    assert.equal(x.bobInCopy, false, 'the late answer put bob in b\'s copy after a removed him');
+    assert.deepEqual(x.heldAfter, [x.second], 'the late answer dropped the new invitation');
+    assert.equal(x.pendingOnA, x.second);
+    assert.equal(x.listed, false);
+    assert.equal(x.newAccepted, 200, JSON.stringify(x));
+    assert.equal(x.listedAfter, true);
+    assert.equal(x.bobInCopyAfter, true);
+  });
+  cf('[3B review r6] counterfactual: without the removal record, the late answer puts him in the copy', { timeout: 240000 }, async (t) => {
+    const x = await lateSuccess(t, { patches: { b: [[REMOVED_CHECK, 'if (false) {']] } });
+    assert.equal(x.late, 200, JSON.stringify(x));
+    assert.equal(x.bobInCopy, true, 'bob in b\'s copy while a does not list him');
+    assert.equal(x.listed, false);
+  });
+  cf('[3B review r6] counterfactual: dropping the answered row by its local id drops the new invitation', { timeout: 240000 }, async (t) => {
+    const x = await lateSuccess(t, { patches: { b: [[KEEP_RENEWED, 'db.deleteFederatedWaveInvitation(invitation.id);']] } });
+    assert.equal(x.late, 410, JSON.stringify(x));
+    assert.deepEqual(x.heldAfter, [], 'the new invitation survived');
+    assert.equal(x.pendingOnA, x.second, 'a still asks, and b no longer holds the question');
+  });
+
   // Round 4: an acceptance made by hand whose answer is lost. a committed
   // it; asking again with the same id is answered as before, so b makes
   // the copy and bob's later leave ends the membership.

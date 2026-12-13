@@ -191,6 +191,7 @@ const HOOKS = `
  *   ambiguous  deliver, let the ally apply it, then drop the answer
  *   hang       accept the request and never answer or deliver it
  *   slow:N     deliver after N ms
+ *   late:N     deliver, let the ally apply it, and hold its answer N ms
  *   not-ack    answer 200 with a page that is not the inbox's (a proxy in the way), delivering nothing
  *   stall      answer 200 headers and part of a body, then nothing more, delivering nothing
  */
@@ -244,8 +245,10 @@ async function makeLink(from, to) {
           entry.status = up.statusCode;
           if (mode === 'ambiguous') { entry.status = `lost(${up.statusCode})`; return req.socket.destroy(); }
           const { connection: _c, 'keep-alive': _k, ...headers } = up.headers;
-          res.writeHead(up.statusCode, headers);
-          res.end(Buffer.concat(out));
+          const answer = () => { res.writeHead(up.statusCode, headers); res.end(Buffer.concat(out)); };
+          const late = /^late:(\d+)$/.exec(mode);
+          if (late) { entry.answeredAt = null; return setTimeout(() => { entry.answeredAt = Date.now(); answer(); }, Number(late[1])); }
+          answer();
         });
       });
       fwd.on('error', () => { entry.status = 'upstream-error'; req.socket.destroy(); });

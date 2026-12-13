@@ -4340,6 +4340,19 @@ export class DatabaseSQLite {
     //   accepted, changes nothing (review 3B), and wave_remote_membership_ends
     //   remembers the ids a leave ended, so an acceptance arriving after the
     //   leave it preceded doesn't list them again (review round 4).
+    // - remote_invitation_order and remote_wave_invitations.seq: on a wave's
+    //   server, each invitation's number, from one counter per wave that
+    //   outlives the invitations (review round 6). Sent with the invitation
+    //   and its withdrawal, so the invitee's server can tell an older one
+    //   delivered late from the one that replaced it.
+    // - federated_invitation_marks: on the invitee's server, the newest
+    //   invitation number seen per person and wave elsewhere, and whether
+    //   it was answered or withdrawn. A late older invitation, or one whose
+    //   withdrawal came first, is not put to them (review round 6).
+    // - federated_membership_removals: on the invitee's server, membership
+    //   ids the wave's server removed. An acceptance whose answer arrives
+    //   after its membership was removed there changes nothing here
+    //   (review round 6).
     // - wave_servers_order: the number of the last list of a wave's servers,
     //   sent (on its server) or applied (on a copy), so a late older list
     //   doesn't replace a newer one.
@@ -4377,6 +4390,30 @@ export class DatabaseSQLite {
         PRIMARY KEY (wave_id, node_name, membership_id)
       );
       CREATE INDEX IF NOT EXISTS idx_wave_remote_membership_ends_at ON wave_remote_membership_ends(ended_at);
+      CREATE TABLE IF NOT EXISTS remote_invitation_order (
+        wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
+        seq     INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS federated_invitation_marks (
+        origin_node    TEXT NOT NULL,
+        origin_wave_id TEXT NOT NULL,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        seq            INTEGER NOT NULL,
+        invitation_id  TEXT NOT NULL,
+        closed         INTEGER NOT NULL DEFAULT 0,
+        updated_at     TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_federated_invitation_marks_at ON federated_invitation_marks(updated_at);
+      CREATE TABLE IF NOT EXISTS federated_membership_removals (
+        origin_node    TEXT NOT NULL,
+        origin_wave_id TEXT NOT NULL,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        membership_id  TEXT NOT NULL,
+        removed_at     TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_federated_membership_removals_at ON federated_membership_removals(removed_at);
       CREATE TABLE IF NOT EXISTS wave_servers_order (
         wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
         seq     INTEGER NOT NULL
@@ -4399,6 +4436,11 @@ export class DatabaseSQLite {
       // answer or a withdrawal is about that one invitation, not a later one.
       if (icols.length && !icols.includes('origin_invitation_id')) {
         this.db.exec('ALTER TABLE federated_wave_invitations ADD COLUMN origin_invitation_id TEXT');
+      }
+      // Review 3B round 6: each invitation's number, in order per wave.
+      const rcols2 = this.db.prepare('PRAGMA table_info(remote_wave_invitations)').all().map(c => c.name);
+      if (rcols2.length && !rcols2.includes('seq')) {
+        this.db.exec('ALTER TABLE remote_wave_invitations ADD COLUMN seq INTEGER');
       }
       // Review 3B: tables from an earlier 3B build (never released) take the
       // same shape as a fresh install.
@@ -18285,11 +18327,22 @@ export class DatabaseSQLite {
       invited_by: invitedBy, created_at: now.toISOString(),
       expires_at: new Date(now.getTime() + ttlDays * 86400000).toISOString(),
     };
-    const result = this.db.prepare(`
-      INSERT OR IGNORE INTO remote_wave_invitations (id, wave_id, node_name, handle, invited_by, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(row.id, row.wave_id, row.node_name, row.handle, row.invited_by, row.created_at, row.expires_at);
-    return result.changes > 0 ? row : null;
+    // Review 3B round 6: numbered from a counter per wave that outlives its
+    // invitations, so a replacement is always numbered after what it replaced.
+    return this.db.transaction(() => {
+      const result = this.db.prepare(`
+        INSERT OR IGNORE INTO remote_wave_invitations (id, wave_id, node_name, handle, invited_by, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(row.id, row.wave_id, row.node_name, row.handle, row.invited_by, row.created_at, row.expires_at);
+      if (result.changes === 0) return null;
+      row.seq = this.db.prepare(`
+        INSERT INTO remote_invitation_order (wave_id, seq) VALUES (?, 1)
+        ON CONFLICT (wave_id) DO UPDATE SET seq = seq + 1
+        RETURNING seq
+      `).get(waveId).seq;
+      this.db.prepare('UPDATE remote_wave_invitations SET seq = ? WHERE id = ?').run(row.seq, row.id);
+      return row;
+    })();
   }
 
   getRemoteWaveInvitation(id) {
@@ -18465,6 +18518,79 @@ export class DatabaseSQLite {
     const id = makeId();
     this.db.prepare('UPDATE federated_wave_invitations SET membership_id = ? WHERE id = ? AND membership_id IS NULL').run(id, invitationId);
     return this.db.prepare('SELECT membership_id FROM federated_wave_invitations WHERE id = ?').get(invitationId)?.membership_id || null;
+  }
+
+  /**
+   * On an invitee's server (review 3B round 6): may an invitation numbered
+   * `seq` be put to this person? Only if nothing newer from that wave has
+   * been seen for them, and this one was not answered or withdrawn here. A
+   * yes remembers it as the newest. Invitations without a number (a server
+   * before 3B) are not checked.
+   */
+  admitFederatedInvitation(originNode, originWaveId, userId, invitationId, seq) {
+    if (!Number.isInteger(seq) || seq < 1 || !invitationId) return true;
+    const now = new Date();
+    this.db.prepare('DELETE FROM federated_invitation_marks WHERE updated_at < ?')
+      .run(new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000).toISOString());
+    const mark = this.db.prepare('SELECT seq, invitation_id, closed FROM federated_invitation_marks WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?')
+      .get(originNode, originWaveId, userId);
+    if (mark && seq < mark.seq) return false;
+    if (mark && seq === mark.seq) return !mark.closed && mark.invitation_id === invitationId;
+    this.db.prepare(`INSERT INTO federated_invitation_marks (origin_node, origin_wave_id, user_id, seq, invitation_id, closed, updated_at)
+                     VALUES (?, ?, ?, ?, ?, 0, ?)
+                     ON CONFLICT (origin_node, origin_wave_id, user_id)
+                     DO UPDATE SET seq = excluded.seq, invitation_id = excluded.invitation_id, closed = 0, updated_at = excluded.updated_at`)
+      .run(originNode, originWaveId, userId, seq, invitationId, now.toISOString());
+    return true;
+  }
+
+  /**
+   * On an invitee's server: an invitation was answered or withdrawn, so a
+   * late delivery of it is not put to them again. A withdrawal arriving
+   * before its invitation (`seq` newer than any seen) is remembered, closed.
+   */
+  closeFederatedInvitation(originNode, originWaveId, userId, invitationId, seq = null) {
+    if (!invitationId) return;
+    const mark = this.db.prepare('SELECT seq, invitation_id FROM federated_invitation_marks WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?')
+      .get(originNode, originWaveId, userId);
+    const now = new Date().toISOString();
+    if (Number.isInteger(seq) && seq > 0 && (!mark || seq > mark.seq)) {
+      this.db.prepare(`INSERT INTO federated_invitation_marks (origin_node, origin_wave_id, user_id, seq, invitation_id, closed, updated_at)
+                       VALUES (?, ?, ?, ?, ?, 1, ?)
+                       ON CONFLICT (origin_node, origin_wave_id, user_id)
+                       DO UPDATE SET seq = excluded.seq, invitation_id = excluded.invitation_id, closed = 1, updated_at = excluded.updated_at`)
+        .run(originNode, originWaveId, userId, seq, invitationId, now);
+      return;
+    }
+    if (mark && mark.invitation_id === invitationId) {
+      this.db.prepare('UPDATE federated_invitation_marks SET closed = 1, updated_at = ? WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?')
+        .run(now, originNode, originWaveId, userId);
+    }
+  }
+
+  /** On an invitee's server: the newest invitation from that wave seen for them, if numbered. */
+  federatedInvitationMark(originNode, originWaveId, userId) {
+    return this.db.prepare('SELECT seq, invitation_id, closed FROM federated_invitation_marks WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?')
+      .get(originNode, originWaveId, userId) || null;
+  }
+
+  /**
+   * On an invitee's server (review 3B round 6): the wave's server removed
+   * this membership. An acceptance with that id answered late changes
+   * nothing here. Kept 30 days, far longer than an answer waits.
+   */
+  recordFederatedMembershipRemoval(originNode, originWaveId, userId, membershipId) {
+    const now = new Date();
+    this.db.prepare('DELETE FROM federated_membership_removals WHERE removed_at < ?')
+      .run(new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString());
+    this.db.prepare(`INSERT OR IGNORE INTO federated_membership_removals (origin_node, origin_wave_id, user_id, membership_id, removed_at)
+                     VALUES (?, ?, ?, ?, ?)`).run(originNode, originWaveId, userId, membershipId, now.toISOString());
+  }
+
+  isFederatedMembershipRemoved(originNode, originWaveId, userId, membershipId) {
+    return !!this.db.prepare(`SELECT 1 FROM federated_membership_removals
+                               WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ? AND membership_id = ?`)
+      .get(originNode, originWaveId, userId, membershipId);
   }
 
   /**
