@@ -23193,7 +23193,12 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   // Review 3B round 6: the membership removed, by its id, if this server
   // made it for them. Its acceptance's answer, if still on its way, then
   // changes nothing here.
-  const named = sameUser && isMembershipIdShape(req.body?.membershipId) ? req.body.membershipId : null;
+  // Review 3B round 9: an id that is there but malformed is refused, not
+  // taken as a removal by handle.
+  if (req.body?.membershipId != null && !isMembershipIdShape(req.body.membershipId)) {
+    return res.status(400).json({ error: 'Malformed membershipId', code: 'BAD_MEMBERSHIP_ID' });
+  }
+  const named = sameUser && req.body?.membershipId ? req.body.membershipId : null;
   const ids = named ? db.listFederatedMembershipIds(sourceNode.nodeName, originWaveId, user.id) : [];
   const at = named ? ids.indexOf(named) : -1;
   if (at >= 0) db.recordFederatedMembershipRemoval(sourceNode.nodeName, originWaveId, user.id, named);
@@ -23203,6 +23208,14 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
     // server's to end: recorded above, and nobody here is in the wave.
     if (at >= 0) return res.json({ ok: true, removed: false, remaining: 0 });
     return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });
+  }
+  // Review 3B round 9: a membership this server doesn't hold for them: one
+  // their leave has already ended (a leave forgets the ids it names), or
+  // one it never made. Whoever is in the copy now is in by another
+  // membership, so the removal changes nothing here, and says so.
+  if (named && at < 0) {
+    return res.json({ ok: true, removed: false, unknown: true, stillIn: participation.isParticipant(copy.id, user.id),
+      remaining: participation.getWaveParticipants(copy.id).length });
   }
   // Review 3B round 7: a removal of an earlier membership, crossing a newer
   // acceptance of theirs from this server (on its way, or just accepted),
@@ -23224,7 +23237,7 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   // the wave's server ends only those. The named one and any newer one this
   // server made that isn't on its way; an answer that comes back late, after
   // a newer acceptance committed there, then can't end that one.
-  const ended = removed && named ? (at >= 0 ? ids.slice(at) : ids).filter(id => id === named || !membershipAnswerLive(id)) : [];
+  const ended = removed && named ? ids.slice(at).filter(id => id === named || !membershipAnswerLive(id)) : [];
   res.json({ ok: true, removed, remaining, ...(named ? { ended } : {}) });
 });
 
@@ -26494,6 +26507,12 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
   // Review 3B round 7: their server kept them, for a newer acceptance that
   // crossed this removal.
   if (answer.body?.superseded === true) return changed();
+  // Review 3B round 9: their server doesn't hold the membership named (their
+  // leave ended it, or it never made it) and kept them in: nothing changes here.
+  if (answer.body?.unknown === true && answer.body?.stillIn === true) {
+    if (db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle)?.membership_id !== membershipId) return changed();
+    return res.status(409).json({ error: `${parsed.nodeName} has no record of this membership and keeps them in. Nothing was changed.`, code: 'MEMBERSHIP_UNKNOWN' });
+  }
   // The removal here and the notice to the wave's servers commit together (CORTEX-FED-002).
   const done = commitWithOutbox(() => {
     const member = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle);

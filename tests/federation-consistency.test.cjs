@@ -958,6 +958,54 @@ if (lab.isolate(__filename)) {
     assert.equal(x.bobInCopy, true, 'b dropped him as well');
   });
 
+  // Round 9: the removal naming bob's membership is on its way while he
+  // leaves on b (which forgets that membership's id), is asked again and
+  // accepts. The old removal names an id b no longer holds: it must leave
+  // the newer membership alone there, as a does.
+  const UNKNOWN_LINE = '  if (named && at < 0) {\n';
+  async function removalAfterLeave(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const first = member()?.membership_id;
+    assert.ok(first);
+    const removals = () => L.link('a', 'b').log.filter(e => e.path === '/api/federation/wave-members/remove');
+    L.link('a', 'b').set('slow:12000');
+    const removing = L.api('a', 'DELETE', `/api/waves/${w.id}/travellers/${encodeURIComponent('bob@b.example')}`, { as: 'alice' });
+    await L.waitFor(() => removals().length === 1, 'the removal on its way');
+    L.link('a', 'b').set('pass');
+    const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+    assert.equal(left.status, 200, JSON.stringify(left.body));
+    await L.waitFor(() => !member(), 'a took bob\'s leave');
+    const r = await L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+    assert.ok(r.status < 300, JSON.stringify(r.body));
+    const inv = await L.waitFor(async () => ((await L.api('b', 'GET', '/api/wave-invitations', { as: 'bob' })).body?.invitations || [])[0], 'bob asked again');
+    const acc = await L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bob' });
+    assert.equal(acc.status, 200, JSON.stringify(acc.body));
+    await L.waitFor(() => member()?.membership_id && member().membership_id !== first, 'b\'s new acceptance committed on a');
+    const second = member().membership_id;
+    const arrivedEarly = removals()[0].status;
+    const removal = await removing;
+    await tick(L);
+    return { arrivedEarly, removal: removal.status, code: removal.body?.code, listed: member()?.membership_id || null, second,
+      bobInCopy: await inBobsWaves(L, w.copies.b) };
+  }
+  test('[3B review r9] a removal naming a membership ended by a leave leaves the newer one on both servers', { timeout: 240000 }, async (t) => {
+    const x = await removalAfterLeave(t);
+    assert.equal(x.arrivedEarly, null, 'the removal arrived before the new acceptance committed');
+    assert.equal(x.removal, 409, JSON.stringify(x));
+    assert.equal(x.code, 'MEMBERSHIP_CHANGED');
+    assert.equal(x.listed, x.second, 'the newer membership was removed on a');
+    assert.equal(x.bobInCopy, true, 'bob was taken out of b\'s copy');
+  });
+  cf('[3B review r9] counterfactual: removed by handle on b for an id it no longer holds, the servers disagree', { timeout: 240000 }, async (t) => {
+    const x = await removalAfterLeave(t, { patches: { b: [[UNKNOWN_LINE, '  if (false) {\n']] } });
+    assert.equal(x.arrivedEarly, null);
+    assert.equal(x.removal, 409, JSON.stringify(x));
+    assert.equal(x.listed, x.second, 'a dropped the newer membership');
+    assert.equal(x.bobInCopy, false, 'b kept him');
+  });
+
   // Round 4: an acceptance made by hand whose answer is lost. a committed
   // it; asking again with the same id is answered as before, so b makes
   // the copy and bob's later leave ends the membership.
