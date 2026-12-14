@@ -4353,6 +4353,10 @@ export class DatabaseSQLite {
     //   ids the wave's server removed. An acceptance whose answer arrives
     //   after its membership was removed there changes nothing here
     //   (review round 6).
+    // - federated_membership_left: on the invitee's server, membership ids
+    //   their leave ended (and forgot). A removal naming one, still on its
+    //   way, changes nothing; any other id it no longer holds is removed as
+    //   before (review round 10). Kept 30 days.
     // - wave_servers_order: the number of the last list of a wave's servers,
     //   sent (on its server) or applied (on a copy), so a late older list
     //   doesn't replace a newer one.
@@ -4414,6 +4418,15 @@ export class DatabaseSQLite {
         PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
       );
       CREATE INDEX IF NOT EXISTS idx_federated_membership_removals_at ON federated_membership_removals(removed_at);
+      CREATE TABLE IF NOT EXISTS federated_membership_left (
+        origin_node    TEXT NOT NULL,
+        origin_wave_id TEXT NOT NULL,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        membership_id  TEXT NOT NULL,
+        left_at        TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_federated_membership_left_at ON federated_membership_left(left_at);
       CREATE TABLE IF NOT EXISTS wave_servers_order (
         wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
         seq     INTEGER NOT NULL
@@ -18514,7 +18527,23 @@ export class DatabaseSQLite {
       .all(originNode, originWaveId, userId).map(r => r.membership_id);
     this.db.prepare('DELETE FROM federated_membership_ids WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?')
       .run(originNode, originWaveId, userId);
+    // Review 3B round 10: remembered as ended by their leave, so a removal
+    // naming one, still on its way, is told apart from an id merely no
+    // longer kept here (past the newest 20, or a restored database).
+    const now = new Date();
+    this.db.prepare('DELETE FROM federated_membership_left WHERE left_at < ?')
+      .run(new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString());
+    const keep = this.db.prepare(`INSERT OR IGNORE INTO federated_membership_left (origin_node, origin_wave_id, user_id, membership_id, left_at)
+                                  VALUES (?, ?, ?, ?, ?)`);
+    for (const id of ids) keep.run(originNode, originWaveId, userId, id, now.toISOString());
     return ids;
+  }
+
+  /** Whether their leave ended this membership id (review 3B round 10). */
+  isFederatedMembershipLeft(originNode, originWaveId, userId, membershipId) {
+    return !!this.db.prepare(`SELECT 1 FROM federated_membership_left
+                               WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ? AND membership_id = ?`)
+      .get(originNode, originWaveId, userId, membershipId);
   }
 
   /** The id an invitation is accepted with: made once, so asking again sends the same one. */

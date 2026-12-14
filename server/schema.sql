@@ -1892,6 +1892,16 @@ CREATE TABLE IF NOT EXISTS federated_membership_removals (
       );
 CREATE INDEX IF NOT EXISTS idx_federated_membership_removals_at ON federated_membership_removals(removed_at);
 
+CREATE TABLE IF NOT EXISTS federated_membership_left (
+        origin_node    TEXT NOT NULL,
+        origin_wave_id TEXT NOT NULL,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        membership_id  TEXT NOT NULL,
+        left_at        TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
+      );
+CREATE INDEX IF NOT EXISTS idx_federated_membership_left_at ON federated_membership_left(left_at);
+
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN
     INSERT INTO pings_fts(rowid, id, content) VALUES (NEW.rowid, NEW.id, NEW.content);

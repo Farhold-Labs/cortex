@@ -23201,27 +23201,30 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   const named = sameUser && req.body?.membershipId ? req.body.membershipId : null;
   const ids = named ? db.listFederatedMembershipIds(sourceNode.nodeName, originWaveId, user.id) : [];
   const at = named ? ids.indexOf(named) : -1;
+  // Review 3B round 9/10: a membership their leave already ended (a leave
+  // forgets the ids it names, and remembers them as left). Whoever is in
+  // the copy now is in by a later membership: nothing changes here.
+  if (named && at < 0 && db.isFederatedMembershipLeft(sourceNode.nodeName, originWaveId, user.id, named)) {
+    return res.json({ ok: true, removed: false, stale: true, stillIn: !!copy && participation.isParticipant(copy.id, user.id),
+      remaining: copy ? participation.getWaveParticipants(copy.id).length : 0 });
+  }
   if (at >= 0) db.recordFederatedMembershipRemoval(sourceNode.nodeName, originWaveId, user.id, named);
+  // Review 3B round 7: a removal of an earlier membership, crossing a newer
+  // acceptance of theirs from this server (on its way, or just accepted),
+  // leaves them in: the wave's server removes nothing either. Round 10: for
+  // an id this server no longer holds (past the newest 20, or a restored
+  // database), every id it does hold is newer.
+  const newer = named ? (at >= 0 ? ids.slice(at + 1) : ids) : [];
+  if (newer.some(membershipAnswerLive)) {
+    return res.json({ ok: true, removed: false, superseded: true, remaining: copy ? participation.getWaveParticipants(copy.id).length : 0 });
+  }
   if (!copy) {
     // Review 3B round 7: their first acceptance on this server, whose answer
     // isn't here yet, so there is no copy. The membership is still this
     // server's to end: recorded above, and nobody here is in the wave.
-    if (at >= 0) return res.json({ ok: true, removed: false, remaining: 0 });
+    // Round 10: likewise for an id no longer held here. Unnumbered, refused.
+    if (named) return res.json({ ok: true, removed: false, remaining: 0 });
     return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });
-  }
-  // Review 3B round 9: a membership this server doesn't hold for them: one
-  // their leave has already ended (a leave forgets the ids it names), or
-  // one it never made. Whoever is in the copy now is in by another
-  // membership, so the removal changes nothing here, and says so.
-  if (named && at < 0) {
-    return res.json({ ok: true, removed: false, unknown: true, stillIn: participation.isParticipant(copy.id, user.id),
-      remaining: participation.getWaveParticipants(copy.id).length });
-  }
-  // Review 3B round 7: a removal of an earlier membership, crossing a newer
-  // acceptance of theirs from this server (on its way, or just accepted),
-  // leaves them in: the wave's server removes nothing either.
-  if (at >= 0 && ids.slice(at + 1).some(membershipAnswerLive)) {
-    return res.json({ ok: true, removed: false, superseded: true, remaining: participation.getWaveParticipants(copy.id).length });
   }
   // Their membership ids stay (review 3B round 4): one may belong to an
   // acceptance still on its way, which their next leave must name.
@@ -23237,7 +23240,7 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   // the wave's server ends only those. The named one and any newer one this
   // server made that isn't on its way; an answer that comes back late, after
   // a newer acceptance committed there, then can't end that one.
-  const ended = removed && named ? ids.slice(at).filter(id => id === named || !membershipAnswerLive(id)) : [];
+  const ended = removed && named ? [named, ...newer.filter(id => id !== named && !membershipAnswerLive(id))] : [];
   res.json({ ok: true, removed, remaining, ...(named ? { ended } : {}) });
 });
 
@@ -26507,12 +26510,9 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
   // Review 3B round 7: their server kept them, for a newer acceptance that
   // crossed this removal.
   if (answer.body?.superseded === true) return changed();
-  // Review 3B round 9: their server doesn't hold the membership named (their
-  // leave ended it, or it never made it) and kept them in: nothing changes here.
-  if (answer.body?.unknown === true && answer.body?.stillIn === true) {
-    if (db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle)?.membership_id !== membershipId) return changed();
-    return res.status(409).json({ error: `${parsed.nodeName} has no record of this membership and keeps them in. Nothing was changed.`, code: 'MEMBERSHIP_UNKNOWN' });
-  }
+  // Review 3B round 9/10: their leave already ended the membership named,
+  // and they are in by a later one: nothing changes here.
+  if (answer.body?.stale === true && answer.body?.stillIn === true) return changed();
   // The removal here and the notice to the wave's servers commit together (CORTEX-FED-002).
   const done = commitWithOutbox(() => {
     const member = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle);
