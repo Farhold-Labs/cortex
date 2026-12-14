@@ -18500,6 +18500,13 @@ export class DatabaseSQLite {
       .run(originNode, originWaveId, userId, originNode, originWaveId, userId);
   }
 
+  /** The ids made for this person in that wave and not yet named by a leave, oldest first. */
+  listFederatedMembershipIds(originNode, originWaveId, userId) {
+    return this.db.prepare(`SELECT membership_id FROM federated_membership_ids
+                             WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ? ORDER BY created_at, rowid`)
+      .all(originNode, originWaveId, userId).map(r => r.membership_id);
+  }
+
   /** Every id made for this person in that wave, for their leave; forgotten once taken. */
   takeFederatedMembershipIds(originNode, originWaveId, userId) {
     const ids = this.db.prepare(`SELECT membership_id FROM federated_membership_ids

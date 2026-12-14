@@ -20265,6 +20265,21 @@ function sendWaveInvite(targetNode, wave, participants, invitedUserHandle, invit
  * there if that server asked this person: see the answer endpoint.
  * Resolves to { status, body }.
  */
+// Review 3B round 7: acceptances this server has on their way, or had
+// accepted in the last 10 minutes, by membership id. A removal naming an
+// earlier membership of the same person, crossing one of these, is about a
+// membership they are leaving behind: see /api/federation/wave-members/remove.
+const membershipAnswers = new Map();
+function membershipAnswerLive(id) {
+  const v = membershipAnswers.get(id);
+  return v === 'sending' || (typeof v === 'number' && Date.now() - v < 10 * 60 * 1000);
+}
+function noteMembershipAnswer(id, v) {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [k, at] of membershipAnswers) if (typeof at === 'number' && at < cutoff) membershipAnswers.delete(k);
+  if (v === null) membershipAnswers.delete(id); else membershipAnswers.set(id, v);
+}
+
 async function answerRemoteWaveInvitation(originNode, originWaveId, handle, accepted, user = null, { membershipId = null, stillIn = false, invitationId = null } = {}) {
   if (afterInboxCommit(() => answerRemoteWaveInvitation(originNode, originWaveId, handle, accepted, user, { membershipId, stillIn, invitationId }))) return;
   // Batch 3B (review round 4): this server makes the acceptance's membership
@@ -20284,12 +20299,18 @@ async function answerRemoteWaveInvitation(originNode, originWaveId, handle, acce
     db.addFederatedMembershipId(originNode.nodeName, originWaveId, user.id, idSent);
   }
   // v2.138.0: an acceptance says who, so the wave's server can list them.
-  const response = await sendSignedFederationRequest(originNode, 'POST', '/api/federation/wave-invitations/answer',
-    { originWaveId, handle, accepted: accepted === true,
-      ...(accepted === true && user ? { user: { id: user.id, displayName: user.displayName || user.handle, avatar: user.avatar || null } } : {}),
-      ...(idSent ? { membershipId: idSent } : {}),
-      // Review 3B round 5: the invitation answered, when the wave's server named it.
-      ...(invitationId ? { invitationId } : {}) });
+  if (idSent) noteMembershipAnswer(idSent, 'sending');
+  let response;
+  try {
+    response = await sendSignedFederationRequest(originNode, 'POST', '/api/federation/wave-invitations/answer',
+      { originWaveId, handle, accepted: accepted === true,
+        ...(accepted === true && user ? { user: { id: user.id, displayName: user.displayName || user.handle, avatar: user.avatar || null } } : {}),
+        ...(idSent ? { membershipId: idSent } : {}),
+        // Review 3B round 5: the invitation answered, when the wave's server named it.
+        ...(invitationId ? { invitationId } : {}) });
+  } finally {
+    if (idSent) noteMembershipAnswer(idSent, response && response.status >= 200 && response.status < 300 ? Date.now() : null);
+  }
   let body = null;
   try { body = await response.json(); } catch { /* none */ }
   return { status: response.status, body };
@@ -23166,14 +23187,28 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   const handle = typeof req.body?.handle === 'string' ? req.body.handle : '';
   if (!originWaveId || !handle || /[@\s]/.test(handle)) return res.status(400).json({ error: 'originWaveId and handle required' });
   const copy = db.getWaveByOrigin(sourceNode.nodeName, originWaveId);
-  if (!copy) return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });
   const user = db.findUserByHandle(handle);
   let removed = false;
   const sameUser = user && user.handle?.toLowerCase() === handle.toLowerCase();
-  // Review 3B round 6: the membership removed, by its id. Its acceptance's
-  // answer, if still on its way, then changes nothing here.
-  if (sameUser && isMembershipIdShape(req.body?.membershipId)) {
-    db.recordFederatedMembershipRemoval(sourceNode.nodeName, originWaveId, user.id, req.body.membershipId);
+  // Review 3B round 6: the membership removed, by its id, if this server
+  // made it for them. Its acceptance's answer, if still on its way, then
+  // changes nothing here.
+  const named = sameUser && isMembershipIdShape(req.body?.membershipId) ? req.body.membershipId : null;
+  const ids = named ? db.listFederatedMembershipIds(sourceNode.nodeName, originWaveId, user.id) : [];
+  const at = named ? ids.indexOf(named) : -1;
+  if (at >= 0) db.recordFederatedMembershipRemoval(sourceNode.nodeName, originWaveId, user.id, named);
+  if (!copy) {
+    // Review 3B round 7: their first acceptance on this server, whose answer
+    // isn't here yet, so there is no copy. The membership is still this
+    // server's to end: recorded above, and nobody here is in the wave.
+    if (at >= 0) return res.json({ ok: true, removed: false, remaining: 0 });
+    return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });
+  }
+  // Review 3B round 7: a removal of an earlier membership, crossing a newer
+  // acceptance of theirs from this server (on its way, or just accepted),
+  // leaves them in: the wave's server removes nothing either.
+  if (at >= 0 && ids.slice(at + 1).some(membershipAnswerLive)) {
+    return res.json({ ok: true, removed: false, superseded: true, remaining: participation.getWaveParticipants(copy.id).length });
   }
   // Their membership ids stay (review 3B round 4): one may belong to an
   // acceptance still on its way, which their next leave must name.
@@ -26434,9 +26469,9 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
   }
 
   let answer;
+  // Review 3B round 6: which membership, so an acceptance answered late there changes nothing.
+  const membershipId = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle)?.membership_id || null;
   try {
-    // Review 3B round 6: which membership, so an acceptance answered late there changes nothing.
-    const membershipId = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle)?.membership_id || null;
     const response = await sendSignedFederationRequest(node, 'POST', '/api/federation/wave-members/remove',
       { originWaveId: wave.id, handle: parsed.handle, ...(membershipId ? { membershipId } : {}) });
     answer = { status: response.status, body: await response.json().catch(() => null) };
@@ -26450,16 +26485,28 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
   if (answer.status < 200 || answer.status >= 300) {
     return res.status(502).json({ error: `${parsed.nodeName} did not take the removal. Try again later.`, code: 'NODE_UNREACHABLE' });
   }
+  const changed = () => res.status(409).json({ error: `They accepted again meanwhile. Try again to remove them.`, code: 'MEMBERSHIP_CHANGED' });
+  // Review 3B round 7: their server kept them, for a newer acceptance that
+  // crossed this removal.
+  if (answer.body?.superseded === true) return changed();
   // The removal here and the notice to the wave's servers commit together (CORTEX-FED-002).
-  commitWithOutbox(() => {
+  const done = commitWithOutbox(() => {
+    const member = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle);
+    // Review 3B round 7: the membership named, not whichever is current by
+    // the time the answer is back: a newer one that committed meanwhile
+    // stays, unless their server did take them out. Unnumbered, by handle.
+    if (member && membershipId && member.membership_id !== membershipId && answer.body?.removed !== true) return false;
     // Batch 3B: removed stays removed, whatever arrives later in their name.
-    db.recordWaveRemoteMemberRemoval(wave.id, parsed.nodeName, parsed.handle,
-      db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle)?.remote_user_id);
+    db.recordWaveRemoteMemberRemoval(wave.id, parsed.nodeName, parsed.handle, member?.remote_user_id);
     if (db.removeWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle) && db.isWaveEncrypted(wave.id)) {
       db.markWaveRekeyNeeded(wave.id); notifyRekeyNeeded([wave.id]); // v2.153.0
     }
-    if (answer.body?.remaining === 0) { db.removeWaveFederationNode(wave.id, parsed.nodeName); announceWaveServers(wave.id); }
+    // Review 3B round 7: as for a leave (S7), only if nobody of it is listed here now.
+    const stillThere = db.listWaveRemoteMembers(wave.id).some(m => m.node_name === parsed.nodeName);
+    if (answer.body?.remaining === 0 && !stillThere) { db.removeWaveFederationNode(wave.id, parsed.nodeName); announceWaveServers(wave.id); }
+    return true;
   });
+  if (!done) return changed();
   broadcastToWave(wave.id, { type: 'wave_updated', wave: { id: wave.id } });
   if (db.logActivity) db.logActivity(req.user.userId, 'remove_traveller', 'wave', wave.id, getRequestMeta(req), { nodeName: parsed.nodeName });
   res.json({ success: true, removed: !!answer.body?.removed, remainingThere: answer.body?.remaining ?? null });
