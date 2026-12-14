@@ -23220,7 +23220,12 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   }
   const remaining = participation.getWaveParticipants(copy.id).length;
   if (remaining === 0) dropEmptyFederatedCopy(copy);
-  res.json({ ok: true, removed, remaining });
+  // Review 3B round 8: which of their memberships taking them out ended, so
+  // the wave's server ends only those. The named one and any newer one this
+  // server made that isn't on its way; an answer that comes back late, after
+  // a newer acceptance committed there, then can't end that one.
+  const ended = removed && named ? (at >= 0 ? ids.slice(at) : ids).filter(id => id === named || !membershipAnswerLive(id)) : [];
+  res.json({ ok: true, removed, remaining, ...(named ? { ended } : {}) });
 });
 
 /** The wave's server's invitation ids (`rinv-<uuid>`), as named in an answer or a withdrawal. */
@@ -26494,8 +26499,10 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
     const member = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle);
     // Review 3B round 7: the membership named, not whichever is current by
     // the time the answer is back: a newer one that committed meanwhile
-    // stays, unless their server did take them out. Unnumbered, by handle.
-    if (member && membershipId && member.membership_id !== membershipId && answer.body?.removed !== true) return false;
+    // stays, unless their server says it ended that one too (round 8: an
+    // answer held past a newer acceptance doesn't). Unnumbered, by handle.
+    const ended = Array.isArray(answer.body?.ended) ? answer.body.ended : [];
+    if (member && membershipId && member.membership_id !== membershipId && !ended.includes(member.membership_id)) return false;
     // Batch 3B: removed stays removed, whatever arrives later in their name.
     db.recordWaveRemoteMemberRemoval(wave.id, parsed.nodeName, parsed.handle, member?.remote_user_id);
     if (db.removeWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle) && db.isWaveEncrypted(wave.id)) {
