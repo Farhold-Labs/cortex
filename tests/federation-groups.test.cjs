@@ -113,9 +113,11 @@ async function run({ anyServerRemoves = false, copyCreatorRemoves = false } = {}
     const f = path.join(serverDir, 'server.js');
     let src = fs.readFileSync(f, 'utf8');
     if (anyServerRemoves) {
-      const find = "const copy = db.getWaveByOrigin(sourceNode.nodeName, originWaveId);\n  if (!copy) return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });";
-      assert.ok(src.includes(find), 'counterfactual: could not find the copy lookup');
-      src = src.replace(find, "const anyCopy = db.db.prepare('SELECT id FROM waves WHERE origin_wave_id = ?').get(originWaveId);\n  const copy = anyCopy && db.getWave(anyCopy.id);\n  if (!copy) return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });");
+      // Batch 3B round 7: the copy is looked up before the person, and its
+      // absence answered after the removal record.
+      const find = "  const copy = db.getWaveByOrigin(sourceNode.nodeName, originWaveId);\n  const user = db.findUserByHandle(handle);";
+      assert.ok(src.split(find).length === 2, 'counterfactual: could not find the copy lookup');
+      src = src.replace(find, "  const anyCopy = db.db.prepare('SELECT id FROM waves WHERE origin_wave_id = ?').get(originWaveId);\n  const copy = anyCopy && db.getWave(anyCopy.id);\n  const user = db.findUserByHandle(handle);");
     }
     if (copyCreatorRemoves) {
       const find = "  if (wave.federationState === 'participant') {\n    if (userId !== req.user.userId) {";

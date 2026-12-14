@@ -504,7 +504,7 @@ if (lab.isolate(__filename)) {
     assert.equal(listed, false, 'bob\'s leave from an older server was not taken');
   });
   cf('[3B review r2] counterfactual: numbering every acceptance strands an older server\'s leaves', { timeout: 240000 }, async (t) => {
-    const { listed } = await oldPeerLeave(t, { patches: { a: [['? req.body.membershipId : null;', '? req.body.membershipId : uuidv4();']] } });
+    const { listed } = await oldPeerLeave(t, { patches: { a: [['isMembershipIdShape(req.body.membershipId) ? req.body.membershipId : null;', 'isMembershipIdShape(req.body.membershipId) ? req.body.membershipId : uuidv4();']] } });
     assert.equal(listed, true);
   });
 
