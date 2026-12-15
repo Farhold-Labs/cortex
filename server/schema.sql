@@ -1552,7 +1552,7 @@ CREATE TABLE IF NOT EXISTS federated_wave_invitations (
         inviter         TEXT NOT NULL,
         member_count    INTEGER NOT NULL DEFAULT 0,
         created_at      TEXT NOT NULL,
-        expires_at      TEXT NOT NULL, membership_id TEXT, origin_invitation_id TEXT,
+        expires_at      TEXT NOT NULL, membership_id TEXT, origin_invitation_id TEXT, membership_number INTEGER,
         UNIQUE (invited_user_id, origin_node, origin_wave_id)
       );
 CREATE INDEX IF NOT EXISTS idx_federated_wave_invitations_user ON federated_wave_invitations(invited_user_id);
@@ -1576,7 +1576,7 @@ CREATE TABLE IF NOT EXISTS wave_remote_members (
         remote_user_id TEXT,
         display_name   TEXT,
         avatar         TEXT,
-        joined_at      TEXT NOT NULL, membership_id TEXT,
+        joined_at      TEXT NOT NULL, membership_id TEXT, membership_number INTEGER,
         PRIMARY KEY (wave_id, node_name, handle)
       );
 
@@ -1847,24 +1847,6 @@ CREATE TABLE IF NOT EXISTS "federated_ping_tombstones" (
             );
 CREATE INDEX IF NOT EXISTS idx_federated_ping_tombstones_created ON federated_ping_tombstones(created_at);
 
-CREATE TABLE IF NOT EXISTS federated_membership_ids (
-        origin_node    TEXT NOT NULL,
-        origin_wave_id TEXT NOT NULL,
-        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        membership_id  TEXT NOT NULL,
-        created_at     TEXT NOT NULL,
-        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
-      );
-
-CREATE TABLE IF NOT EXISTS wave_remote_membership_ends (
-        wave_id       TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
-        node_name     TEXT NOT NULL,
-        membership_id TEXT NOT NULL,
-        ended_at      TEXT NOT NULL,
-        PRIMARY KEY (wave_id, node_name, membership_id)
-      );
-CREATE INDEX IF NOT EXISTS idx_wave_remote_membership_ends_at ON wave_remote_membership_ends(ended_at);
-
 CREATE TABLE IF NOT EXISTS remote_invitation_order (
         wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
         seq     INTEGER NOT NULL
@@ -1882,25 +1864,26 @@ CREATE TABLE IF NOT EXISTS federated_invitation_marks (
       );
 CREATE INDEX IF NOT EXISTS idx_federated_invitation_marks_at ON federated_invitation_marks(updated_at);
 
-CREATE TABLE IF NOT EXISTS federated_membership_removals (
-        origin_node    TEXT NOT NULL,
-        origin_wave_id TEXT NOT NULL,
-        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        membership_id  TEXT NOT NULL,
-        removed_at     TEXT NOT NULL,
-        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
+CREATE TABLE IF NOT EXISTS federated_membership_state (
+        origin_node      TEXT NOT NULL,
+        origin_wave_id   TEXT NOT NULL,
+        user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        last_number      INTEGER NOT NULL DEFAULT 0,
+        accepted_number  INTEGER NOT NULL DEFAULT 0,
+        left_through     INTEGER NOT NULL DEFAULT 0,
+        removed_through  INTEGER NOT NULL DEFAULT 0,
+        updated_at       TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id)
       );
-CREATE INDEX IF NOT EXISTS idx_federated_membership_removals_at ON federated_membership_removals(removed_at);
 
-CREATE TABLE IF NOT EXISTS federated_membership_left (
-        origin_node    TEXT NOT NULL,
-        origin_wave_id TEXT NOT NULL,
-        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        membership_id  TEXT NOT NULL,
-        left_at        TEXT NOT NULL,
-        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
+CREATE TABLE IF NOT EXISTS wave_remote_membership_ended (
+        wave_id       TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        node_name     TEXT NOT NULL,
+        handle        TEXT NOT NULL,
+        ended_through INTEGER NOT NULL,
+        updated_at    TEXT NOT NULL,
+        PRIMARY KEY (wave_id, node_name, handle)
       );
-CREATE INDEX IF NOT EXISTS idx_federated_membership_left_at ON federated_membership_left(left_at);
 
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN

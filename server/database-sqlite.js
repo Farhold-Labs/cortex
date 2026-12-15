@@ -4330,16 +4330,26 @@ export class DatabaseSQLite {
     //   were removed or left, by handle and, when known, by their id there
     //   (so a post under another handle is still theirs). A post in their
     //   name doesn't put them back; only accepting a new invitation does.
-    // - wave_remote_members.membership_id: which acceptance a membership came
-    //   from. The copy's server makes the id, and keeps it before it answers
-    //   (federated_membership_ids, by the wave's server and its id for the
-    //   wave, since the copy may not exist yet; federated_wave_invitations.
-    //   membership_id, so asking again sends the same one). A leave names
-    //   every id its server made for that person until then: a leave from an
-    //   earlier membership, arriving after they were invited again and
-    //   accepted, changes nothing (review 3B), and wave_remote_membership_ends
-    //   remembers the ids a leave ended, so an acceptance arriving after the
-    //   leave it preceded doesn't list them again (review round 4).
+    // - wave_remote_members.membership_id and membership_number: which
+    //   acceptance a membership came from. The copy's server makes both
+    //   (federated_wave_invitations keeps them, so asking again sends the
+    //   same ones). The id names the acceptance, so the same one sent again
+    //   after a lost answer is answered as before. The number orders it
+    //   (review 3B round 11): numbers for one person in one wave only go up,
+    //   so a leave or a removal says "every membership up to this number"
+    //   and nothing has to keep a list of ids. A leave from an earlier
+    //   membership, arriving after they were invited again and accepted,
+    //   changes nothing (review 3B), and wave_remote_membership_ended keeps
+    //   the highest number a leave ended, per person, so an acceptance
+    //   arriving after the leave it preceded doesn't list them again.
+    // - federated_membership_state: on the invitee's server, one row per
+    //   person and wave elsewhere (by the wave's server and its id for the
+    //   wave, since the copy may not exist yet; review 3B round 11). The last
+    //   number made (a number is at least the time in milliseconds, so it
+    //   keeps going up after a restored database), the highest the wave's
+    //   server accepted, and the highest the wave's server removed. A removal
+    //   or an answer arriving late is told apart by comparing numbers. Never
+    //   pruned: one row per person and wave.
     // - remote_invitation_order and remote_wave_invitations.seq: on a wave's
     //   server, each invitation's number, from one counter per wave that
     //   outlives the invitations (review round 6). Sent with the invitation
@@ -4349,14 +4359,6 @@ export class DatabaseSQLite {
     //   invitation number seen per person and wave elsewhere, and whether
     //   it was answered or withdrawn. A late older invitation, or one whose
     //   withdrawal came first, is not put to them (review round 6).
-    // - federated_membership_removals: on the invitee's server, membership
-    //   ids the wave's server removed. An acceptance whose answer arrives
-    //   after its membership was removed there changes nothing here
-    //   (review round 6).
-    // - federated_membership_left: on the invitee's server, membership ids
-    //   their leave ended (and forgot). A removal naming one, still on its
-    //   way, changes nothing; any other id it no longer holds is removed as
-    //   before (review round 10). Kept 30 days.
     // - wave_servers_order: the number of the last list of a wave's servers,
     //   sent (on its server) or applied (on a copy), so a late older list
     //   doesn't replace a newer one.
@@ -4378,22 +4380,30 @@ export class DatabaseSQLite {
         PRIMARY KEY (wave_id, node_name, handle)
       );
       DROP TABLE IF EXISTS federated_wave_memberships;
-      CREATE TABLE IF NOT EXISTS federated_membership_ids (
-        origin_node    TEXT NOT NULL,
-        origin_wave_id TEXT NOT NULL,
-        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        membership_id  TEXT NOT NULL,
-        created_at     TEXT NOT NULL,
-        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
+      -- Review 3B round 11: lists of ids, replaced by membership numbers
+      -- (never in a release).
+      DROP TABLE IF EXISTS federated_membership_ids;
+      DROP TABLE IF EXISTS federated_membership_removals;
+      DROP TABLE IF EXISTS federated_membership_left;
+      DROP TABLE IF EXISTS wave_remote_membership_ends;
+      CREATE TABLE IF NOT EXISTS federated_membership_state (
+        origin_node      TEXT NOT NULL,
+        origin_wave_id   TEXT NOT NULL,
+        user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        last_number      INTEGER NOT NULL DEFAULT 0,
+        accepted_number  INTEGER NOT NULL DEFAULT 0,
+        removed_through  INTEGER NOT NULL DEFAULT 0,
+        updated_at       TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id)
       );
-      CREATE TABLE IF NOT EXISTS wave_remote_membership_ends (
+      CREATE TABLE IF NOT EXISTS wave_remote_membership_ended (
         wave_id       TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
         node_name     TEXT NOT NULL,
-        membership_id TEXT NOT NULL,
-        ended_at      TEXT NOT NULL,
-        PRIMARY KEY (wave_id, node_name, membership_id)
+        handle        TEXT NOT NULL,
+        ended_through INTEGER NOT NULL,
+        updated_at    TEXT NOT NULL,
+        PRIMARY KEY (wave_id, node_name, handle)
       );
-      CREATE INDEX IF NOT EXISTS idx_wave_remote_membership_ends_at ON wave_remote_membership_ends(ended_at);
       CREATE TABLE IF NOT EXISTS remote_invitation_order (
         wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
         seq     INTEGER NOT NULL
@@ -4409,24 +4419,6 @@ export class DatabaseSQLite {
         PRIMARY KEY (origin_node, origin_wave_id, user_id)
       );
       CREATE INDEX IF NOT EXISTS idx_federated_invitation_marks_at ON federated_invitation_marks(updated_at);
-      CREATE TABLE IF NOT EXISTS federated_membership_removals (
-        origin_node    TEXT NOT NULL,
-        origin_wave_id TEXT NOT NULL,
-        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        membership_id  TEXT NOT NULL,
-        removed_at     TEXT NOT NULL,
-        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_federated_membership_removals_at ON federated_membership_removals(removed_at);
-      CREATE TABLE IF NOT EXISTS federated_membership_left (
-        origin_node    TEXT NOT NULL,
-        origin_wave_id TEXT NOT NULL,
-        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        membership_id  TEXT NOT NULL,
-        left_at        TEXT NOT NULL,
-        PRIMARY KEY (origin_node, origin_wave_id, user_id, membership_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_federated_membership_left_at ON federated_membership_left(left_at);
       CREATE TABLE IF NOT EXISTS wave_servers_order (
         wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
         seq     INTEGER NOT NULL
@@ -4441,9 +4433,15 @@ export class DatabaseSQLite {
       if (mcols.length && !mcols.includes('membership_id')) {
         this.db.exec('ALTER TABLE wave_remote_members ADD COLUMN membership_id TEXT');
       }
+      if (mcols.length && !mcols.includes('membership_number')) {
+        this.db.exec('ALTER TABLE wave_remote_members ADD COLUMN membership_number INTEGER');
+      }
       const icols = this.db.prepare('PRAGMA table_info(federated_wave_invitations)').all().map(c => c.name);
       if (icols.length && !icols.includes('membership_id')) {
         this.db.exec('ALTER TABLE federated_wave_invitations ADD COLUMN membership_id TEXT');
+      }
+      if (icols.length && !icols.includes('membership_number')) {
+        this.db.exec('ALTER TABLE federated_wave_invitations ADD COLUMN membership_number INTEGER');
       }
       // Review 3B round 5: the wave's server's id for the invitation, so an
       // answer or a withdrawal is about that one invitation, not a later one.
@@ -18397,7 +18395,7 @@ export class DatabaseSQLite {
     // first withdrawn or expired, and its notice not here yet). The question
     // stands, now about the new one, with a new membership id when accepted.
     if (result.changes === 0 && originInvitationId) {
-      this.db.prepare(`UPDATE federated_wave_invitations SET origin_invitation_id = ?, membership_id = NULL
+      this.db.prepare(`UPDATE federated_wave_invitations SET origin_invitation_id = ?, membership_id = NULL, membership_number = NULL
                         WHERE invited_user_id = ? AND origin_node = ? AND origin_wave_id = ?
                           AND (origin_invitation_id IS NULL OR origin_invitation_id <> ?)`)
         .run(originInvitationId, invitedUserId, originNode, originWaveId, originInvitationId);
@@ -18475,85 +18473,97 @@ export class DatabaseSQLite {
       .run(waveId, nodeName, String(handle).toLowerCase(), typeof remoteUserId === 'string' ? remoteUserId : null);
   }
 
-  /** On a wave's server: which acceptance this membership came from. */
-  setWaveRemoteMembershipId(waveId, nodeName, handle, membershipId) {
-    this.db.prepare('UPDATE wave_remote_members SET membership_id = ? WHERE wave_id = ? AND node_name = ? AND handle = ?')
-      .run(membershipId, waveId, nodeName, String(handle).toLowerCase());
+  /** On a wave's server: which acceptance this membership came from, and its number. */
+  setWaveRemoteMembershipId(waveId, nodeName, handle, membershipId, membershipNumber = null) {
+    this.db.prepare('UPDATE wave_remote_members SET membership_id = ?, membership_number = ? WHERE wave_id = ? AND node_name = ? AND handle = ?')
+      .run(membershipId, membershipId && Number.isSafeInteger(membershipNumber) ? membershipNumber : null, waveId, nodeName, String(handle).toLowerCase());
   }
 
   /**
-   * On a wave's server: the ids a leave from that server ended (review 3B
-   * round 4). An acceptance naming one was sent before that leave, so it
-   * doesn't list them again. Kept 30 days, far longer than an answer waits.
+   * On a wave's server (review 3B round 11): a leave from that server ended
+   * this person's memberships up to this number. An acceptance numbered no
+   * higher was sent before that leave, so it doesn't list them again. One
+   * row per person and wave; it only goes up.
    */
-  recordWaveRemoteMembershipEnds(waveId, nodeName, membershipIds) {
-    const now = new Date();
-    this.db.prepare('DELETE FROM wave_remote_membership_ends WHERE ended_at < ?')
-      .run(new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString());
-    const put = this.db.prepare('INSERT OR IGNORE INTO wave_remote_membership_ends (wave_id, node_name, membership_id, ended_at) VALUES (?, ?, ?, ?)');
-    for (const id of membershipIds) put.run(waveId, nodeName, id, now.toISOString());
+  recordWaveRemoteMembershipEnds(waveId, nodeName, handle, through) {
+    if (!Number.isSafeInteger(through) || through <= 0) return;
+    this.db.prepare(`INSERT INTO wave_remote_membership_ended (wave_id, node_name, handle, ended_through, updated_at)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT (wave_id, node_name, handle) DO UPDATE SET
+                       ended_through = MAX(ended_through, excluded.ended_through), updated_at = excluded.updated_at`)
+      .run(waveId, nodeName, String(handle).toLowerCase(), through, new Date().toISOString());
   }
 
-  isWaveRemoteMembershipEnded(waveId, nodeName, membershipId) {
-    return !!this.db.prepare('SELECT 1 FROM wave_remote_membership_ends WHERE wave_id = ? AND node_name = ? AND membership_id = ?')
-      .get(waveId, nodeName, membershipId);
+  isWaveRemoteMembershipEnded(waveId, nodeName, handle, membershipNumber) {
+    if (!Number.isSafeInteger(membershipNumber)) return false;
+    const row = this.db.prepare('SELECT ended_through FROM wave_remote_membership_ended WHERE wave_id = ? AND node_name = ? AND handle = ?')
+      .get(waveId, nodeName, String(handle).toLowerCase());
+    return !!row && membershipNumber <= row.ended_through;
   }
 
   /**
-   * On a copy's server: an id made for one person's acceptance into a wave
-   * elsewhere, kept before the answer is sent, so a leave names it whatever
-   * became of the answer (review 3B round 4). The newest 20 per person.
+   * On a copy's server (review 3B round 11): one person's memberships of one
+   * wave elsewhere. Numbers made here only go up, so every decision about a
+   * late answer, leave or removal is a comparison with one of these, and no
+   * list of ids is kept or pruned.
    */
-  addFederatedMembershipId(originNode, originWaveId, userId, membershipId) {
-    this.db.prepare(`INSERT OR IGNORE INTO federated_membership_ids (origin_node, origin_wave_id, user_id, membership_id, created_at)
-                     VALUES (?, ?, ?, ?, ?)`).run(originNode, originWaveId, userId, membershipId, new Date().toISOString());
-    this.db.prepare(`DELETE FROM federated_membership_ids WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?
-                       AND membership_id NOT IN (SELECT membership_id FROM federated_membership_ids
-                         WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 20)`)
-      .run(originNode, originWaveId, userId, originNode, originWaveId, userId);
+  federatedMembershipState(originNode, originWaveId, userId) {
+    return this.db.prepare(`SELECT last_number, accepted_number, removed_through FROM federated_membership_state
+                             WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?`)
+      .get(originNode, originWaveId, userId) || { last_number: 0, accepted_number: 0, removed_through: 0 };
   }
 
-  /** The ids made for this person in that wave and not yet named by a leave, oldest first. */
-  listFederatedMembershipIds(originNode, originWaveId, userId) {
-    return this.db.prepare(`SELECT membership_id FROM federated_membership_ids
-                             WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ? ORDER BY created_at, rowid`)
-      .all(originNode, originWaveId, userId).map(r => r.membership_id);
+  /** Raise one of the state's numbers to at least this (never lowers it). */
+  raiseFederatedMembershipState(originNode, originWaveId, userId, column, value) {
+    if (!['last_number', 'accepted_number', 'removed_through'].includes(column)) throw new Error('bad column');
+    if (!Number.isSafeInteger(value) || value <= 0) return;
+    this.db.prepare(`INSERT INTO federated_membership_state (origin_node, origin_wave_id, user_id, ${column}, updated_at)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT (origin_node, origin_wave_id, user_id) DO UPDATE SET
+                       ${column} = MAX(${column}, excluded.${column}), updated_at = excluded.updated_at`)
+      .run(originNode, originWaveId, userId, value, new Date().toISOString());
   }
 
-  /** Every id made for this person in that wave, for their leave; forgotten once taken. */
-  takeFederatedMembershipIds(originNode, originWaveId, userId) {
-    const ids = this.db.prepare(`SELECT membership_id FROM federated_membership_ids
-                                  WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ? ORDER BY created_at, rowid`)
-      .all(originNode, originWaveId, userId).map(r => r.membership_id);
-    this.db.prepare('DELETE FROM federated_membership_ids WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?')
-      .run(originNode, originWaveId, userId);
-    // Review 3B round 10: remembered as ended by their leave, so a removal
-    // naming one, still on its way, is told apart from an id merely no
-    // longer kept here (past the newest 20, or a restored database).
-    const now = new Date();
-    this.db.prepare('DELETE FROM federated_membership_left WHERE left_at < ?')
-      .run(new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString());
-    const keep = this.db.prepare(`INSERT OR IGNORE INTO federated_membership_left (origin_node, origin_wave_id, user_id, membership_id, left_at)
-                                  VALUES (?, ?, ?, ?, ?)`);
-    for (const id of ids) keep.run(originNode, originWaveId, userId, id, now.toISOString());
-    return ids;
+  /**
+   * A new membership number: above every one made before for this person in
+   * that wave, and at least now in milliseconds, so it stays above them after
+   * a database restored from before they were made.
+   */
+  nextFederatedMembershipNumber(originNode, originWaveId, userId) {
+    const n = Math.max(this.federatedMembershipState(originNode, originWaveId, userId).last_number + 1, Date.now());
+    this.raiseFederatedMembershipState(originNode, originWaveId, userId, 'last_number', n);
+    return n;
   }
 
-  /** Whether their leave ended this membership id (review 3B round 10). */
-  isFederatedMembershipLeft(originNode, originWaveId, userId, membershipId) {
-    return !!this.db.prepare(`SELECT 1 FROM federated_membership_left
-                               WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ? AND membership_id = ?`)
-      .get(originNode, originWaveId, userId, membershipId);
+  /**
+   * "Up to now": a number at least every one made before for them, which
+   * every later one exceeds. A leave or a removal ends their memberships up
+   * to it.
+   */
+  federatedMembershipsThrough(originNode, originWaveId, userId) {
+    const n = Math.max(this.federatedMembershipState(originNode, originWaveId, userId).last_number, Date.now());
+    this.raiseFederatedMembershipState(originNode, originWaveId, userId, 'last_number', n);
+    return n;
   }
 
-  /** The id an invitation is accepted with: made once, so asking again sends the same one. */
-  federatedInvitationMembershipId(invitationId, makeId) {
-    const row = this.db.prepare('SELECT membership_id FROM federated_wave_invitations WHERE id = ?').get(invitationId);
+  /**
+   * The id and number an invitation is accepted with: made once, so asking
+   * again sends the same ones. Made again only if the wave's server has
+   * since removed every membership up to that number (review 3B round 11):
+   * accepting again is then a new acceptance, not the one it ended.
+   */
+  federatedInvitationMembership(invitationId, makeId, makeNumber, endedThrough = 0) {
+    const read = () => this.db.prepare('SELECT membership_id, membership_number FROM federated_wave_invitations WHERE id = ?').get(invitationId);
+    const row = read();
     if (!row) return null;
-    if (row.membership_id) return row.membership_id;
-    const id = makeId();
-    this.db.prepare('UPDATE federated_wave_invitations SET membership_id = ? WHERE id = ? AND membership_id IS NULL').run(id, invitationId);
-    return this.db.prepare('SELECT membership_id FROM federated_wave_invitations WHERE id = ?').get(invitationId)?.membership_id || null;
+    if (row.membership_id && Number.isSafeInteger(row.membership_number) && row.membership_number > endedThrough) {
+      return { id: row.membership_id, number: row.membership_number };
+    }
+    const renew = row.membership_id && Number.isSafeInteger(row.membership_number);
+    this.db.prepare('UPDATE federated_wave_invitations SET membership_id = ?, membership_number = ? WHERE id = ?')
+      .run(renew || !row.membership_id ? makeId() : row.membership_id, makeNumber(), invitationId);
+    const now = read();
+    return now?.membership_id ? { id: now.membership_id, number: now.membership_number } : null;
   }
 
   /**
@@ -18608,25 +18618,6 @@ export class DatabaseSQLite {
   federatedInvitationMark(originNode, originWaveId, userId) {
     return this.db.prepare('SELECT seq, invitation_id, closed FROM federated_invitation_marks WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?')
       .get(originNode, originWaveId, userId) || null;
-  }
-
-  /**
-   * On an invitee's server (review 3B round 6): the wave's server removed
-   * this membership. An acceptance with that id answered late changes
-   * nothing here. Kept 30 days, far longer than an answer waits.
-   */
-  recordFederatedMembershipRemoval(originNode, originWaveId, userId, membershipId) {
-    const now = new Date();
-    this.db.prepare('DELETE FROM federated_membership_removals WHERE removed_at < ?')
-      .run(new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString());
-    this.db.prepare(`INSERT OR IGNORE INTO federated_membership_removals (origin_node, origin_wave_id, user_id, membership_id, removed_at)
-                     VALUES (?, ?, ?, ?, ?)`).run(originNode, originWaveId, userId, membershipId, now.toISOString());
-  }
-
-  isFederatedMembershipRemoved(originNode, originWaveId, userId, membershipId) {
-    return !!this.db.prepare(`SELECT 1 FROM federated_membership_removals
-                               WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ? AND membership_id = ?`)
-      .get(originNode, originWaveId, userId, membershipId);
   }
 
   /**
