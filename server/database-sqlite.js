@@ -18494,11 +18494,18 @@ export class DatabaseSQLite {
       .run(waveId, nodeName, String(handle).toLowerCase(), through, new Date().toISOString());
   }
 
-  isWaveRemoteMembershipEnded(waveId, nodeName, handle, membershipNumber) {
-    if (!Number.isSafeInteger(membershipNumber)) return false;
-    const row = this.db.prepare('SELECT ended_through FROM wave_remote_membership_ended WHERE wave_id = ? AND node_name = ? AND handle = ?')
-      .get(waveId, nodeName, String(handle).toLowerCase());
-    return !!row && membershipNumber <= row.ended_through;
+  /**
+   * On a wave's server (review 3B round 12): the highest membership number
+   * held for this person from that server, listed or ended. An acceptance
+   * numbered no higher is not a newer membership.
+   */
+  waveRemoteMembershipFloor(waveId, nodeName, handle) {
+    const h = String(handle).toLowerCase();
+    const ended = this.db.prepare('SELECT ended_through FROM wave_remote_membership_ended WHERE wave_id = ? AND node_name = ? AND handle = ?')
+      .get(waveId, nodeName, h)?.ended_through || 0;
+    const listed = this.db.prepare('SELECT membership_number FROM wave_remote_members WHERE wave_id = ? AND node_name = ? AND handle = ? AND membership_id IS NOT NULL')
+      .get(waveId, nodeName, h)?.membership_number || 0;
+    return Math.max(ended, listed);
   }
 
   /**
@@ -18526,8 +18533,11 @@ export class DatabaseSQLite {
 
   /**
    * A new membership number: above every one made before for this person in
-   * that wave, and at least now in milliseconds, so it stays above them after
-   * a database restored from before they were made.
+   * that wave, and at least now in milliseconds, so it usually stays above
+   * them after a database restored from before they were made. Where it
+   * doesn't (the clock was ahead then), the wave's server's numbers are
+   * learned (review 3B round 12): from an acceptance's answer, a removal,
+   * and a leave that fell short.
    */
   nextFederatedMembershipNumber(originNode, originWaveId, userId) {
     const n = Math.max(this.federatedMembershipState(originNode, originWaveId, userId).last_number + 1, Date.now());
@@ -18564,6 +18574,13 @@ export class DatabaseSQLite {
       .run(renew || !row.membership_id ? makeId() : row.membership_id, makeNumber(), invitationId);
     const now = read();
     return now?.membership_id ? { id: now.membership_id, number: now.membership_number } : null;
+  }
+
+  /** Review 3B round 12: an invitation here holds this membership number (its acceptance may be asked again). */
+  hasFederatedInvitationMembership(originNode, originWaveId, userId, membershipNumber) {
+    return !!this.db.prepare(`SELECT 1 FROM federated_wave_invitations WHERE origin_node = ? AND origin_wave_id = ?
+                                AND invited_user_id = ? AND membership_number = ?`)
+      .get(originNode, originWaveId, userId, membershipNumber);
   }
 
   /**

@@ -516,7 +516,11 @@ if (lab.isolate(__filename)) {
   // someone already in the copy, here after the wave's server lost track of
   // him). Since round 4 the copy names it before it answers; since round 11
   // with a number made there, so his later leave, "up to now", ends it.
-  const LEAVE_THROUGH = 'tellOriginMemberLeft(wave, me?.handle, left, db.federatedMembershipsThrough(wave.originNode, wave.originWaveId, userId));';
+  const LEAVE_THROUGH = 'tellOriginMemberLeft(wave, me?.handle, left, through);';
+  // Round 12: a leave that falls short of the membership a lists is answered
+  // with its number, and b leaves again above it. Counterfactuals of a short
+  // leave turn that off, or it would make up for what they break.
+  const FLOOR_NOTICE = 'if (through && isMembershipNumber(member.membership_number) && through < member.membership_number) tellCopyMembershipFloor(';
   // What b knows a took: the number of an answer that came back.
   const LEAVE_ACCEPTED = 'tellOriginMemberLeft(wave, me?.handle, left, db.federatedMembershipState(wave.originNode, wave.originWaveId, userId).accepted_number);';
   async function autoAccepted(t, opts = {}, { link = null, beforeLeave = null, offList = false } = {}) {
@@ -580,7 +584,7 @@ if (lab.isolate(__filename)) {
     assert.equal(listed, false, 'bob is still listed on a after leaving');
   });
   cf('[3B review r4] counterfactual: a leave up to what b knows was accepted misses the one whose answer was lost', { timeout: 240000 }, async (t) => {
-    const { listed, answers } = await autoAccepted(t, { patches: { b: [[LEAVE_THROUGH, LEAVE_ACCEPTED]] } }, { link: 'ambiguous' });
+    const { listed, answers } = await autoAccepted(t, { patches: { b: [[LEAVE_THROUGH, LEAVE_ACCEPTED]], a: [[FLOOR_NOTICE, 'if (false) tellCopyMembershipFloor(']] } }, { link: 'ambiguous' });
     assert.ok(answers.every(s => String(s).startsWith('lost(')), JSON.stringify(answers));
     assert.equal(listed, true);
   });
@@ -598,7 +602,7 @@ if (lab.isolate(__filename)) {
   });
   cf('[3B review r4] counterfactual: without the ended ids, the late acceptance lists him again', { timeout: 240000 }, async (t) => {
     const { listed, answers } = await autoAccepted(t, { patches: { a: [[
-      "    if (membershipId && db.isWaveRemoteMembershipEnded(wave.id, sourceNode.nodeName, handle, membershipNumber)) return 'ended';\n", '']] } },
+      "    if (membershipId && membershipNumber <= db.waveRemoteMembershipFloor(wave.id, sourceNode.nodeName, handle)) return 'ended';\n", '']] } },
     { link: 'slow:8000', beforeLeave: leaveFirst });
     assert.deepEqual(answers, [200]);
     assert.equal(listed, true);
@@ -822,7 +826,8 @@ if (lab.isolate(__filename)) {
   // answer arrives. a commits, alice removes him before the held answer
   // reaches b, and b must end that membership although no copy exists.
   const NO_COPY_LINE = "  if (!copy && !named) return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });";
-  const RECORD_NAMED = "  if (named) db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'removed_through', Math.min(named, state.last_number));";
+  const RECORD_NAMED = "  if (named) {\n    db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'last_number', named);";
+  const LEARN_NAMED = "    db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'last_number', named);\n";
   async function firstAcceptanceRemoved(t, opts = {}) {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] }, ...opts });
     const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [] });
@@ -1194,5 +1199,167 @@ if (lab.isolate(__filename)) {
       '    return this.db.transaction(() => {\n      if (!this.takeWaveServersSeq(waveId, seq)) return false;',
       '    return (() => {\n      if (!this.takeWaveServersSeq(waveId, seq)) return false;']] } } });
     assert.ok(seq !== null && servers === 0, `seq ${seq} servers ${servers}`);
+  });
+
+  // ------------------------------------------------- review round 12
+
+  // A leave fences acceptance answers still on their way. bob accepts by
+  // hand; a takes it and its answer is held. He asks again, which a answers
+  // at once as the same acceptance, so he is in b's copy; then he leaves,
+  // and a takes the leave. The first answer then arrives on b.
+  const LEAVE_FENCE = "      db.raiseFederatedMembershipState(wave.originNode, wave.originWaveId, userId, 'removed_through', through);\n";
+  async function lateAnswerAfterLeave(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const answers = () => L.link('b', 'a').log.filter(e => e.path === '/api/federation/wave-invitations/answer');
+    const r = await L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+    assert.ok(r.status < 300, JSON.stringify(r.body));
+    const inv = await L.waitFor(async () => ((await L.api('b', 'GET', '/api/wave-invitations', { as: 'bob' })).body?.invitations || [])[0], 'bob invited');
+    L.link('b', 'a').set('late:12000');
+    const firstP = L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bob' });
+    const held = await L.waitFor(() => answers().find(e => e.status === 200 && e.answeredAt === null), 'a took the first acceptance, its answer held');
+    L.link('b', 'a').set('pass');
+    const second = await L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bob' });
+    const inAfterSecond = await inBobsWaves(L, w.copies.b);
+    const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+    assert.equal(left.status, 200, JSON.stringify(left.body));
+    await L.waitFor(() => L.link('b', 'a').inbox('wave_member_left').some(e => e.status === 200), 'his leave taken');
+    const leftBeforeFirst = held.answeredAt === null;
+    const first = await firstP;
+    await tick(L);
+    return { second: second.status, inAfterSecond, leftBeforeFirst, first: first.status, firstCode: first.body?.code,
+      listed: !!member(), bobInCopy: await inBobsWaves(L, w.copies.b) };
+  }
+  test('[3B review r12] an acceptance answered after the person left does not put them back', { timeout: 240000 }, async (t) => {
+    const x = await lateAnswerAfterLeave(t);
+    assert.equal(x.second, 200, JSON.stringify(x));
+    assert.equal(x.inAfterSecond, true, 'the second request did not join bob');
+    assert.equal(x.leftBeforeFirst, true, 'the first answer arrived before the leave');
+    assert.equal(x.first, 410, JSON.stringify(x));
+    assert.equal(x.listed, false, 'a still lists bob after his leave');
+    assert.equal(x.bobInCopy, false, 'the late answer put bob back in b\'s copy');
+  });
+  cf('[3B review r12] counterfactual: a leave that doesn\'t fence late answers lets one put him back on b alone', { timeout: 240000 }, async (t) => {
+    const x = await lateAnswerAfterLeave(t, { patches: { b: [[LEAVE_FENCE, '']] } });
+    assert.equal(x.inAfterSecond, true, JSON.stringify(x));
+    assert.equal(x.leftBeforeFirst, true);
+    assert.equal(x.first, 200, JSON.stringify(x));
+    assert.equal(x.listed, false);
+    assert.equal(x.bobInCopy, true, 'b kept him out');
+  });
+
+  // b's numbers fall behind a's: b made bob's membership while its clock
+  // was ten days fast; since then its database was restored from before
+  // that, and its clock put right. a holds that number (listed, or ended
+  // by a leave); b's next numbers are below it until b learns it.
+  const FLOOR_ANSWER = 'if (idSent && isMembershipNumber(body?.membershipFloor)) {';
+  async function behindAfterRestore(t, how, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_number FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const made = () => L.sql('b', "SELECT last_number FROM federated_membership_state WHERE origin_wave_id = ? AND user_id = 'u-bob-b'", w.id)[0]?.last_number || 0;
+    const leaves = () => L.link('b', 'a').inbox('wave_member_left').filter(e => e.status === 200).length;
+    const first = member()?.membership_number;
+    assert.ok(first, 'bob\'s membership is numbered');
+    const ahead = first + 10 * 24 * 60 * MIN;
+    const out = { behind: made() < ahead };
+    if (how === 'accept') {
+      // a no longer lists bob, and a leave from b's fast days ended his
+      // memberships up to `ahead`. alice asks him twice; b answers on its own.
+      L.sql('a', 'DELETE FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob');
+      L.sql('a', 'INSERT INTO wave_remote_membership_ended (wave_id, node_name, handle, ended_through, updated_at) VALUES (?, ?, ?, ?, ?)',
+        w.id, 'b.example', 'bob', ahead, new Date().toISOString());
+      const answers = () => L.link('b', 'a').log.filter(e => e.path === '/api/federation/wave-invitations/answer');
+      out.answers = [];
+      for (let i = 0; i < 2; i++) {
+        const earlier = answers().length;
+        const r = await L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+        assert.ok(r.status < 300, JSON.stringify(r.body));
+        await L.waitFor(() => answers().length > earlier && answers().at(-1).status !== null, `b's answer ${i + 1}`);
+        out.answers.push(answers().at(-1).status);
+        await tick(L);
+      }
+    } else {
+      L.sql('a', 'UPDATE wave_remote_members SET membership_number = ? WHERE wave_id = ? AND handle = ?', ahead, w.id, 'bob');
+      L.sql('a', 'UPDATE waves SET encrypted = 1 WHERE id = ?', w.id);
+      if (how === 'remove') {
+        const removal = await L.api('a', 'DELETE', `/api/waves/${w.id}/travellers/${encodeURIComponent('bob@b.example')}`, { as: 'alice' });
+        out.removal = removal.status;
+        out.listedAfterRemoval = member()?.membership_number || null;
+        out.inCopyAfterRemoval = await inBobsWaves(L, w.copies.b);
+        // alice asks him back, and he accepts by hand.
+        const r = await L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+        assert.ok(r.status < 300, JSON.stringify(r.body));
+        const inv = await L.waitFor(async () => ((await L.api('b', 'GET', '/api/wave-invitations', { as: 'bob' })).body?.invitations || [])[0], 'bob invited again');
+        const acc = await L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bob' });
+        out.again = acc.status;
+      } else {
+        const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+        assert.equal(left.status, 200, JSON.stringify(left.body));
+        await L.waitFor(() => leaves() >= 1, 'his leave taken');
+        if (opts.expectAgain) await L.waitFor(() => leaves() >= 2, 'his leave sent again');
+        else { await tick(L); await tick(L); }
+        out.leaves = leaves();
+        out.floor = L.link('a', 'b').inbox('wave_membership_floor').map(e => e.status);
+      }
+      await tick(L);
+      out.rekey = !!L.sql('a', 'SELECT rekey_needed_at FROM wave_key_metadata WHERE wave_id = ?', w.id)[0]?.rekey_needed_at;
+    }
+    out.listed = member()?.membership_number || null;
+    out.ahead = ahead;
+    out.learned = made() >= ahead;
+    out.bobInCopy = await inBobsWaves(L, w.copies.b);
+    return out;
+  }
+  test('[3B review r12] a restored copy whose numbers are behind still ends the membership by leaving, and the key is renewed', { timeout: 240000 }, async (t) => {
+    const x = await behindAfterRestore(t, 'leave', { expectAgain: true });
+    assert.equal(x.behind, true, JSON.stringify(x));
+    assert.deepEqual(x.floor, [200], 'a told b the number it holds');
+    assert.equal(x.leaves, 2, JSON.stringify(x));
+    assert.equal(x.learned, true, 'b did not count on from a\'s number');
+    assert.equal(x.bobInCopy, false);
+    assert.equal(x.listed, null, 'a still lists bob after his leave');
+    assert.equal(x.rekey, true, 'the wave\'s key was not marked for renewal');
+  });
+  cf('[3B review r12] counterfactual: without the number from a, the leave falls short and a keeps listing him', { timeout: 240000 }, async (t) => {
+    const x = await behindAfterRestore(t, 'leave', { patches: { a: [[FLOOR_NOTICE, 'if (false) tellCopyMembershipFloor(']] } });
+    assert.equal(x.behind, true);
+    assert.equal(x.leaves, 1, JSON.stringify(x));
+    assert.equal(x.bobInCopy, false);
+    assert.equal(x.listed, x.ahead, 'a took the short leave');
+    assert.equal(x.rekey, false);
+  });
+  // Removing him names the number a lists, so it goes through either way;
+  // b learns it, and his next acceptance is numbered above it.
+  test('[3B review r12] a restored copy whose numbers are behind is removed from on both servers, and he can be asked back', { timeout: 240000 }, async (t) => {
+    const x = await behindAfterRestore(t, 'remove');
+    assert.equal(x.behind, true, JSON.stringify(x));
+    assert.equal(x.removal, 200, JSON.stringify(x));
+    assert.equal(x.listedAfterRemoval, null);
+    assert.equal(x.inCopyAfterRemoval, false);
+    assert.equal(x.learned, true);
+    assert.equal(x.again, 200, JSON.stringify(x));
+    assert.ok(x.listed > x.ahead, JSON.stringify(x));
+    assert.equal(x.bobInCopy, true, 'accepting again did not put bob in b\'s copy');
+  });
+  cf('[3B review r12] counterfactual: a copy that doesn\'t learn the named number refuses his next acceptance after a lists it', { timeout: 240000 }, async (t) => {
+    const x = await behindAfterRestore(t, 'remove', { patches: { b: [[LEARN_NAMED, '']] } });
+    assert.equal(x.removal, 200, JSON.stringify(x));
+    assert.equal(x.again, 410, JSON.stringify(x));
+    assert.ok(x.listed && x.listed < x.ahead, JSON.stringify(x));
+    assert.equal(x.bobInCopy, false, 'b took him');
+  });
+  test('[3B review r12] an acceptance numbered below what a holds is refused once, and the next is numbered above it', { timeout: 240000 }, async (t) => {
+    const x = await behindAfterRestore(t, 'accept');
+    assert.equal(x.behind, true, JSON.stringify(x));
+    assert.deepEqual(x.answers, [404, 200], JSON.stringify(x));
+    assert.equal(x.learned, true);
+    assert.ok(x.listed > x.ahead, JSON.stringify(x));
+  });
+  cf('[3B review r12] counterfactual: a copy that doesn\'t learn a\'s number is refused every time', { timeout: 240000 }, async (t) => {
+    const x = await behindAfterRestore(t, 'accept', { patches: { b: [[FLOOR_ANSWER, 'if (false) {']] } });
+    assert.deepEqual(x.answers, [404, 404], JSON.stringify(x));
+    assert.equal(x.listed, null);
   });
 }

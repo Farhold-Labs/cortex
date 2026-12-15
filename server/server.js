@@ -20285,9 +20285,14 @@ function noteMembershipSending(scope, number, on) {
 function membershipSendingAbove(scope, number) {
   return (membershipsSending.get(scope) || []).some(n => n > number);
 }
-/** A membership number (review 3B round 11): made by the copy's server, a positive integer. */
+/**
+ * A membership number (review 3B round 11): made by the copy's server, a
+ * positive integer. Round 12: at most 2^52, so a number learned from the
+ * wave's server (below) always leaves room to count up from.
+ */
+const MEMBERSHIP_NUMBER_MAX = 2 ** 52;
 function isMembershipNumber(v) {
-  return Number.isSafeInteger(v) && v > 0;
+  return Number.isSafeInteger(v) && v > 0 && v <= MEMBERSHIP_NUMBER_MAX;
 }
 
 async function answerRemoteWaveInvitation(originNode, originWaveId, handle, accepted, user = null, { membershipId = null, membershipNumber = null, stillIn = false, invitationId = null } = {}) {
@@ -20324,6 +20329,12 @@ async function answerRemoteWaveInvitation(originNode, originWaveId, handle, acce
         // Review 3B round 5: the invitation answered, when the wave's server named it.
         ...(invitationId ? { invitationId } : {}) });
     try { body = await response.json(); } catch { /* none */ }
+    // Review 3B round 12: the highest number the wave's server holds for
+    // them. Numbers made here after it are higher, even if this server's own
+    // record is behind (a restored database, a clock set back).
+    if (idSent && isMembershipNumber(body?.membershipFloor)) {
+      db.raiseFederatedMembershipState(originNode.nodeName, originWaveId, user.id, 'last_number', body.membershipFloor);
+    }
     // Review 3B round 11: taken there, so any membership numbered below it
     // is one they have moved past. Kept before it stops counting as on its way.
     if (idSent && response.status >= 200 && response.status < 300 && body?.accepted === true) {
@@ -20347,6 +20358,21 @@ function tellOriginMemberLeft(copy, handle, remaining, membershipsThrough = null
   const envelope = createFederationEnvelope(`wave-member-left-${uuidv4()}`, 'wave_member_left',
     { originWaveId: copy.originWaveId, handle, remaining, ...(isMembershipNumber(membershipsThrough) ? { membershipsThrough } : {}) });
   sendFederation(node.nodeName, 'wave_member_left', envelope);
+}
+
+/**
+ * Review 3B round 12: a leave from `nodeName` didn't reach the membership
+ * listed here, numbered `number`. Tell that server the number: if the person
+ * is no longer in its copy, its numbers are behind (a restored database, a
+ * clock set back) and it leaves again above it. Queued if unreachable.
+ */
+function tellCopyMembershipFloor(nodeName, waveId, handle, number) {
+  if (!FEDERATION_ENABLED || !isMembershipNumber(number)) return;
+  const node = db.getFederationNodeByName(nodeName);
+  if (!federationMayQueue(node)) return;
+  const envelope = createFederationEnvelope(`wave-membership-floor-${uuidv4()}`, 'wave_membership_floor',
+    { originWaveId: waveId, handle, membershipNumber: number });
+  sendFederation(node.nodeName, 'wave_membership_floor', envelope);
 }
 
 /**
@@ -22175,6 +22201,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         if (through) db.recordWaveRemoteMembershipEnds(ours.id, sourceNode.nodeName, handle, through);
         if (member?.membership_id && !(through && member.membership_number <= through)) {
           console.log(`ℹ️ ${type} from ${sourceNode.nodeName} is for an earlier membership in ${ours.id} — no change`);
+          // Review 3B round 12: or their server's numbers are behind this
+          // one (its database restored, its clock set back), and the leave is
+          // for the membership listed here. Their server is told the number;
+          // it says whether they are still in, and if not leaves again above it.
+          if (through && isMembershipNumber(member.membership_number) && through < member.membership_number) tellCopyMembershipFloor(sourceNode.nodeName, ours.id, handle, member.membership_number);
           break;
         }
         const wasListed = db.removeWaveRemoteMember(ours.id, sourceNode.nodeName, handle);
@@ -22190,6 +22221,37 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // report that they left arrives after, and must not renew it again.
         if (wasListed && db.isWaveEncrypted(ours.id)) { db.markWaveRekeyNeeded(ours.id); notifyRekeyNeeded([ours.id]); }
         broadcastToWave(ours.id, { type: 'wave_updated', wave: { id: ours.id } });
+        break;
+      }
+
+      case 'wave_membership_floor': {
+        // Review 3B round 12: the wave's server lists a membership of one of
+        // our people numbered higher than their leave reached. Only that
+        // server can say so, about its own wave: the scope is (sender, wave
+        // id, person). This server counts on from above it. If they are not
+        // in the copy, nothing of theirs is on its way and no invitation here
+        // holds that number (an acceptance whose answer was lost, which
+        // asking again completes), the leave was for that membership: it is
+        // sent again, now above it.
+        const { originWaveId, handle } = payload || {};
+        const number = payload?.membershipNumber;
+        if (typeof originWaveId !== 'string' || typeof handle !== 'string' || !isMembershipNumber(number)) { reject('malformed payload'); break; }
+        const user = db.findUserByHandle(handle);
+        if (!user || user.handle?.toLowerCase() !== handle.toLowerCase()) { reject('no such person here'); break; }
+        const copy = db.getWaveByOrigin(sourceNode.nodeName, originWaveId);
+        if (!copy && !db.federatedMembershipState(sourceNode.nodeName, originWaveId, user.id).last_number) { reject('no membership of theirs here'); break; }
+        db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'last_number', number);
+        const stillIn = copy && participation.isParticipant(copy.id, user.id);
+        const sending = membershipsSending.has(membershipScope(sourceNode.nodeName, originWaveId, user.id));
+        if (stillIn || sending || db.hasFederatedInvitationMembership(sourceNode.nodeName, originWaveId, user.id, number)) {
+          console.log(`ℹ️ ${type} from ${sourceNode.nodeName}: still a member of ${originWaveId}, or joining — no leave`);
+          break;
+        }
+        const through = db.federatedMembershipsThrough(sourceNode.nodeName, originWaveId, user.id);
+        db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'removed_through', through);
+        tellOriginMemberLeft({ originNode: sourceNode.nodeName, originWaveId }, user.handle,
+          copy ? participation.getWaveParticipants(copy.id).length : 0, through);
+        console.log(`ℹ️ ${type} from ${sourceNode.nodeName}: left ${originWaveId} again, above the number it holds`);
         break;
       }
 
@@ -23221,9 +23283,14 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   const state = named ? db.federatedMembershipState(sourceNode.nodeName, originWaveId, user.id) : null;
   const count = () => (copy ? participation.getWaveParticipants(copy.id).length : 0);
   // Review 3B round 6: the acceptance with that number, if its answer is
-  // still on its way, then changes nothing here. Never above a number made
-  // here: the wave's server can't stop later acceptances by naming one.
-  if (named) db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'removed_through', Math.min(named, state.last_number));
+  // still on its way, then changes nothing here. Round 12: the wave's server
+  // holds that number, so this server counts on from above it even if its
+  // own record is behind (a restored database, a clock set back); a later
+  // acceptance is still numbered higher, so naming a high one stops nothing.
+  if (named) {
+    db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'last_number', named);
+    db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'removed_through', named);
+  }
   // Review 3B round 7/11: a removal of an earlier membership, crossing a
   // newer acceptance of theirs from this server (taken there, or on its way),
   // leaves them in: the wave's server removes nothing either. One taken
@@ -23371,7 +23438,9 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
     const still = findInvitation();
     if (!still || still.id !== invitation.id || !db.deleteRemoteWaveInvitation(invitation.id)) return false;
     broadcastToWave(wave.id, { type: 'wave_invitations_changed', waveId: wave.id });
-    if (membershipId && db.isWaveRemoteMembershipEnded(wave.id, sourceNode.nodeName, handle, membershipNumber)) return 'ended';
+    // Review 3B round 12: nor one numbered no higher than the membership
+    // listed now: numbers only go up, so it is not newer than that one.
+    if (membershipId && membershipNumber <= db.waveRemoteMembershipFloor(wave.id, sourceNode.nodeName, handle)) return 'ended';
     db.addWaveFederationNode(wave.id, sourceNode.nodeName);
     // v2.138.0: listed as one of the wave's people elsewhere. Batch 3B: an
     // invitation asked and accepted is the one thing that brings back
@@ -23392,12 +23461,18 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
     return true;
   });
   if (!joined) return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE' });
+  // Review 3B round 12: the highest number held here for them, so their
+  // server counts on from above it.
+  const membershipFloor = () => {
+    const n = membershipId ? db.waveRemoteMembershipFloor(wave.id, sourceNode.nodeName, handle) : 0;
+    return isMembershipNumber(n) ? { membershipFloor: n } : {};
+  };
   if (joined === 'ended') {
     console.log(`📭 ${sourceNode.nodeName} accepted an invitation into ${wave.id} for a membership its leave had ended`);
-    return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE', ended: true });
+    return res.status(404).json({ error: 'No such invitation', code: 'INVITATION_GONE', ended: true, ...membershipFloor() });
   }
   console.log(`📬 ${sourceNode.nodeName} accepted an invitation into ${wave.id}`);
-  res.json(acceptedInvitationAnswer(wave));
+  res.json({ ...acceptedInvitationAnswer(wave), ...membershipFloor() });
 }));
 
 // Federation catch-up/backfill (origin side): serve a page of a wave's ping
@@ -27975,7 +28050,7 @@ async function acceptFederatedInvitation(req, res, invitation) {
     dropAnswered();
     broadcastToUser(user.id, { type: 'wave_invitations_changed' });
     console.log(`📭 An acceptance into ${invitation.origin_wave_id} answered after its membership was removed there: not joined`);
-    return res.status(410).json({ error: 'You were removed from it meanwhile', code: 'INVITATION_GONE', removed: true });
+    return res.status(410).json({ error: 'You left it, or were removed from it, meanwhile', code: 'INVITATION_GONE', removed: true });
   }
 
   const origin = answer.body?.wave || {};
@@ -28430,7 +28505,12 @@ app.delete('/api/waves/:id/participants/:userId', authenticateToken, guardAsyncR
       // Review 3B round 4: every membership made for them here, including
       // one whose acceptance is still on its way. Round 11: as "up to this
       // number", so nothing depends on which ids were kept.
-      tellOriginMemberLeft(wave, me?.handle, left, db.federatedMembershipsThrough(wave.originNode, wave.originWaveId, userId));
+      const through = db.federatedMembershipsThrough(wave.originNode, wave.originWaveId, userId);
+      tellOriginMemberLeft(wave, me?.handle, left, through);
+      // Review 3B round 12: an acceptance numbered no higher whose answer
+      // arrives after this (another request for the same invitation) was
+      // ended by this leave, and doesn't put them back here.
+      db.raiseFederatedMembershipState(wave.originNode, wave.originWaveId, userId, 'removed_through', through);
       participation.removeParticipant(waveId, userId);
       broadcastToWave(waveId, { type: 'participant_removed', waveId, userId, removedBy: userId, wasSelf: true });
       return left;
