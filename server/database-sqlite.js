@@ -23,6 +23,8 @@ import { CAPS as COMMUNITY_CAPS } from './lib/communities/limits.js';
 
 /** Shared with the HTTP admission paths — see lib/communities/limits.js. */
 const COMMUNITY_MEMBER_CAP = COMMUNITY_CAPS.membersPerCommunity;
+// Review 3B round 12/13: the highest membership number (server.js isMembershipNumber).
+const MEMBERSHIP_NUMBER_MAX = 2 ** 52;
 import * as crawlSecrets from './lib/crawl-secret-crypto.js';
 import { BUILT_IN_ROLES, VOICE_CAPABILITIES, isCapability, unionCapabilities } from './lib/communities/capabilities.js';
 import { isReservedHandle } from './lib/reserved-handles.js';
@@ -4349,7 +4351,9 @@ export class DatabaseSQLite {
     //   keeps going up after a restored database), the highest the wave's
     //   server accepted, and the highest the wave's server removed. A removal
     //   or an answer arriving late is told apart by comparing numbers. Never
-    //   pruned: one row per person and wave.
+    //   pruned: one row per person and wave. Round 13: floor_pending, a
+    //   number the wave's server lists above their leave, until it is
+    //   settled (left again above it, or a newer membership accepted).
     // - remote_invitation_order and remote_wave_invitations.seq: on a wave's
     //   server, each invitation's number, from one counter per wave that
     //   outlives the invitations (review round 6). Sent with the invitation
@@ -4393,6 +4397,7 @@ export class DatabaseSQLite {
         last_number      INTEGER NOT NULL DEFAULT 0,
         accepted_number  INTEGER NOT NULL DEFAULT 0,
         removed_through  INTEGER NOT NULL DEFAULT 0,
+        floor_pending    INTEGER NOT NULL DEFAULT 0,
         updated_at       TEXT NOT NULL,
         PRIMARY KEY (origin_node, origin_wave_id, user_id)
       );
@@ -4435,6 +4440,11 @@ export class DatabaseSQLite {
       }
       if (mcols.length && !mcols.includes('membership_number')) {
         this.db.exec('ALTER TABLE wave_remote_members ADD COLUMN membership_number INTEGER');
+      }
+      // Review 3B round 13 (candidates only; never released without it).
+      const scols = this.db.prepare('PRAGMA table_info(federated_membership_state)').all().map(c => c.name);
+      if (scols.length && !scols.includes('floor_pending')) {
+        this.db.exec('ALTER TABLE federated_membership_state ADD COLUMN floor_pending INTEGER NOT NULL DEFAULT 0');
       }
       const icols = this.db.prepare('PRAGMA table_info(federated_wave_invitations)').all().map(c => c.name);
       if (icols.length && !icols.includes('membership_id')) {
@@ -18515,15 +18525,16 @@ export class DatabaseSQLite {
    * list of ids is kept or pruned.
    */
   federatedMembershipState(originNode, originWaveId, userId) {
-    return this.db.prepare(`SELECT last_number, accepted_number, removed_through FROM federated_membership_state
+    return this.db.prepare(`SELECT last_number, accepted_number, removed_through, floor_pending FROM federated_membership_state
                              WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ?`)
-      .get(originNode, originWaveId, userId) || { last_number: 0, accepted_number: 0, removed_through: 0 };
+      .get(originNode, originWaveId, userId) || { last_number: 0, accepted_number: 0, removed_through: 0, floor_pending: 0 };
   }
 
   /** Raise one of the state's numbers to at least this (never lowers it). */
   raiseFederatedMembershipState(originNode, originWaveId, userId, column, value) {
-    if (!['last_number', 'accepted_number', 'removed_through'].includes(column)) throw new Error('bad column');
-    if (!Number.isSafeInteger(value) || value <= 0) return;
+    if (!['last_number', 'accepted_number', 'removed_through', 'floor_pending'].includes(column)) throw new Error('bad column');
+    // Review 3B round 13: never past the highest membership number.
+    if (!Number.isSafeInteger(value) || value <= 0 || value > MEMBERSHIP_NUMBER_MAX) return;
     this.db.prepare(`INSERT INTO federated_membership_state (origin_node, origin_wave_id, user_id, ${column}, updated_at)
                      VALUES (?, ?, ?, ?, ?)
                      ON CONFLICT (origin_node, origin_wave_id, user_id) DO UPDATE SET
@@ -18541,8 +18552,24 @@ export class DatabaseSQLite {
    */
   nextFederatedMembershipNumber(originNode, originWaveId, userId) {
     const n = Math.max(this.federatedMembershipState(originNode, originWaveId, userId).last_number + 1, Date.now());
+    // Review 3B round 13: none left (only a wave's server naming the highest
+    // number, in its own wave, gets here). Null: no acceptance is sent,
+    // rather than one without a number.
+    if (n > MEMBERSHIP_NUMBER_MAX) return null;
     this.raiseFederatedMembershipState(originNode, originWaveId, userId, 'last_number', n);
     return n;
+  }
+
+  /** Review 3B round 13: the floor is settled; clear it unless a higher one came meanwhile. */
+  clearFederatedMembershipFloor(originNode, originWaveId, userId, upTo) {
+    this.db.prepare(`UPDATE federated_membership_state SET floor_pending = 0, updated_at = ?
+                     WHERE origin_node = ? AND origin_wave_id = ? AND user_id = ? AND floor_pending <= ?`)
+      .run(new Date().toISOString(), originNode, originWaveId, userId, upTo);
+  }
+
+  /** Review 3B round 13: every person and wave elsewhere with a floor still to settle. */
+  listFederatedMembershipFloors() {
+    return this.db.prepare('SELECT origin_node, origin_wave_id, user_id FROM federated_membership_state WHERE floor_pending > 0').all();
   }
 
   /**
@@ -18570,8 +18597,11 @@ export class DatabaseSQLite {
       return { id: row.membership_id, number: row.membership_number };
     }
     const renew = row.membership_id && Number.isSafeInteger(row.membership_number);
+    // Review 3B round 13: no number left; nothing is accepted without one.
+    const number = makeNumber();
+    if (!Number.isSafeInteger(number)) return { id: null, number: null, exhausted: true };
     this.db.prepare('UPDATE federated_wave_invitations SET membership_id = ?, membership_number = ? WHERE id = ?')
-      .run(renew || !row.membership_id ? makeId() : row.membership_id, makeNumber(), invitationId);
+      .run(renew || !row.membership_id ? makeId() : row.membership_id, number, invitationId);
     const now = read();
     return now?.membership_id ? { id: now.membership_id, number: now.membership_number } : null;
   }

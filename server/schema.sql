@@ -1872,7 +1872,7 @@ CREATE TABLE IF NOT EXISTS federated_membership_state (
         accepted_number  INTEGER NOT NULL DEFAULT 0,
         left_through     INTEGER NOT NULL DEFAULT 0,
         removed_through  INTEGER NOT NULL DEFAULT 0,
-        updated_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL, floor_pending INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (origin_node, origin_wave_id, user_id)
       );
 

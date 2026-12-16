@@ -20315,6 +20315,13 @@ async function answerRemoteWaveInvitation(originNode, originWaveId, handle, acce
     idSent = typeof membershipId === 'string' && membershipId ? membershipId : uuidv4();
     numberSent = isMembershipNumber(membershipNumber) ? membershipNumber
       : db.nextFederatedMembershipNumber(originNode.nodeName, originWaveId, user.id);
+    // Review 3B round 13: no number left for them in that wave (its server
+    // named the highest). Not sent: an acceptance without a number would
+    // take the unnumbered path there.
+    if (!isMembershipNumber(numberSent)) {
+      console.warn(`[federation] no membership number left for an acceptance into ${originWaveId} at ${originNode.nodeName}`);
+      return { status: 409, body: { code: 'MEMBERSHIP_NUMBERS_EXHAUSTED' }, notSent: true };
+    }
   }
   const scope = idSent ? membershipScope(originNode.nodeName, originWaveId, user.id) : null;
   if (idSent) noteMembershipSending(scope, numberSent, true);
@@ -20341,9 +20348,59 @@ async function answerRemoteWaveInvitation(originNode, originWaveId, handle, acce
       db.raiseFederatedMembershipState(originNode.nodeName, originWaveId, user.id, 'accepted_number', numberSent);
     }
   } finally {
-    if (idSent) noteMembershipSending(scope, numberSent, false);
+    if (idSent) {
+      noteMembershipSending(scope, numberSent, false);
+      // Review 3B round 13: a floor put off while this was on its way.
+      if (!membershipsSending.has(scope)) settleMembershipFloorSafely(originNode.nodeName, originWaveId, user.id);
+    }
   }
   return { status: response.status, body };
+}
+
+/**
+ * Review 3B round 13: settle a floor the wave's server sent (round 12),
+ * kept in federated_membership_state.floor_pending until settled here.
+ * - Settled with nothing to do when they are in the copy (the short leave
+ *   was an earlier one), or when the wave's server has since accepted a
+ *   membership of theirs numbered above it (it lists that one now).
+ * - Put off while an acceptance of theirs is on its way, or an invitation
+ *   holds that number (a lost answer, which asking again completes): the
+ *   end of the attempt, and the sweep, come back to it.
+ * - Otherwise they left that membership: leave again, above it.
+ * Runs inside a transaction with the leave's outbox row.
+ */
+function settleMembershipFloor(originNode, originWaveId, userId) {
+  const state = db.federatedMembershipState(originNode, originWaveId, userId);
+  const floor = state.floor_pending;
+  if (!floor) return 'none';
+  const copy = db.getWaveByOrigin(originNode, originWaveId);
+  if ((copy && participation.isParticipant(copy.id, userId)) || state.accepted_number > floor) {
+    db.clearFederatedMembershipFloor(originNode, originWaveId, userId, floor);
+    return 'member';
+  }
+  if (membershipsSending.has(membershipScope(originNode, originWaveId, userId))
+      || db.hasFederatedInvitationMembership(originNode, originWaveId, userId, floor)) return 'waiting';
+  const me = db.findUserById(userId);
+  if (!me?.handle) return 'waiting';
+  const through = db.federatedMembershipsThrough(originNode, originWaveId, userId);
+  db.raiseFederatedMembershipState(originNode, originWaveId, userId, 'removed_through', through);
+  tellOriginMemberLeft({ originNode, originWaveId }, me.handle, copy ? participation.getWaveParticipants(copy.id).length : 0, through);
+  db.clearFederatedMembershipFloor(originNode, originWaveId, userId, floor);
+  return 'left';
+}
+function settleMembershipFloorSafely(originNode, originWaveId, userId) {
+  try {
+    const how = commitWithOutbox(() => settleMembershipFloor(originNode, originWaveId, userId));
+    if (how === 'left') console.log(`ℹ️ left ${originWaveId} on ${originNode} again, above the number it holds`);
+    return how;
+  } catch (err) {
+    console.warn(`[federation] settling a membership floor for ${originWaveId}: ${err.message}`);
+    return 'error';
+  }
+}
+/** Review 3B round 13: floors put off (an attempt that ended in a restart, an invitation since gone). */
+function settleMembershipFloors() {
+  for (const row of db.listFederatedMembershipFloors()) settleMembershipFloorSafely(row.origin_node, row.origin_wave_id, row.user_id);
 }
 
 /**
@@ -22170,7 +22227,10 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         const { originWaveId, handle, remaining } = payload || {};
         // Review 3B round 11: the leave ends their memberships numbered up to this.
         const through = isMembershipNumber(payload?.membershipsThrough) ? payload.membershipsThrough : null;
-        if (typeof originWaveId !== 'string' || typeof handle !== 'string') { reject('malformed payload'); break; }
+        // Round 13: one that is there but not a membership number is refused,
+        // not taken as a leave without one (from a server before 3B).
+        if (typeof originWaveId !== 'string' || typeof handle !== 'string'
+            || (payload.membershipsThrough != null && !through)) { reject('malformed payload'); break; }
         const ours = db.getWave(originWaveId);
         if (!ours || ours.federationState !== 'origin') { reject('not a wave of ours'); break; }
         if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) {
@@ -22241,17 +22301,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         const copy = db.getWaveByOrigin(sourceNode.nodeName, originWaveId);
         if (!copy && !db.federatedMembershipState(sourceNode.nodeName, originWaveId, user.id).last_number) { reject('no membership of theirs here'); break; }
         db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'last_number', number);
-        const stillIn = copy && participation.isParticipant(copy.id, user.id);
-        const sending = membershipsSending.has(membershipScope(sourceNode.nodeName, originWaveId, user.id));
-        if (stillIn || sending || db.hasFederatedInvitationMembership(sourceNode.nodeName, originWaveId, user.id, number)) {
-          console.log(`ℹ️ ${type} from ${sourceNode.nodeName}: still a member of ${originWaveId}, or joining — no leave`);
-          break;
-        }
-        const through = db.federatedMembershipsThrough(sourceNode.nodeName, originWaveId, user.id);
-        db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'removed_through', through);
-        tellOriginMemberLeft({ originNode: sourceNode.nodeName, originWaveId }, user.handle,
-          copy ? participation.getWaveParticipants(copy.id).length : 0, through);
-        console.log(`ℹ️ ${type} from ${sourceNode.nodeName}: left ${originWaveId} again, above the number it holds`);
+        // Round 13: kept until settled, so an acceptance on its way now that
+        // then fails, or a restart, doesn't lose the leave.
+        db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'floor_pending', number);
+        const how = settleMembershipFloor(sourceNode.nodeName, originWaveId, user.id);
+        console.log(`ℹ️ ${type} from ${sourceNode.nodeName} for ${originWaveId}: ${how === 'left' ? 'left again, above the number it holds' : how}`);
         break;
       }
 
@@ -23374,6 +23428,11 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
   // an acceptance naming one is numbered; one without (a server before 3B)
   // takes a leave without one, as before.
   // Round 11: with its number, which orders it among that person's memberships.
+  // Round 13: one that is there but not a membership number is refused, not
+  // taken as an acceptance without one (a server before 3B sends none).
+  if (req.body.accepted === true && req.body.membershipNumber != null && !isMembershipNumber(req.body.membershipNumber)) {
+    return res.status(400).json({ error: 'Malformed membershipNumber', code: 'BAD_MEMBERSHIP_NUMBER' });
+  }
   const membershipNumber = req.body.accepted === true && isMembershipNumber(req.body.membershipNumber) ? req.body.membershipNumber : null;
   const membershipId = membershipNumber && isMembershipIdShape(req.body.membershipId) ? req.body.membershipId : null;
   // Review 3B round 5: an answer naming the invitation is about that one
@@ -28023,6 +28082,10 @@ async function acceptFederatedInvitation(req, res, invitation) {
   } catch (err) {
     console.warn(`[federation] accepting at ${originNode.nodeName}: ${err.message}`);
     return res.status(502).json({ error: `${invitation.origin_node} can't be reached right now. Try again later.`, code: 'ORIGIN_UNREACHABLE' });
+  }
+  // Review 3B round 13: no membership number left for them in that wave.
+  if (membership?.exhausted || answer.body?.code === 'MEMBERSHIP_NUMBERS_EXHAUSTED') {
+    return res.status(409).json({ error: `${invitation.origin_node} has used up the membership numbers for you in this ${T_WAVE()}. Ask an administrator there.`, code: 'MEMBERSHIP_NUMBERS_EXHAUSTED' });
   }
   if (answer.status === 404 && answer.body?.code !== 'INVITATION_GONE') {
     // A server from before v2.137.0 has no answer endpoint.
@@ -35686,6 +35749,15 @@ server.listen(PORT, BIND_HOST, () => {
       }
     }, SESSION_CLEANUP_INTERVAL);
     console.log('📱 Session management enabled (cleanup every hour)');
+  }
+
+  // Review 3B round 13: membership floors put off (by an attempt a restart
+  // ended, or an invitation since gone), 5 minutes after start and then
+  // every 10 minutes. An attempt that ends settles its own at once.
+  if (FEDERATION_ENABLED) {
+    const runFloors = () => { try { settleMembershipFloors(); } catch (err) { console.warn('[federation] membership floors:', err.message); } };
+    setTimeout(runFloors, 5 * 60_000).unref?.();
+    setInterval(runFloors, 10 * 60_000).unref?.();
   }
 
   // v2.155.2: older copies' history, shortly after start and then every 6 hours

@@ -1362,4 +1362,110 @@ if (lab.isolate(__filename)) {
     assert.deepEqual(x.answers, [404, 404], JSON.stringify(x));
     assert.equal(x.listed, null);
   });
+
+  // ------------------------------------------------- review round 13
+
+  // A floor that arrives while an acceptance is on its way is kept until
+  // settled. b's numbers are behind (as in round 12); bob leaves, and a's
+  // answer, the floor, is slowed. Meanwhile b holds an invitation for him
+  // (put there directly: a still lists him, so alice can't ask), and he
+  // accepts; the request hangs at the link, so it is on its way when the
+  // floor arrives, and then fails without reaching a.
+  const SETTLE_AFTER_ATTEMPT = '      if (!membershipsSending.has(scope)) settleMembershipFloorSafely(originNode.nodeName, originWaveId, user.id);\n';
+  async function floorDuringAttempt(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_number FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const leaves = () => L.link('b', 'a').inbox('wave_member_left').filter(e => e.status === 200).length;
+    const floors = () => L.link('a', 'b').inbox('wave_membership_floor').filter(e => e.status === 200).length;
+    const answers = () => L.link('b', 'a').log.filter(e => e.path === '/api/federation/wave-invitations/answer');
+    const ahead = member().membership_number + 10 * 24 * 60 * MIN;
+    L.sql('a', 'UPDATE wave_remote_members SET membership_number = ? WHERE wave_id = ? AND handle = ?', ahead, w.id, 'bob');
+    L.sql('a', 'UPDATE waves SET encrypted = 1 WHERE id = ?', w.id);
+    L.link('a', 'b').set('slow:6000');
+    const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+    assert.equal(left.status, 200, JSON.stringify(left.body));
+    await L.waitFor(() => leaves() >= 1, 'his leave taken');
+    const now = Date.now();
+    L.sql('b', `INSERT INTO federated_wave_invitations (id, invited_user_id, origin_node, origin_wave_id, wave_title, inviter, member_count, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, 'finv-lab-r13', 'u-bob-b', 'a.example', w.id, 'Shared', JSON.stringify({ handle: 'alice' }), 2,
+      new Date(now).toISOString(), new Date(now + 7 * 24 * 60 * MIN).toISOString());
+    const earlier = answers().length;
+    L.link('b', 'a').set('hang');
+    // b gives up on the hung request after 15 s, as the lab's own call to b
+    // may too: the request's end is read from b's state, not the call.
+    const acceptP = L.api('b', 'POST', '/api/wave-invitations/finv-lab-r13/accept', { as: 'bob' })
+      .catch(() => ({ status: 'gave up' }));
+    await L.waitFor(() => answers().length > earlier, 'his acceptance on its way');
+    L.link('b', 'a').set('pass');
+    await L.waitFor(() => floors() >= 1, 'the floor arrived');
+    const floorWhileSending = answers().at(-1).status === 'hung';
+    const acc = await acceptP;
+    await L.sleep(3000);   // b's own 15 s on the hung request
+    if (opts.expectAgain) await L.waitFor(() => leaves() >= 2, 'his leave sent again');
+    else { await tick(L); await tick(L); }
+    await tick(L);
+    return { floorWhileSending, accept: acc.status, leaves: leaves(), listed: member()?.membership_number || null, ahead,
+      pending: L.sql('b', "SELECT floor_pending FROM federated_membership_state WHERE origin_wave_id = ? AND user_id = 'u-bob-b'", w.id)[0]?.floor_pending,
+      rekey: !!L.sql('a', 'SELECT rekey_needed_at FROM wave_key_metadata WHERE wave_id = ?', w.id)[0]?.rekey_needed_at,
+      bobInCopy: await inBobsWaves(L, w.copies.b) };
+  }
+  test('[3B review r13] a floor that arrives during an acceptance that then fails still ends the membership, and the key is renewed', { timeout: 240000 }, async (t) => {
+    const x = await floorDuringAttempt(t, { expectAgain: true });
+    assert.equal(x.floorWhileSending, true, JSON.stringify(x));
+    assert.ok(x.accept === 502 || x.accept === 'gave up', JSON.stringify(x));
+    assert.equal(x.leaves, 2, JSON.stringify(x));
+    assert.equal(x.pending, 0, 'the floor is still pending on b');
+    assert.equal(x.bobInCopy, false);
+    assert.equal(x.listed, null, 'a still lists bob');
+    assert.equal(x.rekey, true, 'the wave\'s key was not marked for renewal');
+  });
+  cf('[3B review r13] counterfactual: a floor put off and not settled when the attempt ends leaves a listing him', { timeout: 240000 }, async (t) => {
+    const x = await floorDuringAttempt(t, { patches: { b: [[SETTLE_AFTER_ATTEMPT, '']] } });
+    assert.equal(x.floorWhileSending, true, JSON.stringify(x));
+    assert.ok(x.accept === 502 || x.accept === 'gave up', JSON.stringify(x));
+    assert.equal(x.leaves, 1, JSON.stringify(x));
+    assert.equal(x.listed, x.ahead, 'a took a leave');
+    assert.equal(x.rekey, false);
+  });
+
+  // No number left: b's numbers for bob in that wave reached the highest
+  // (only a wave's server naming it, in its own wave, can do that). His
+  // acceptance is refused on b, not sent without a number.
+  const NO_NUMBER_LEFT = '    if (n > MEMBERSHIP_NUMBER_MAX) return null;\n';
+  const NOT_SENT = 'if (!isMembershipNumber(numberSent)) {';
+  const ORIGIN_BAD_NUMBER = 'if (req.body.accepted === true && req.body.membershipNumber != null && !isMembershipNumber(req.body.membershipNumber)) {';
+  async function numbersUsedUp(t, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_id, membership_number FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const answers = () => L.link('b', 'a').log.filter(e => e.path === '/api/federation/wave-invitations/answer');
+    const r = await L.api('a', 'POST', `/api/waves/${w.id}/invite-federated`, { as: 'alice', body: { participants: ['@bob@b.example'] } });
+    assert.ok(r.status < 300, JSON.stringify(r.body));
+    const inv = await L.waitFor(async () => ((await L.api('b', 'GET', '/api/wave-invitations', { as: 'bob' })).body?.invitations || [])[0], 'bob invited');
+    L.sql('b', `INSERT INTO federated_membership_state (origin_node, origin_wave_id, user_id, last_number, updated_at) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (origin_node, origin_wave_id, user_id) DO UPDATE SET last_number = excluded.last_number`,
+      'a.example', w.id, 'u-bob-b', 2 ** 52, new Date().toISOString());
+    const earlier = answers().length;
+    const acc = await L.api('b', 'POST', `/api/wave-invitations/${inv.id}/accept`, { as: 'bob' });
+    await tick(L);
+    return { accept: acc.status, code: acc.body?.code, sent: answers().length - earlier, listed: member() };
+  }
+  test('[3B review r13] with no membership number left, an acceptance is refused on the person\'s server and not sent', { timeout: 180000 }, async (t) => {
+    const x = await numbersUsedUp(t);
+    assert.equal(x.accept, 409, JSON.stringify(x));
+    assert.equal(x.code, 'MEMBERSHIP_NUMBERS_EXHAUSTED');
+    assert.equal(x.sent, 0, 'an acceptance was sent');
+    assert.equal(x.listed, null);
+  });
+  cf('[3B review r13] counterfactual: without the limit, the acceptance goes out with a number past it and a lists him unnumbered', { timeout: 180000 }, async (t) => {
+    const x = await numbersUsedUp(t, {
+      patches: { b: [[NOT_SENT, 'if (false) {']], a: [[ORIGIN_BAD_NUMBER, 'if (false) {']] },
+      filePatches: { b: { 'database-sqlite.js': [[NO_NUMBER_LEFT, '']] } } });
+    assert.equal(x.accept, 200, JSON.stringify(x));
+    assert.equal(x.sent, 1);
+    assert.ok(x.listed, 'a does not list him');
+    assert.equal(x.listed.membership_number, null, JSON.stringify(x));
+    assert.equal(x.listed.membership_id, null);
+  });
 }
