@@ -5,7 +5,7 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.184.0] - 2026-12-16
 
 ### Security
 - **[SECURITY] Federation state stays consistent between servers (Batch 3B).** Each item below was reproduced against v2.183.0 in the federation lab (`tests/federation-consistency.test.cjs`). Each has a counterfactual that strips the fix from a copy of the server and shows the defect return.
@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   All are additive and created at boot, and v2.183.0 ignores them if you roll back. **Back up the database first.**
 - **Every server must be on this release** before travellers' edits and deletes reach the wave's server. A v2.183.0 server refuses them, and the sender lists them as refused. Until every server is upgraded, copies can disagree about edits and deletes; nothing converges them during the upgrade. All current allies are upgraded together.
+- **Restoring a wave's own server from a backup is not covered.** It rolls that server's lists of people elsewhere, and the memberships they ended, back to the backup, as before this release. Membership numbers put right a restored copy (the person's server), not a restored wave's server. After restoring a wave's server, check who it lists in each of its waves with people elsewhere.
 - **A copy that has applied a numbered list of a wave's servers ignores later unnumbered ones.** Rolling the wave's server back to v2.183.0 leaves such copies on their last numbered list until it is upgraded again.
 
 ## [2.183.0] - 2026-12-10
