@@ -69,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Before:** a delayed or retried older list could put back a server that had left the wave. The copy then counted it among the wave's servers and answered its key lookups.
     - **Lists without a number,** from a server before 3B, still apply until a numbered list has arrived.
     - **A list and its number are stored together.** Accepting an invitation used to keep the number even when the list itself failed to store (independent review).
+- **`semver` updated for GHSA-rfgr-cjwv-66j6** (a moderate denial of service in range parsing, published 2026-12-15). Both audit gates failed on it from then on, released master included.
+  - **Changed:** every copy of `semver` in the server and client trees moves to the patched release of its own major version: 7.x to 7.8.6, 6.3.1 to 6.3.2, 5.7.2 to 5.7.3. Nothing else in either lockfile changes.
+  - **Override:** `app-builder-lib` and `electron-updater` (through `electron-builder`) pin `~7.7.3`, in their latest releases too. The client's `overrides` raise only that range (`semver@~7.7.3` to `^7.8.6`), the same major. A scoped override was tried first and rejected: it moved copies that ask for 5.x and 6.x to 7.x.
+  - **Verified:** both audits clean at moderate (server 461, client 627 dependencies).
 
 ### Upgrading
 - **This release migrates:**
