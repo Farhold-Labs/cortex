@@ -325,9 +325,19 @@ test('remote object caches are scoped by the node that owns them', async () => {
     assert.equal(refusedNode.applied, false);
     assert.equal(db.getRemotePing('shared-id').content, 'original');
 
+    // Batch 3B: the same text offered again (no edit) changes nothing...
+    const repeat = db.cacheRemotePing({
+      id: 'shared-id', waveId: waveA.id, originWaveId: 'origin-a', originNode: 'a.example',
+      authorId: 'u1', authorNode: 'a.example', content: 'not an edit', createdAt: new Date().toISOString(),
+    });
+    assert.equal(repeat.stale, true);
+    assert.equal(db.getRemotePing('shared-id').content, 'original');
+
+    // ...and an edit by its owner, which carries its edit time, is applied.
     const allowed = db.cacheRemotePing({
       id: 'shared-id', waveId: waveA.id, originWaveId: 'origin-a', originNode: 'a.example',
       authorId: 'u1', authorNode: 'a.example', content: 'edited by its owner', createdAt: new Date().toISOString(),
+      editedAt: new Date().toISOString(),
     });
     assert.equal(allowed.applied, true);
     assert.equal(db.getRemotePing('shared-id').content, 'edited by its owner');
