@@ -74,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Override:** `app-builder-lib` and `electron-updater` (through `electron-builder`) pin `~7.7.3`, in their latest releases too. The client's `overrides` raise only that range (`semver@~7.7.3` to `^7.8.6`), the same major. A scoped override was tried first and rejected: it moved copies that ask for 5.x and 6.x to 7.x.
   - **Verified:** both audits clean at moderate (server 461, client 627 dependencies).
 
+### CI
+- **The test job may run 30 minutes** (was 15). The federation labs alone take about 14 minutes on hosted runners since Batch 3B, and the promotion PR's run timed out twice while the push run of the same commit passed in 13.5.
+
 ### Upgrading
 - **This release migrates:**
   - seven tables are added (`federated_ping_tombstones`, `wave_remote_member_removals`, `wave_servers_order`, `federated_membership_state`, `wave_remote_membership_ended`, `remote_invitation_order` and `federated_invitation_marks`);
