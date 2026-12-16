@@ -651,7 +651,7 @@ CREATE TABLE IF NOT EXISTS remote_pings (
     reactions TEXT DEFAULT '{}',
     cached_at TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-, expires_at TEXT, encrypted INTEGER NOT NULL DEFAULT 0, nonce TEXT, key_version INTEGER, format INTEGER NOT NULL DEFAULT 1);
+, expires_at TEXT, encrypted INTEGER NOT NULL DEFAULT 0, nonce TEXT, key_version INTEGER, format INTEGER NOT NULL DEFAULT 1, version INTEGER);
 CREATE INDEX IF NOT EXISTS idx_remote_pings_wave ON remote_pings(wave_id);
 CREATE INDEX IF NOT EXISTS idx_remote_pings_origin ON remote_pings(origin_node, origin_wave_id);
 CREATE INDEX IF NOT EXISTS idx_remote_pings_author ON remote_pings(author_node, author_id);
@@ -1537,7 +1537,7 @@ CREATE TABLE IF NOT EXISTS remote_wave_invitations (
         handle      TEXT NOT NULL,
         invited_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
         created_at  TEXT NOT NULL,
-        expires_at  TEXT NOT NULL,
+        expires_at  TEXT NOT NULL, seq INTEGER,
         UNIQUE (wave_id, node_name, handle)
       );
 CREATE INDEX IF NOT EXISTS idx_remote_wave_invitations_wave ON remote_wave_invitations(wave_id);
@@ -1552,7 +1552,7 @@ CREATE TABLE IF NOT EXISTS federated_wave_invitations (
         inviter         TEXT NOT NULL,
         member_count    INTEGER NOT NULL DEFAULT 0,
         created_at      TEXT NOT NULL,
-        expires_at      TEXT NOT NULL,
+        expires_at      TEXT NOT NULL, membership_id TEXT, origin_invitation_id TEXT, membership_number INTEGER,
         UNIQUE (invited_user_id, origin_node, origin_wave_id)
       );
 CREATE INDEX IF NOT EXISTS idx_federated_wave_invitations_user ON federated_wave_invitations(invited_user_id);
@@ -1576,7 +1576,7 @@ CREATE TABLE IF NOT EXISTS wave_remote_members (
         remote_user_id TEXT,
         display_name   TEXT,
         avatar         TEXT,
-        joined_at      TEXT NOT NULL,
+        joined_at      TEXT NOT NULL, membership_id TEXT, membership_number INTEGER,
         PRIMARY KEY (wave_id, node_name, handle)
       );
 
@@ -1824,6 +1824,66 @@ CREATE TABLE IF NOT EXISTS federation_inbox_receipts (
         PRIMARY KEY (source_node, envelope_id)
       );
 CREATE INDEX IF NOT EXISTS idx_federation_inbox_receipts_status ON federation_inbox_receipts(status, received_at);
+
+CREATE TABLE IF NOT EXISTS wave_remote_member_removals (
+        wave_id    TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        node_name  TEXT NOT NULL,
+        handle     TEXT NOT NULL,
+        removed_at TEXT NOT NULL, remote_user_id TEXT,
+        PRIMARY KEY (wave_id, node_name, handle)
+      );
+
+CREATE TABLE IF NOT EXISTS wave_servers_order (
+        wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
+        seq     INTEGER NOT NULL
+      );
+
+CREATE TABLE IF NOT EXISTS "federated_ping_tombstones" (
+              wave_id     TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+              ping_id     TEXT NOT NULL,
+              sender_node TEXT NOT NULL,
+              created_at  TEXT NOT NULL,
+              PRIMARY KEY (wave_id, ping_id, sender_node)
+            );
+CREATE INDEX IF NOT EXISTS idx_federated_ping_tombstones_created ON federated_ping_tombstones(created_at);
+
+CREATE TABLE IF NOT EXISTS remote_invitation_order (
+        wave_id TEXT PRIMARY KEY REFERENCES waves(id) ON DELETE CASCADE,
+        seq     INTEGER NOT NULL
+      );
+
+CREATE TABLE IF NOT EXISTS federated_invitation_marks (
+        origin_node    TEXT NOT NULL,
+        origin_wave_id TEXT NOT NULL,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        seq            INTEGER NOT NULL,
+        invitation_id  TEXT NOT NULL,
+        closed         INTEGER NOT NULL DEFAULT 0,
+        updated_at     TEXT NOT NULL,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id)
+      );
+CREATE INDEX IF NOT EXISTS idx_federated_invitation_marks_at ON federated_invitation_marks(updated_at);
+
+CREATE TABLE IF NOT EXISTS federated_membership_state (
+        origin_node      TEXT NOT NULL,
+        origin_wave_id   TEXT NOT NULL,
+        user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        last_number      INTEGER NOT NULL DEFAULT 0,
+        accepted_number  INTEGER NOT NULL DEFAULT 0,
+        left_through     INTEGER NOT NULL DEFAULT 0,
+        removed_through  INTEGER NOT NULL DEFAULT 0,
+        updated_at       TEXT NOT NULL, floor_pending INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (origin_node, origin_wave_id, user_id)
+      );
+
+CREATE TABLE IF NOT EXISTS wave_remote_membership_ended (
+        wave_id       TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        node_name     TEXT NOT NULL,
+        handle        TEXT NOT NULL,
+        ended_through INTEGER NOT NULL,
+        updated_at    TEXT NOT NULL,
+        PRIMARY KEY (wave_id, node_name, handle)
+      );
 
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN

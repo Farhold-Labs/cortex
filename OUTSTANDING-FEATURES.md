@@ -233,6 +233,8 @@ Enhanced search with advanced filters and boolean operators.
 - Appeal System: Users can appeal moderation decisions
 
 ### Federation Enhancements
+- **Sweep inbox receipts.** `cleanupOldInboxLog` exists but is never called, so `federation_inbox_receipts` grows without limit (noticed in Batch 3B; planned for a later release, owner decision 2026-12-16).
+- **Shorten the wait for a ping that never arrives.** An edit for a ping a copy will never get (its relay dropped by the per-wave relay budget) is retried for the whole 7-day window before it is listed for administrators as expired (noticed in Batch 3B; planned for a later release).
 - Server Discovery: Automatic discovery of federation partners
 - Public Directory: Opt-in public server listing
 - Relay Servers: Message delivery through intermediaries
