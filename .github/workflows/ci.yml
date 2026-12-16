@@ -30,7 +30,7 @@ jobs:
   test:
     name: Tests and schema
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30  # the federation labs alone take about 14 minutes on hosted runners (v2.184.0)
     steps:
       - uses: actions/checkout@v4
 

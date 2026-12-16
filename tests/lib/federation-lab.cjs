@@ -88,6 +88,9 @@ function isolate(file) {
       file,
     ];
     const child = spawn(bwrap, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    // Timed out or cancelled out here: stop the run inside too. Without this
+    // a hung run inside outlived its 30 minutes by hours.
+    t.signal?.addEventListener('abort', () => child.kill('SIGKILL'), { once: true });
     let out = '';
     child.stdout.on('data', b => { out += b; });
     child.stderr.on('data', b => { out += b; });
@@ -165,6 +168,16 @@ const HOOKS = `
       return orig(...a);
     };
   }
+  // Diagnostics only: why a request to another server failed at the
+  // connection ("fetch failed" says nothing more).
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (...a) => {
+    try { return await realFetch(...a); } catch (e) {
+      const c = e && e.cause;
+      console.error('lab fetch error: ' + (() => { try { return new URL(String(a[0])).pathname; } catch { return String(a[0]); } })() + ': ' + (e && e.name) + ' ' + (c ? (c.code || '') + ' ' + (c.message || '') : (e && e.message)));
+      throw e;
+    }
+  };
 })();
 `;
 
@@ -178,12 +191,19 @@ const HOOKS = `
  *   ambiguous  deliver, let the ally apply it, then drop the answer
  *   hang       accept the request and never answer or deliver it
  *   slow:N     deliver after N ms
+ *   late:N     deliver, let the ally apply it, and hold its answer N ms
  *   not-ack    answer 200 with a page that is not the inbox's (a proxy in the way), delivering nothing
  *   stall      answer 200 headers and part of a body, then nothing more, delivering nothing
  */
 async function makeLink(from, to) {
   const link = { from, to, mode: 'pass', targetPort: null, log: [] };
   link.srv = http.createServer((req, res) => {
+    // One request per connection. With keep-alive, a sender reused a socket
+    // the link had just closed (keepAliveTimeout below) and its next request
+    // failed at the connection: "read ECONNRESET", a 502 NODE_UNREACHABLE from
+    // a call made at once (seen in setup steps of S6 and a review test, with
+    // the lab fetch error log). That is the lab's doing, not the server's.
+    res.shouldKeepAlive = false;
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
@@ -224,8 +244,11 @@ async function makeLink(from, to) {
         up.on('end', () => {
           entry.status = up.statusCode;
           if (mode === 'ambiguous') { entry.status = `lost(${up.statusCode})`; return req.socket.destroy(); }
-          res.writeHead(up.statusCode, up.headers);
-          res.end(Buffer.concat(out));
+          const { connection: _c, 'keep-alive': _k, ...headers } = up.headers;
+          const answer = () => { res.writeHead(up.statusCode, headers); res.end(Buffer.concat(out)); };
+          const late = /^late:(\d+)$/.exec(mode);
+          if (late) { entry.answeredAt = null; return setTimeout(() => { entry.answeredAt = Date.now(); answer(); }, Number(late[1])); }
+          answer();
         });
       });
       fwd.on('error', () => { entry.status = 'upstream-error'; req.socket.destroy(); });
@@ -246,14 +269,27 @@ async function makeLink(from, to) {
  * users: { a: ['alice'], b: ['bob'] } (the first user on each server is its admin).
  * patches: { a: [[from, to], ...] } applied to that server's copy, by exact text.
  * extra: { a: 'code' } appended to that server's copy (counterfactuals).
+ * filePatches: { a: { 'database-sqlite.js': [[from, to], ...] } } for other files of that copy.
  */
-async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extra = {}, env = {} } = {}) {
+async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extra = {}, env = {}, filePatches = {} } = {}) {
   assert.ok(networkIsolated(), 'refusing to start servers outside an isolated network namespace');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-fedlab-'));
   const lab = { temp, nodes: {}, links: {}, clockOffsetMs: 0, serverDir: SERVER_DIR };
   const keys = Object.fromEntries(nodes.map(n => [n, rsa()]));
 
   for (const a of nodes) for (const b of nodes) if (a !== b) lab.links[`${a}->${b}`] = await makeLink(a, b);
+  // The links listen from here on. If setting up fails before the teardown
+  // below is registered (a patch that doesn't match, a node that won't
+  // build), they must still close: an open listener kept the run alive
+  // until the outer timeout, and then the inner run outlived it.
+  let linksClosed = false;
+  let tornDownLater = false;
+  const closeLinks = () => {
+    if (linksClosed) return;
+    linksClosed = true;
+    for (const l of Object.values(lab.links)) { l.srv.closeAllConnections?.(); l.srv.close(); }
+  };
+  t.after(() => { if (!tornDownLater) closeLinks(); });
 
   for (const name of nodes) {
     const dir = path.join(temp, name);
@@ -275,6 +311,16 @@ async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extr
       src = src.replace(from, to);
     }
     fs.writeFileSync(path.join(dir, 'server.js'), src + HOOKS + (extra[name] || ''));
+    for (const [file, list] of Object.entries(filePatches[name] || {})) {
+      assert.ok(/^[\w.-]+\.js$/.test(file) && file !== 'server.js', `filePatches: ${file}`);
+      let text = fs.readFileSync(path.join(dir, file), 'utf8');
+      for (const [from, to] of list) {
+        const n = text.split(from).length - 1;
+        if (n !== 1) throw new Error(`patch for ${name}/${file} found ${n} times: ${from.slice(0, 100)}`);
+        text = text.replace(from, to);
+      }
+      fs.writeFileSync(path.join(dir, file), text);
+    }
 
     const dbPath = path.join(dir, 'data/farhold.db');
     const { DatabaseSQLite } = await import(path.join(dir, 'database-sqlite.js'));
@@ -439,15 +485,19 @@ async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extr
   lab.sleep = sleep;
   lab.output = (name) => lab.nodes[name].output;
 
+  tornDownLater = true;
   t.after(async () => {
     for (const name of Object.keys(lab.nodes)) { try { await lab.kill(name); } catch { /* already gone */ } }
+    // Close the links first: an open listener keeps the run alive until its
+    // 30-minute timeout, so nothing below may stop them closing.
+    closeLinks();
     if (process.env.CORTEX_LAB_LOGDIR) {
       const tag = t.name.replace(/[^a-z0-9]+/gi, '-').slice(0, 80);
-      for (const [name, node] of Object.entries(lab.nodes)) fs.writeFileSync(path.join(process.env.CORTEX_LAB_LOGDIR, `${tag}.${name}.log`), node.allOutput);
+      // A node that never started has no output (allOutput is undefined).
+      for (const [name, node] of Object.entries(lab.nodes)) fs.writeFileSync(path.join(process.env.CORTEX_LAB_LOGDIR, `${tag}.${name}.log`), node.allOutput || '');
       const links = Object.fromEntries(Object.entries(lab.links).map(([k, l]) => [k, l.log]));
       fs.writeFileSync(path.join(process.env.CORTEX_LAB_LOGDIR, `${tag}.links.json`), JSON.stringify(links, null, 1));
     }
-    for (const l of Object.values(lab.links)) { l.srv.closeAllConnections?.(); l.srv.close(); }
     if (!process.env.CORTEX_LAB_KEEP) fs.rmSync(temp, { recursive: true, force: true });
   });
 
