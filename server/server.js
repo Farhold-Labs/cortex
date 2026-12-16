@@ -20367,7 +20367,10 @@ async function answerRemoteWaveInvitation(originNode, originWaveId, handle, acce
  *   holds that number (a lost answer, which asking again completes): the
  *   end of the attempt, and the sweep, come back to it.
  * - Otherwise they left that membership: leave again, above it.
- * Runs inside a transaction with the leave's outbox row.
+ * Runs inside a transaction with the leave's outbox row. Review 3B round 14:
+ * the floor is cleared only with that row written. While the wave's server
+ * can't be written to (blocked, unpaired, federation off) it stays, and the
+ * sweep sends the leave once it can.
  */
 function settleMembershipFloor(originNode, originWaveId, userId) {
   const state = db.federatedMembershipState(originNode, originWaveId, userId);
@@ -20382,9 +20385,12 @@ function settleMembershipFloor(originNode, originWaveId, userId) {
       || db.hasFederatedInvitationMembership(originNode, originWaveId, userId, floor)) return 'waiting';
   const me = db.findUserById(userId);
   if (!me?.handle) return 'waiting';
+  if (!FEDERATION_ENABLED || !federationMayQueue(db.getFederationNodeByName(originNode))) return 'waiting';
   const through = db.federatedMembershipsThrough(originNode, originWaveId, userId);
   db.raiseFederatedMembershipState(originNode, originWaveId, userId, 'removed_through', through);
-  tellOriginMemberLeft({ originNode, originWaveId }, me.handle, copy ? participation.getWaveParticipants(copy.id).length : 0, through);
+  if (!tellOriginMemberLeft({ originNode, originWaveId }, me.handle, copy ? participation.getWaveParticipants(copy.id).length : 0, through)) {
+    throw new Error('its leave could not be queued; the floor is kept');
+  }
   db.clearFederatedMembershipFloor(originNode, originWaveId, userId, floor);
   return 'left';
 }
@@ -20407,14 +20413,15 @@ function settleMembershipFloors() {
  * Someone here left this server's copy of a wave on another server
  * (v2.138.0): tell the wave's server, so it stops listing them and, once
  * nobody here is left, stops sending the wave here. Queued if unreachable.
+ * Returns whether it was queued.
  */
 function tellOriginMemberLeft(copy, handle, remaining, membershipsThrough = null) {
-  if (!FEDERATION_ENABLED || !copy?.originNode || !handle) return;
+  if (!FEDERATION_ENABLED || !copy?.originNode || !handle) return false;
   const node = db.getFederationNodeByName(copy.originNode);
-  if (!federationMayQueue(node)) return;
+  if (!federationMayQueue(node)) return false;
   const envelope = createFederationEnvelope(`wave-member-left-${uuidv4()}`, 'wave_member_left',
     { originWaveId: copy.originWaveId, handle, remaining, ...(isMembershipNumber(membershipsThrough) ? { membershipsThrough } : {}) });
-  sendFederation(node.nodeName, 'wave_member_left', envelope);
+  return !!sendFederation(node.nodeName, 'wave_member_left', envelope).id;
 }
 
 /**
@@ -35754,10 +35761,12 @@ server.listen(PORT, BIND_HOST, () => {
   // Review 3B round 13: membership floors put off (by an attempt a restart
   // ended, or an invitation since gone), 5 minutes after start and then
   // every 10 minutes. An attempt that ends settles its own at once.
+  // MEMBERSHIP_FLOOR_SWEEP_MS sets both (tests).
   if (FEDERATION_ENABLED) {
     const runFloors = () => { try { settleMembershipFloors(); } catch (err) { console.warn('[federation] membership floors:', err.message); } };
-    setTimeout(runFloors, 5 * 60_000).unref?.();
-    setInterval(runFloors, 10 * 60_000).unref?.();
+    const sweepMs = parseInt(process.env.MEMBERSHIP_FLOOR_SWEEP_MS, 10) || 0;
+    setTimeout(runFloors, sweepMs || 5 * 60_000).unref?.();
+    setInterval(runFloors, sweepMs || 10 * 60_000).unref?.();
   }
 
   // v2.155.2: older copies' history, shortly after start and then every 6 hours

@@ -18606,11 +18606,17 @@ export class DatabaseSQLite {
     return now?.membership_id ? { id: now.membership_id, number: now.membership_number } : null;
   }
 
-  /** Review 3B round 12: an invitation here holds this membership number (its acceptance may be asked again). */
+  /**
+   * Review 3B round 12: an invitation here holds this membership number (its
+   * acceptance may be asked again). Review 3B round 14: only one still open.
+   * Expired rows are deleted only by other invitation operations, so one
+   * left behind would otherwise put a floor off for good.
+   */
   hasFederatedInvitationMembership(originNode, originWaveId, userId, membershipNumber) {
     return !!this.db.prepare(`SELECT 1 FROM federated_wave_invitations WHERE origin_node = ? AND origin_wave_id = ?
-                                AND invited_user_id = ? AND membership_number = ?`)
-      .get(originNode, originWaveId, userId, membershipNumber);
+                                AND invited_user_id = ? AND membership_number = ?
+                                AND expires_at > ?`)
+      .get(originNode, originWaveId, userId, membershipNumber, new Date().toISOString());
   }
 
   /**

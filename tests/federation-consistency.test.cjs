@@ -1468,4 +1468,87 @@ if (lab.isolate(__filename)) {
     assert.equal(x.listed.membership_number, null, JSON.stringify(x));
     assert.equal(x.listed.membership_id, null);
   });
+
+  // Review 3B round 14. After a restore b is behind and bob's leave falls
+  // short; a answers with its number, the floor. An invitation on b holding
+  // that number puts the leave off (a lost answer, which accepting again
+  // completes). Two ways that held the floor for good, or dropped it:
+  // - 'expired': the invitation has expired, but its row is still there
+  //   (only other invitation operations delete expired rows);
+  // - 'blocked': the invitation goes while b can't write to a (blocked), and
+  //   a is allowed again later.
+  // b sweeps every 1.5 s here.
+  const LIVE_INVITATION = '                                AND expires_at > ?`)';
+  const QUEUE_FIRST = "  if (!FEDERATION_ENABLED || !federationMayQueue(db.getFederationNodeByName(originNode))) return 'waiting';\n";
+  const KEEP_UNQUEUED = "    throw new Error('its leave could not be queued; the floor is kept');\n";
+  async function heldFloor(t, how, opts = {}) {
+    const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] },
+      env: { MEMBERSHIP_FLOOR_SWEEP_MS: '1500' }, ...opts });
+    const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
+    const member = () => L.sql('a', 'SELECT membership_number FROM wave_remote_members WHERE wave_id = ? AND handle = ?', w.id, 'bob')[0] || null;
+    const leaves = () => L.link('b', 'a').inbox('wave_member_left').filter(e => e.status === 200).length;
+    const floors = () => L.link('a', 'b').inbox('wave_membership_floor').filter(e => e.status === 200).length;
+    const pending = () => L.sql('b', "SELECT floor_pending FROM federated_membership_state WHERE origin_wave_id = ? AND user_id = 'u-bob-b'", w.id)[0]?.floor_pending;
+    const ahead = member().membership_number + 10 * 24 * 60 * MIN;
+    L.sql('a', 'UPDATE wave_remote_members SET membership_number = ? WHERE wave_id = ? AND handle = ?', ahead, w.id, 'bob');
+    L.sql('a', 'UPDATE waves SET encrypted = 1 WHERE id = ?', w.id);
+    const now = Date.now();
+    L.sql('b', `INSERT INTO federated_wave_invitations (id, invited_user_id, origin_node, origin_wave_id, wave_title, inviter, member_count,
+                  created_at, expires_at, membership_id, membership_number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      'finv-lab-r14', 'u-bob-b', 'a.example', w.id, 'Shared', JSON.stringify({ handle: 'alice' }), 2,
+      new Date(now - 8 * 24 * 60 * MIN).toISOString(),
+      new Date(how === 'expired' ? now - MIN : now + 7 * 24 * 60 * MIN).toISOString(), 'm-lab-r14', ahead);
+    const left = await L.api('b', 'DELETE', `/api/waves/${w.copies.b}/participants/u-bob-b`, { as: 'bob' });
+    assert.equal(left.status, 200, JSON.stringify(left.body));
+    await L.waitFor(() => leaves() >= 1 && floors() >= 1, 'his leave taken, and the floor back');
+    const out = { ahead };
+    if (how === 'blocked') {
+      out.putOff = pending() === ahead && leaves() === 1;
+      L.sql('b', "UPDATE federation_nodes SET status = 'blocked' WHERE node_name = 'a.example'");
+      L.sql('b', "DELETE FROM federated_wave_invitations WHERE id = 'finv-lab-r14'");
+      await L.sleep(5000);   // three sweeps
+      out.pendingWhileBlocked = pending();
+      out.leavesWhileBlocked = leaves();
+      L.sql('b', "UPDATE federation_nodes SET status = 'active' WHERE node_name = 'a.example'");
+    }
+    if (opts.expectAgain) await L.waitFor(() => leaves() >= 2, 'his leave sent again');
+    else await L.sleep(5000);
+    await tick(L);
+    return { ...out, leaves: leaves(), pending: pending(), listed: member()?.membership_number || null,
+      rekey: !!L.sql('a', 'SELECT rekey_needed_at FROM wave_key_metadata WHERE wave_id = ?', w.id)[0]?.rekey_needed_at,
+      bobInCopy: await inBobsWaves(L, w.copies.b) };
+  }
+  test('[3B review r14] an expired invitation holding the number does not put the leave off, and the key is renewed', { timeout: 240000 }, async (t) => {
+    const x = await heldFloor(t, 'expired', { expectAgain: true });
+    assert.equal(x.leaves, 2, JSON.stringify(x));
+    assert.equal(x.pending, 0, 'the floor is still pending on b');
+    assert.equal(x.bobInCopy, false);
+    assert.equal(x.listed, null, 'a still lists bob');
+    assert.equal(x.rekey, true, 'the wave\'s key was not marked for renewal');
+  });
+  cf('[3B review r14] counterfactual: an expired invitation counted as open puts the leave off on every sweep, and a keeps listing him', { timeout: 240000 }, async (t) => {
+    const x = await heldFloor(t, 'expired', { filePatches: { b: { 'database-sqlite.js': [[LIVE_INVITATION, '                                AND ? IS NOT NULL`)']] } } });
+    assert.equal(x.leaves, 1, JSON.stringify(x));
+    assert.equal(x.pending, x.ahead, 'the floor was settled');
+    assert.equal(x.listed, x.ahead, 'a took a leave');
+    assert.equal(x.rekey, false);
+  });
+  test('[3B review r14] a floor that comes due while a is blocked is kept, and the leave goes once a is allowed again', { timeout: 240000 }, async (t) => {
+    const x = await heldFloor(t, 'blocked', { expectAgain: true });
+    assert.equal(x.putOff, true, JSON.stringify(x));
+    assert.equal(x.pendingWhileBlocked, x.ahead, 'the floor was dropped while a was blocked');
+    assert.equal(x.leavesWhileBlocked, 1, JSON.stringify(x));
+    assert.equal(x.leaves, 2, JSON.stringify(x));
+    assert.equal(x.pending, 0, 'the floor is still pending on b');
+    assert.equal(x.listed, null, 'a still lists bob');
+    assert.equal(x.rekey, true, 'the wave\'s key was not marked for renewal');
+  });
+  cf('[3B review r14] counterfactual: a floor cleared without its leave queued is lost, and a keeps listing him', { timeout: 240000 }, async (t) => {
+    const x = await heldFloor(t, 'blocked', { patches: { b: [[QUEUE_FIRST, ''], [KEEP_UNQUEUED, '']] } });
+    assert.equal(x.putOff, true, JSON.stringify(x));
+    assert.equal(x.pendingWhileBlocked, 0, JSON.stringify(x));
+    assert.equal(x.leaves, 1, JSON.stringify(x));
+    assert.equal(x.listed, x.ahead, 'a took a leave');
+    assert.equal(x.rekey, false);
+  });
 }
