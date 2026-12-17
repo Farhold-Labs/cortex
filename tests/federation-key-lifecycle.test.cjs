@@ -349,10 +349,12 @@ async function f3(h) {
   const { inbox, raw, takeCopy } = h;
   const copyId = await takeCopy('their-f3', { keyVersion: 2 });
   const r = {};
-  const relay = (round) => inbox('peer.example', 'wave_key_request_relay', {
-    originWaveId: 'their-f3', requestId: 'R1', round, user: { id: 'u-yan', handle: 'yan', nodeName: 'far.example' }, versions: [1, 2],
+  // A round is when the wave's server (re)opened the request
+  const rounds = { 1: iso(2 * HOUR), 2: iso(HOUR) };
+  const relay = (n) => inbox('peer.example', 'wave_key_request_relay', {
+    originWaveId: 'their-f3', requestId: 'R1', round: rounds[n], user: { id: 'u-yan', handle: 'yan', nodeName: 'far.example' }, versions: [1, 2],
   });
-  const settled = (round) => inbox('peer.example', 'wave_key_request_settled', { originWaveId: 'their-f3', requestId: 'R1', round });
+  const settled = (n) => inbox('peer.example', 'wave_key_request_settled', { originWaveId: 'their-f3', requestId: 'R1', round: rounds[n] });
   const state = () => raw("SELECT status FROM remote_wave_key_requests WHERE wave_id = ? AND origin_request_id = 'R1'", copyId)[0]?.status;
   await relay(1);
   r.first = state();
@@ -514,4 +516,90 @@ test('[3C H1] a wrapped key row is never overwritten', { timeout: 60000 }, async
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------- the wave's server sends rounds
+
+async function rounds(h) {
+  const { api, raw, settle, peer, tokens, makeWave, rotate, zedAccepts } = h;
+  const waveId = await makeWave({ local: ['bob', 'carol'], remote: ['@zed@peer.example'] });
+  await settle();
+  await zedAccepts(waveId);
+  // carol is left out of a renewal; she is asked for, and the request is passed on with its round
+  peer.got.length = 0;
+  await rotate(waveId, { version: 2, local: ['bob'], remote: [['peer.example', 'u-zed']] });
+  await settle();
+  const relayed = peer.of('wave_key_request_relay').find(p => p.user?.id === 'u-carol');
+  const opened = raw("SELECT id, created_at AS t FROM wave_key_requests WHERE wave_id = ? AND requester_id = 'u-carol'", waveId)[0];
+  // bob grants it; the settlement carries the same round
+  peer.got.length = 0;
+  await api('POST', `/api/waves/${waveId}/key-grant`, { token: tokens.bob, body: { requestId: opened.id, senderPublicKey: h.enc.bob.publicKey,
+    keys: [{ keyVersion: 2, encryptedWaveKey: wrapped(), format: 2 }] } });
+  await settle();
+  const settledMsg = peer.of('wave_key_request_settled').find(p => p.requestId === opened.id);
+  return { relayed: relayed && { id: relayed.requestId === opened.id, round: relayed.round === opened.t, versions: relayed.versions },
+    settled: settledMsg && { round: settledMsg.round === opened.t } };
+}
+
+test('[3C F3] the wave\'s server numbers each opening of a key request it passes on, and its settlement', { timeout: 180000 }, async () => {
+  const r = await withHost({}, rounds);
+  assert.deepEqual(r.relayed, { id: true, round: true, versions: [2] });
+  assert.deepEqual(r.settled, { round: true });
+});
+
+// ---------------------------------------------------------------- counterfactuals
+
+const CF_LOCAL_STALE = '  if (version < db.getWaveKeyVersion(waveId)) return keyRenewed();\n';
+const CF_REMOTE_STALE = 'function staleSealRefusal(localWaveId, p, at) {\n';
+const CF_PARTIAL = "    if (!seen.has(req.user.userId) || [...seen].some(uid => !expected.has(uid))) {\n";
+const CF_NOT_YET = "        if (!db.isWaveEncrypted(copy.id)) throw new FederationNotYet('the copy is not encrypted yet');\n";
+const CF_STEP_UP_PUT = "app.put('/api/admin/federation/nodes/:id', authenticateToken, requireStepUp, (req, res) => {";
+const CF_STEP_UP_DELETE = "app.delete('/api/admin/federation/nodes/:id', authenticateToken, requireStepUp, (req, res) => {";
+const CF_ROUND_UPSERT = '      if (originRound && existing.origin_round && existing.origin_request_id === originRequestId && originRound <= existing.origin_round) return null;\n';
+const CF_ROUND_SETTLE = '         AND (? IS NULL OR origin_round IS NULL OR origin_round <= ?)`)\n';
+
+test('counterfactual [3C F1]: without the version check here, a send and an edit sealed with the old version are taken', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [[CF_LOCAL_STALE, '']] }, f1Local);
+  assert.equal(r.staleSend.status, 201);
+  assert.equal(r.staleEdit.status, 200);
+});
+
+test('counterfactual [3C F1]: without the check on pings from other servers, an old-version ping made after the renewal is taken', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [[CF_REMOTE_STALE, CF_REMOTE_STALE + '  return null;\n']] }, f1Remote);
+  assert.deepEqual(r.after, { held: 1, rejected: false });
+  assert.equal(r.staleEdit.rejected, false);
+});
+
+test('counterfactual [3C F2]: requiring every member, one left out blocks the renewal', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [[CF_PARTIAL, "    if (seen.size !== expected.size || [...seen].some(uid => !expected.has(uid))) {\n"]] }, f2);
+  assert.equal(r.partial.status, 409);
+  assert.deepEqual(r.carol.keys, [1]);
+});
+
+test('counterfactual [3C F3]: without rounds, a late settle closes the current round and a late relay opens it again', { timeout: 180000 }, async () => {
+  const r = await withHost({ dbPatches: [[CF_ROUND_UPSERT, ''], [CF_ROUND_SETTLE, '         AND (? IS NULL OR 1 OR ?)`)\n']] }, f3);
+  assert.equal(r.lateSettle, 'granted');
+  assert.equal(r.lateRelay, 'pending');
+});
+
+test('counterfactual [3C F4]: dropping a renewal that comes before the copy is encrypted leaves the copy on the old version', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [[CF_NOT_YET, '        if (!db.isWaveEncrypted(copy.id)) break;\n']] }, async (h) => {
+    // As f4, but without the sender's retry (it was told "done")
+    const { inbox, peer, takeCopy, keyRows, version } = h;
+    const copyId = await takeCopy('their-cf4', { encrypted: false });
+    const early = await inbox('peer.example', 'wave_key_rotated', { originWaveId: 'their-cf4', keyVersion: 2, keys: [{ userId: 'u-bob', encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+    await inbox('peer.example', 'wave_encrypted', { originWaveId: 'their-cf4', keyVersion: 1, servers: ['peer.example', 'host.example'] });
+    return { early: early.status, version: version(copyId), keys: keyRows(copyId, 'u-bob') };
+  });
+  assert.deepEqual(r, { early: 200, version: 1, keys: [] });
+});
+
+test('counterfactual [3C F5]: without step-up, a trust change goes through on a session alone', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [[CF_STEP_UP_PUT, CF_STEP_UP_PUT.replace(' requireStepUp,', '')], [CF_STEP_UP_DELETE, CF_STEP_UP_DELETE.replace(' requireStepUp,', '')]] }, async (h) => {
+    const node = (name) => h.raw('SELECT id, status FROM federation_nodes WHERE node_name = ?', name)[0];
+    const s = await h.api('PUT', `/api/admin/federation/nodes/${node('far.example').id}`, { token: h.tokens.admin, body: { status: 'suspended' } });
+    const d = await h.api('DELETE', `/api/admin/federation/nodes/${node('gone.example').id}`, { token: h.tokens.admin });
+    return { suspend: s.status, unpair: d.status, far: node('far.example')?.status, gone: !!node('gone.example') };
+  });
+  assert.deepEqual(r, { suspend: 200, unpair: 200, far: 'suspended', gone: false });
 });

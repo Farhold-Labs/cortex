@@ -5,6 +5,27 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **[SECURITY] The encryption lifecycle across servers (Batch 3C).** The guarantees were written first (renewals, removals, late messages, trust changes). Each gap below was reproduced against v2.184.0 (`tests/federation-key-lifecycle.test.cjs`), and each fix has a counterfactual that strips it from a copy of the server and shows the defect return.
+  - **Nothing new is sealed with a key older than the wave's current one.**
+    - **Before:** after a renewal that removed someone, the server still took a ping, edit, character sheet or table document sealed with the previous version, which the removed person holds. That happened whenever a device missed the renewal notice (asleep, offline) or was left out of the renewal, and indefinitely on a server the renewal never reached.
+    - **Now, here:** a send or edit sealed with an older version is refused, 409 `KEY_RENEWED`. The app drops its cached keys and the next try uses the new one. A device left out of the renewal asks for the new key and doesn't seal with the old one meanwhile. The GM key follows the same rule.
+    - **From another server:** a new ping or edit sealed with an older version is taken only if it was made before the next version existed here (plus five minutes for clocks): one sealed just before the renewal reached its server. One made later is refused and recorded. When each version was made is kept in `wave_key_versions` (new). History is not checked: older pings are sealed with older versions.
+  - **One member can no longer stop a renewal.**
+    - **Before:** a renewal had to include every member with keys, but a device wraps only for keys it can check (none for keys not signed by their identity, decided 2026-11-24). One such member made every renewal fail, so whoever it was meant to remove kept the current key.
+    - **Now:** a renewal must include the person making it, may leave members out, and never includes anyone who isn't in the wave. Each member left out is asked for at once, and gets the key from a device that can check their keys, as a newcomer does.
+  - **A renewal or grant that reaches a copy before the copy knows the wave is encrypted waits** (409 `NOT_YET`, retried). Before, it was dropped and the copy stayed on the older version.
+  - **Late messages about a relayed key request** (`wave_key_request_relay`, `wave_key_request_settled`) carry `round`, when the wave's server opened that request. A copy ignores one about an earlier opening, so a late "settled" no longer closes the current request there, and a late relay no longer opens a settled one again (`remote_wave_key_requests.origin_round`, new).
+  - **Suspending, blocking, restoring, readdressing and unpairing an ally need step-up** (a re-entered password), as replacing the server's key does (owner decision, 2026-12-09). The admin panel asks for it.
+  - **A wrapped key is never overwritten** by the general key-writing path. Every caller already checked first; now a new caller that forgets can't replace someone's key.
+  - **Held, now tested:** a grant or renewal made before someone's removal and delivered after it gives them nothing, here or on a copy.
+
+### Upgrading
+- **This release migrates:** one table and one column are added at boot, both additive. **Back up the database first.**
+- **Every server should upgrade.** An older server ignores `round`, and sends pings from a device that missed a renewal; this release refuses those once they are more than five minutes late.
+
 ## [2.184.0] - 2026-12-16
 
 ### Security

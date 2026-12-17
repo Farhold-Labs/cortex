@@ -154,7 +154,7 @@ const FederationAdminPanel = ({ fetchAPI, showToast, isMobile, refreshTrigger = 
   const handleDeleteNode = async (nodeId) => {
     if (!confirm(CONFIRM_DIALOG.removeFederationNode)) return;
     try {
-      await fetchAPI(`/admin/federation/nodes/${nodeId}`, { method: 'DELETE' });
+      await fetchAPI(`/admin/federation/nodes/${nodeId}`, { method: 'DELETE', stepUpReason: FEDERATION.trustStepUpReason });
       showToast(FEDERATION.portRemoved, 'success');
       loadFederationData();
     } catch (err) {
@@ -166,7 +166,8 @@ const FederationAdminPanel = ({ fetchAPI, showToast, isMobile, refreshTrigger = 
     try {
       await fetchAPI(`/admin/federation/nodes/${nodeId}`, {
         method: 'PUT',
-        body: { status: newStatus }
+        body: { status: newStatus },
+        stepUpReason: FEDERATION.trustStepUpReason, // Batch 3C
       });
       showToast(`Port ${newStatus}`, 'success');
       loadFederationData();

@@ -700,8 +700,8 @@ async function adminSuspends(t, strip, how) {
   const localSock = await s.connect(local.token);
   assert.equal(guestSock.admitted && localSock.admitted, true);
   const res = how === 'delete'
-    ? await s.api('DELETE', '/api/admin/federation/nodes/fed-1', { token: admin.token })
-    : await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'suspended' } });
+    ? await s.api('DELETE', '/api/admin/federation/nodes/fed-1', { token: admin.token, stepUp: await s.stepUp(admin.token) })
+    : await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, stepUp: await s.stepUp(admin.token), body: { status: 'suspended' } });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   const closed = await s.waitFor(() => guestSock.state.closed, 2500);
   return { s, guest, local, guestSock, localSock, closed };
@@ -724,7 +724,7 @@ for (const how of ['suspend', 'delete']) {
 test('SEC-004: after an admin restores a node, its people sign in again and are admitted', T, async (t) => {
   const { s, guest } = await adminSuspends(t, [], 'suspend');
   const admin = await s.login('admin');
-  assert.equal((await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'active' } })).status, 200);
+  assert.equal((await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, stepUp: await s.stepUp(admin.token), body: { status: 'active' } })).status, 200);
   assert.equal((await s.api('GET', '/api/waves', { token: guest.token })).status, 401, 'the old login stays ended');
   const again = await s.login('guest');
   assert.equal((await s.connect(again.token)).admitted, true);
@@ -1504,8 +1504,8 @@ async function suspendWithFault(t, strip, how = 'suspend') {
   const sock = await s.connect(guest.token);
   s.fault('revokeCrossPortLoginsForNode');
   const res = how === 'delete'
-    ? await s.api('DELETE', '/api/admin/federation/nodes/fed-1', { token: admin.token })
-    : await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'suspended' } });
+    ? await s.api('DELETE', '/api/admin/federation/nodes/fed-1', { token: admin.token, stepUp: await s.stepUp(admin.token) })
+    : await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, stepUp: await s.stepUp(admin.token), body: { status: 'suspended' } });
   return { s, admin, guest, sock, res };
 }
 
@@ -1520,8 +1520,8 @@ for (const how of ['suspend', 'delete']) {
     assert.equal(sock.state.closed, false);
     s.fault('revokeCrossPortLoginsForNode', false);
     const again = how === 'delete'
-      ? await s.api('DELETE', '/api/admin/federation/nodes/fed-1', { token: admin.token })
-      : await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'suspended' } });
+      ? await s.api('DELETE', '/api/admin/federation/nodes/fed-1', { token: admin.token, stepUp: await s.stepUp(admin.token) })
+      : await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, stepUp: await s.stepUp(admin.token), body: { status: 'suspended' } });
     assert.equal(again.status, 200);
     assert.ok(await s.waitFor(() => sock.state.closed, 2500));
     assert.equal((await s.api('GET', '/api/waves', { token: guest.token })).status, 401);
@@ -1549,7 +1549,7 @@ async function failedWithdrawalThenRestore(t, strip) {
   assert.equal((await s.api('GET', '/api/waves', { token: guest.token })).status, 401, 'denied while withdrawn, whatever the teardown did');
   assert.equal((await s.connect(guest.token)).admitted, false, 'and a reconnect is refused');
   s.fault('revokeAllUserSessions', false);
-  const restore = await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'active' } });
+  const restore = await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, stepUp: await s.stepUp(admin.token), body: { status: 'active' } });
   assert.equal(restore.status, 200, JSON.stringify(restore.body));
   return { s, guest };
 }
@@ -1574,7 +1574,7 @@ test('2B: a restoration whose teardown fails leaves the node withdrawn', T, asyn
   const guest = await s.login('guest');
   s.side("UPDATE federation_nodes SET status = 'suspended' WHERE node_name = 'their.node'");
   s.fault('revokeCrossPortLoginsForNode');
-  const res = await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, body: { status: 'active' } });
+  const res = await s.api('PUT', '/api/admin/federation/nodes/fed-1', { token: admin.token, stepUp: await s.stepUp(admin.token), body: { status: 'active' } });
   assert.equal(res.status, 503);
   const node = await s.api('GET', '/api/admin/federation/nodes/fed-1', { token: admin.token });
   assert.equal(node.body.node.status, 'suspended');

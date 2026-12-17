@@ -21168,7 +21168,9 @@ app.get('/api/admin/federation/nodes/:id', authenticateToken, (req, res) => {
 });
 
 // Update a federation node (admin only)
-app.put('/api/admin/federation/nodes/:id', authenticateToken, (req, res) => {
+// Batch 3C (R1.2, owner decision 2026-12-09): changing an ally's standing or
+// address, and unpairing it, need step-up, as replacing the server's key does.
+app.put('/api/admin/federation/nodes/:id', authenticateToken, requireStepUp, (req, res) => {
   const user = db.findUserById(req.user.userId);
   if (!requireRole(user, ROLES.ADMIN, res)) return;
 
@@ -21217,7 +21219,7 @@ app.put('/api/admin/federation/nodes/:id', authenticateToken, (req, res) => {
 });
 
 // Delete a federation node (admin only)
-app.delete('/api/admin/federation/nodes/:id', authenticateToken, (req, res) => {
+app.delete('/api/admin/federation/nodes/:id', authenticateToken, requireStepUp, (req, res) => {
   const user = db.findUserById(req.user.userId);
   if (!requireRole(user, ROLES.ADMIN, res)) return;
 
@@ -22628,6 +22630,13 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         }
 
         const priorPing = db.getRemotePing(fedPing.id);
+        // Batch 3C (K2): a new ping sealed with an older key after a renewal.
+        const staleNew = !priorPing && staleSealRefusal(localWave.id, { ...fedPing, ...encryptionFields(fedPing) }, fedPing.createdAt);
+        if (staleNew) {
+          console.warn(`[federation] ${sourceNode.nodeName} sent ping ${fedPing.id} into wave ${localWave.id} ${staleNew} — refused`);
+          reject(staleNew);
+          break;
+        }
         const cachedPing = db.cacheRemotePing({
           id: fedPing.id,
           waveId: localWave.id,
@@ -22759,6 +22768,13 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           reject('plain text into an encrypted wave');
           break;
         }
+        // Batch 3C (K2): an edit sealed with an older key after a renewal.
+        const staleEdit = staleSealRefusal(editLocalWave.id, { ...editEncryption }, editedAt);
+        if (staleEdit) {
+          console.warn(`[federation] ${sourceNode.nodeName} sent an edit of ${editPingId} ${staleEdit} — refused`);
+          reject(staleEdit);
+          break;
+        }
         // Update via cacheRemotePing (upsert). It applies newer text only
         // (Batch 3B): an older edit arriving late changes nothing.
         const edited = db.cacheRemotePing({
@@ -22851,7 +22867,10 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         const versions = (Array.isArray(rVersions) ? rVersions : []).filter(v => Number.isInteger(v) && v >= 1 && v <= current).slice(0, 1000);
         if (!versions.length) break;
         const handle = typeof rUser.handle === 'string' ? rUser.handle.slice(0, 100) : null;
-        const requestId = db.upsertRemoteWaveKeyRequest(copy.id, node, uid, handle, versions, rId);
+        // Batch 3C: a late or repeated relay of an earlier opening changes nothing.
+        const rRound = typeof payload.round === 'string' && payload.round.length <= 40 ? payload.round : null;
+        const requestId = db.upsertRemoteWaveKeyRequest(copy.id, node, uid, handle, versions, rId, rRound);
+        if (!requestId) break;
         for (const m of waveMemberIds(copy)) {
           broadcastToUser(m, { type: 'wave_key_request', requestId, waveId: copy.id, remote: { nodeName: node, userId: uid, handle }, versions });
         }
@@ -22861,7 +22880,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
       case 'wave_key_request_settled': {
         // v2.154.0 (copy side): someone gave it; stop offering it here.
         const copy = typeof payload?.originWaveId === 'string' && db.getWaveByOrigin(sourceNode.nodeName, payload.originWaveId);
-        if (copy && typeof payload.requestId === 'string') db.settleRelayedWaveKeyRequests(copy.id, payload.requestId);
+        // Batch 3C: only the opening it settled, or an earlier one.
+        const sRound = typeof payload.round === 'string' && payload.round.length <= 40 ? payload.round : null;
+        if (copy && typeof payload.requestId === 'string') db.settleRelayedWaveKeyRequests(copy.id, payload.requestId, sRound);
         break;
       }
 
@@ -22983,7 +23004,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // in that copy, never over a key someone already has.
         const { originWaveId: kWave, keys: kKeys, senderPublicKey: kSender, sender: kWho } = payload || {};
         const copy = typeof kWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, kWave);
-        if (!copy || !db.isWaveEncrypted(copy.id)) break;
+        if (!copy) break;
+        // Batch 3C: before this copy has heard the wave was encrypted (3A
+        // delivers in any order): not yet, so it is tried again after. Until
+        // 3C it was dropped, and the copy stayed on the older version.
+        if (!db.isWaveEncrypted(copy.id)) throw new FederationNotYet('the copy is not encrypted yet');
         if (!keyStatements.p384Key(kSender)) break;
         const senderNode = typeof kWho?.nodeName === 'string' ? kWho.nodeName.slice(0, 255) : sourceNode.nodeName;
         const sender = { userId: typeof kWho?.userId === 'string' ? kWho.userId.slice(0, 100) : null, node: senderNode };
@@ -28734,6 +28759,11 @@ function encryptedPingRefusal(waveId, body) {
   if (typeof body.content !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(body.content) || body.content.length < 24) return fail('Encrypted content must be ciphertext');
   const version = Number(body.keyVersion);
   if (!Number.isInteger(version) || version < 1 || version > db.getWaveKeyVersion(waveId)) return fail('Unknown key version');
+  // Batch 3C (K2): only with the current version. After a renewal that
+  // removed someone, a device that missed it (or was left out of it) sealed
+  // with the version the removed person still holds. 409: the device fetches
+  // the current key and seals again.
+  if (version < db.getWaveKeyVersion(waveId)) return keyRenewed();
   // v2.149.0: 1, or 2 for a ping bound to its wave and author (signed by
   // them since v2.150.0). Devices write 2 from v2.151.0.
   if (body.format !== undefined && body.format !== 1 && body.format !== 2) return fail('Unknown encryption format');
@@ -28741,6 +28771,41 @@ function encryptedPingRefusal(waveId, body) {
   // the name used is fixed from the first one (sealNodeName).
   if (body.format === 2) db.pinSealNodeName(currentNodeName());
   return null;
+}
+
+/** Batch 3C: sealed with an older version than the wave's current one. */
+function keyRenewed(what = 'messages') {
+  return { status: 409, error: `This ${T_WAVE()}'s key was renewed; ${what} must be sealed with the new one. Try again.`, code: 'KEY_RENEWED' };
+}
+
+/** A refusal object as an answer: its own status, else 400; the status isn't sent. */
+function sendRefusal(res, refusal) {
+  const { status = 400, ...body } = refusal;
+  return res.status(status).json(body);
+}
+
+/**
+ * Batch 3C (K2): a ping or edit from another server, sealed with an older
+ * version than this server's current one, is taken only if it was made
+ * before the next version existed here (plus five minutes for clocks): a ping
+ * sealed just before a renewal reached its server. One made after that comes
+ * from a server left behind, and would be readable by whoever the renewal
+ * removed. The sending server's time is trusted for this: its own people
+ * sealed it, and a server that wanted their text out needs no old key.
+ * History (pulls, backfill, replays of pings held) is not checked: old pings
+ * are sealed with old versions.
+ * @returns {string|null} why it is refused
+ */
+const STALE_SEAL_SKEW_MS = 5 * 60 * 1000;
+function staleSealRefusal(localWaveId, p, at) {
+  if (!db.waveEncryptionState?.(localWaveId) || p?.encrypted !== true) return null;
+  const v = p.keyVersion;
+  if (!Number.isInteger(v) || v >= db.getWaveKeyVersion(localWaveId)) return null;
+  const next = db.keyVersionMadeAt(localWaveId, v + 1);
+  if (next === null) return null;
+  const made = typeof at === 'string' ? Date.parse(at) : NaN;
+  if (Number.isFinite(made) && made <= next + STALE_SEAL_SKEW_MS) return null;
+  return `sealed with key version ${v} after version ${v + 1} was made`;
 }
 
 /** This server's name as it stands: the federation identity's, or the configured one. */
@@ -29206,16 +29271,21 @@ function announceWaveServers(waveId) {
 }
 
 /** Pass a key request (`requestId` as this server knows it) to the wave's other servers. */
+// Batch 3C: each carries the request's `round`, when it was (re)opened here,
+// so a copy can tell a late message about an earlier opening from the
+// current one (one request per person is re-opened under the same id).
 function relayKeyRequest(wave, requestId, user, versions) {
   const list = waveServersList(wave.id);
+  const round = db.waveKeyRequestRound(requestId);
   for (const n of db.getWaveFederationNodes(wave.id)) {
     if (n.nodeName === user.nodeName) continue;
-    sendWaveKeysTo(n.nodeName, 'wave_key_request_relay', { originWaveId: wave.id, requestId, user, versions, ...list });
+    sendWaveKeysTo(n.nodeName, 'wave_key_request_relay', { originWaveId: wave.id, requestId, round, user, versions, ...list });
   }
 }
 
 function announceRequestSettled(waveId, requestId) {
-  for (const n of db.getWaveFederationNodes(waveId)) sendWaveKeysTo(n.nodeName, 'wave_key_request_settled', { originWaveId: waveId, requestId });
+  const round = db.waveKeyRequestRound(requestId);
+  for (const n of db.getWaveFederationNodes(waveId)) sendWaveKeysTo(n.nodeName, 'wave_key_request_settled', { originWaveId: waveId, requestId, round });
 }
 
 /**
@@ -29339,6 +29409,33 @@ app.post('/api/waves/:id/key-grant-remote', authenticateToken, guardAsyncRoute('
   }
 }));
 
+/**
+ * Batch 3C (K3): open a key request for someone in the wave here who lacks
+ * versions (as their own device would), and pass it to the wave's other
+ * servers. Inside the caller's transaction; announceKeyRequest() after it.
+ */
+function askForWaveKey(wave, userId) {
+  const publicKey = db.getUserPublicKey(userId);
+  if (!publicKey) return null;
+  const versions = db.missingWaveKeyVersions(wave.id, userId);
+  if (!versions.length) return null;
+  const handle = db.findUserById(userId)?.handle || null;
+  const requestId = db.upsertWaveKeyRequest(wave.id, userId, publicKey);
+  if (wave.federationState === 'origin' && currentNodeName()) {
+    relayKeyRequest(wave, requestId, { id: userId, handle, nodeName: currentNodeName() }, versions);
+  }
+  return { requestId, requesterId: userId, handle, publicKey, versions };
+}
+
+/** Tell the wave's people here about a key request, so a device holding the keys grants them. */
+function announceKeyRequest(wave, q) {
+  for (const uid of waveMemberIds(wave)) {
+    if (uid === q.requesterId) continue;
+    broadcastToUser(uid, { type: 'wave_key_request', requestId: q.requestId, waveId: wave.id, requesterId: q.requesterId,
+      requesterHandle: q.handle, requesterPublicKey: q.publicKey, versions: q.versions });
+  }
+}
+
 // Rotate wave key (when participant is removed)
 app.post('/api/waves/:id/key/rotate', authenticateToken, (req, res) => {
   try {
@@ -29409,12 +29506,20 @@ app.post('/api/waves/:id/key/rotate', authenticateToken, (req, res) => {
     if (req.body.keyVersion !== undefined && req.body.keyVersion !== db.getWaveKeyVersion(waveId) + 1) {
       return res.status(409).json({ error: 'The key was renewed meanwhile; try again', code: 'KEY_MEMBERS_CHANGED' });
     }
-    // Exactly the people in the wave who can hold a key: nobody who has left,
-    // nobody missing. Anything else and the device starts again.
+    // Only people in the wave who can hold a key, the rotator among them:
+    // nobody who has left. Anything else and the device starts again.
+    // Batch 3C (K3): someone may be left out. A device wraps only for keys it
+    // can check (none for keys not signed by their identity, decided
+    // 2026-11-24), and until 3C the renewal had to include everyone, so one
+    // such member stopped every renewal of the wave and whoever it was meant
+    // to remove kept the current key. Those left out are asked for below, as
+    // a newcomer is, and get it from a device that can check their keys.
     const expected = new Set(waveKeyRecipients(wave));
-    if (seen.size !== expected.size || [...seen].some(uid => !expected.has(uid))) {
+    if (!seen.has(req.user.userId) || [...seen].some(uid => !expected.has(uid))) {
       return res.status(409).json({ error: `The people in this ${T_WAVE()} changed; try again`, code: 'KEY_MEMBERS_CHANGED' });
     }
+    const leftOut = [...expected].filter(uid => !seen.has(uid));
+    let asked = [];
 
     // The new key and its messages to the wave's servers commit together (CORTEX-FED-002).
     const result = commitWithOutbox(() => {
@@ -29427,6 +29532,10 @@ app.post('/api/waves/:id/key/rotate', authenticateToken, (req, res) => {
         waveId,
         newKeyVersion: result.newKeyVersion
       });
+
+      // Batch 3C (K3): each member left out is asked for now, so members'
+      // devices offer it without waiting for them to come online.
+      asked = leftOut.map(uid => askForWaveKey(wave, uid)).filter(Boolean);
 
       // v2.153.0: every server in the wave learns the new version, with the
       // wrapped keys for its own people (possibly none: they ask).
@@ -29444,6 +29553,8 @@ app.post('/api/waves/:id/key/rotate', authenticateToken, (req, res) => {
 
       return result;
     });
+
+    for (const q of asked) announceKeyRequest(wave, q);
 
     // Log activity
     if (db.logActivity) {
@@ -29993,6 +30104,7 @@ function sheetBody(waveId, input, noun = 'sheets') {
     if (input.data.length > SHEET_MAX_CIPHER) return { error: 'That sheet is too large', code: 'SHEET_TOO_LARGE' };
     const version = Number(input.keyVersion);
     if (!Number.isInteger(version) || version < 1 || version > db.getWaveKeyVersion(waveId)) return fail('Unknown key version');
+    if (version < db.getWaveKeyVersion(waveId)) return keyRenewed(noun); // Batch 3C (K2)
     return { body: { data: input.data, encrypted: true, nonce: input.nonce, keyVersion: version } };
   }
   if (input?.encrypted === true) return { error: 'This wave isn\'t encrypted', code: 'NOT_ENCRYPTED' };
@@ -30056,7 +30168,7 @@ app.post('/api/waves/:id/sheets', authenticateToken, sheetLimiter, (req, res) =>
     return res.status(409).json({ error: `At most ${SHEET_MAX_PER_PERSON} sheets each at a table`, code: 'SHEET_LIMIT' });
   }
   const parsed = sheetBody(t.wave.id, req.body);
-  if (parsed.error) return res.status(400).json(parsed);
+  if (parsed.error) return sendRefusal(res, parsed);
   let sheet;
   try {
     sheet = db.createCharacterSheet({ id, waveId: t.wave.id, ownerId: req.user.userId, system: req.body.system, visibility, body: parsed.body });
@@ -30086,7 +30198,7 @@ app.put('/api/waves/:id/sheets/:sheetId', authenticateToken, sheetLimiter, (req,
   const baseVersion = Number(req.body.baseVersion);
   if (!Number.isInteger(baseVersion)) return res.status(400).json({ error: 'baseVersion is required', code: 'INVALID_SHEET' });
   const parsed = sheetBody(t.wave.id, req.body);
-  if (parsed.error) return res.status(400).json(parsed);
+  if (parsed.error) return sendRefusal(res, parsed);
   const updated = db.updateCharacterSheet(t.wave.id, sheet.id, baseVersion, { visibility, body: parsed.body }, req.user.userId);
   if (!updated) {
     const current = db.getCharacterSheet(t.wave.id, sheet.id);
@@ -30226,7 +30338,7 @@ app.post('/api/waves/:id/table-docs', authenticateToken, sheetLimiter, (req, res
   if (!audiences.includes(audience)) return res.status(400).json({ error: 'That document can\'t have that audience', code: 'INVALID_DOC' });
   if (db.countTableDocs(t.wave.id) >= TABLE_DOC_MAX) return res.status(409).json({ error: `At most ${TABLE_DOC_MAX} documents at a table`, code: 'DOC_LIMIT' });
   const parsed = tableDocBody(t, audience, req.body);
-  if (parsed.error) return res.status(400).json(parsed);
+  if (parsed.error) return sendRefusal(res, parsed);
   let doc;
   try {
     doc = db.createTableDoc({ id, waveId: t.wave.id, kind: req.body.kind, audience, body: parsed.body, userId: req.user.userId, ownerId });
@@ -30251,7 +30363,7 @@ app.put('/api/waves/:id/table-docs/:docId', authenticateToken, sheetLimiter, (re
   const baseVersion = Number(req.body.baseVersion);
   if (!Number.isInteger(baseVersion)) return res.status(400).json({ error: 'baseVersion is required', code: 'INVALID_DOC' });
   const parsed = tableDocBody(t, audience, req.body);
-  if (parsed.error) return res.status(400).json(parsed);
+  if (parsed.error) return sendRefusal(res, parsed);
   const updated = db.updateTableDoc(t.wave.id, doc.id, baseVersion, { audience, body: parsed.body }, req.user.userId);
   if (!updated) {
     const current = db.getTableDoc(t.wave.id, doc.id);
@@ -30309,6 +30421,8 @@ function tableDocBody(t, audience, input) {
     if (input.data.length > SHEET_MAX_CIPHER) return { error: 'That is too large', code: 'SHEET_TOO_LARGE' };
     const version = Number(input.keyVersion);
     if (!Number.isInteger(version) || version < 1 || version > db.gmKeyVersion(t.wave.id)) return fail('Unknown GM key version');
+    // Batch 3C (K2): the GM key is renewed when a GM leaves; not with an older one.
+    if (version < db.gmKeyVersion(t.wave.id)) return { ...keyRenewed('GM-only documents'), error: 'The GM key was renewed; seal it with the new one and try again' };
     return { body: { data: input.data, encrypted: true, nonce: input.nonce, keyVersion: version, keyScope: 'gm' } };
   }
   if (input?.keyScope === 'gm') return { error: 'A document for the table can\'t be sealed with the GM key', code: 'INVALID_DOC' };
@@ -30460,7 +30574,7 @@ app.post('/api/pings', authenticateToken, (req, res) => {
   const maxLength = req.body.encrypted ? 20000 : 10000;
   if (content && content.length > maxLength) return res.status(400).json({ error: 'Message too long' });
   const plainRefusal = encryptedPingRefusal(waveId, req.body);
-  if (plainRefusal) return res.status(400).json(plainRefusal);
+  if (plainRefusal) return sendRefusal(res, plainRefusal);
 
   // For burst waves, default parent to root ping if no parent specified
   let parentId = req.body.parent_id ? sanitizeInput(req.body.parent_id) : null;
@@ -30623,7 +30737,7 @@ app.put('/api/pings/:id', authenticateToken, (req, res) => {
     return res.status(400).json({ error: 'Encrypted edits require nonce and keyVersion' });
   }
   const plainRefusal = encryptedPingRefusal(ping.waveId, req.body);
-  if (plainRefusal) return res.status(400).json(plainRefusal);
+  if (plainRefusal) return sendRefusal(res, plainRefusal);
 
   // The edit and the outbox rows for its allies commit together (CORTEX-FED-002).
   const updated = commitWithOutbox(() => {

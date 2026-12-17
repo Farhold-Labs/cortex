@@ -192,6 +192,7 @@ export const FEDERATION = {
   exposedKeyPrompt: (name, count) => `ONLY IF THE PRIVATE KEY HAS LEAKED.\n\nThe key is replaced at once and nobody is told: whoever has the old key could forge the announcement. All ${count} allied port(s) will refuse this port until their admins press FETCH KEY AGAIN and compare the new fingerprint with you.\n\nType this port's name (${name}) to confirm:`,
   exposedKeyDone: (fp, cutOff) => `Key replaced: ${fp}. ${cutOff.length ? `Ask the admins of ${cutOff.join(', ')} to press FETCH KEY AGAIN and check this fingerprint.` : ''}`,
   keyStepUpReason: "Confirm your password to change this port's signing key",
+  trustStepUpReason: "Confirm your password to change this port's standing",
   keyActionFailed: "The key change failed",
   fetchKeyAgain: "FETCH KEY AGAIN",
   fetchKeyAgainHint: "Read this port's key from its address again. Only needed if its admin replaced an exposed key; compare the fingerprint with them.",

@@ -1699,7 +1699,7 @@ CREATE TABLE IF NOT EXISTS remote_wave_key_requests (
         status     TEXT NOT NULL DEFAULT 'pending',
         created_at TEXT NOT NULL,
         granted_at TEXT,
-        granted_by TEXT, origin_request_id TEXT,
+        granted_by TEXT, origin_request_id TEXT, origin_round TEXT,
         UNIQUE (wave_id, node_name, user_id)
       );
 
@@ -1883,6 +1883,13 @@ CREATE TABLE IF NOT EXISTS wave_remote_membership_ended (
         ended_through INTEGER NOT NULL,
         updated_at    TEXT NOT NULL,
         PRIMARY KEY (wave_id, node_name, handle)
+      );
+
+CREATE TABLE IF NOT EXISTS wave_key_versions (
+        wave_id     TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        key_version INTEGER NOT NULL,
+        made_at     TEXT NOT NULL,
+        PRIMARY KEY (wave_id, key_version)
       );
 
 -- ============ Full-text search triggers ============

@@ -4566,6 +4566,30 @@ export class DatabaseSQLite {
         this.db.exec('ALTER TABLE remote_wave_key_requests ADD COLUMN origin_request_id TEXT');
       }
     }
+    // 2026-12 (Batch 3C): the encryption lifecycle.
+    // - remote_wave_key_requests.origin_round: on a copy, which opening of a
+    //   relayed request it holds (the wave's server re-opens one request per
+    //   person, under the same id). A late relay or "settled" of an earlier
+    //   opening then changes nothing. NULL for rows from before, and from
+    //   servers that don't say.
+    // - wave_key_versions: when each key version was made here, so a ping
+    //   from another server sealed with an older version can be told apart:
+    //   made before the renewal (taken) or after it (refused). Versions from
+    //   before have no row; their key rows' times stand in.
+    {
+      const cols = this.db.prepare('PRAGMA table_info(remote_wave_key_requests)').all().map(c => c.name);
+      if (cols.length && !cols.includes('origin_round')) {
+        this.db.exec('ALTER TABLE remote_wave_key_requests ADD COLUMN origin_round TEXT');
+      }
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS wave_key_versions (
+        wave_id     TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        key_version INTEGER NOT NULL,
+        made_at     TEXT NOT NULL,
+        PRIMARY KEY (wave_id, key_version)
+      );
+    `);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS federated_wave_servers (
         wave_id   TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
@@ -14139,16 +14163,11 @@ export class DatabaseSQLite {
       WHERE wave_id = ? AND user_id = ? AND key_version = ?
     `).get(waveId, userId, keyVersion);
 
-    if (existing) {
-      // Update existing
-      this.db.prepare(`
-        UPDATE wave_encryption_keys
-        SET encrypted_wave_key = ?, sender_public_key = ?, user_key_id = COALESCE(?, user_key_id), format = ?,
-            sender_user_id = ?, sender_node = ?
-        WHERE wave_id = ? AND user_id = ? AND key_version = ?
-      `).run(encryptedWaveKey, senderPublicKey, userKeyId, format, senderUserId, senderNode, waveId, userId, keyVersion);
-      return existing.id;
-    }
+    // Batch 3C (H1): never over a key someone has. Every caller checks
+    // first; this keeps a new caller that forgets from replacing someone's
+    // key (and so locking them out, or handing them one someone made up).
+    // Their own re-wrap (replaceKeys) has its own, checked, path.
+    if (existing) return existing.id;
 
     this.db.prepare(`
       INSERT INTO wave_encryption_keys (id, wave_id, user_id, encrypted_wave_key, sender_public_key, key_version, created_at, user_key_id, format, sender_user_id, sender_node)
@@ -14228,6 +14247,7 @@ export class DatabaseSQLite {
         INSERT INTO wave_key_metadata (wave_id, current_key_version, created_at)
         VALUES (?, 1, ?)
       `).run(waveId, now);
+      this.recordKeyVersion(waveId, 1, now);
     }
     return { waveId, currentKeyVersion: 1 };
   }
@@ -14260,6 +14280,8 @@ export class DatabaseSQLite {
         `).run(waveId, newVersion, now, now);
       }
 
+      this.recordKeyVersion(waveId, newVersion, now);
+
       // Insert new encrypted keys for each remaining participant
       for (const { userId, encryptedWaveKey, senderPublicKey, format, sender } of newKeyDistribution) {
         this.createWaveEncryptionKey(waveId, userId, encryptedWaveKey, senderPublicKey, newVersion, null, format, sender || null);
@@ -14275,32 +14297,67 @@ export class DatabaseSQLite {
    */
   setWaveKeyVersion(waveId, version) {
     const now = new Date().toISOString();
-    this.db.prepare('INSERT OR IGNORE INTO wave_key_metadata (wave_id, current_key_version, created_at) VALUES (?, ?, ?)').run(waveId, version, now);
-    this.db.prepare('UPDATE wave_key_metadata SET current_key_version = ?, last_rotated_at = ? WHERE wave_id = ? AND current_key_version < ?')
-      .run(version, now, waveId, version);
+    this.db.transaction(() => {
+      const before = this.db.prepare('SELECT current_key_version AS v FROM wave_key_metadata WHERE wave_id = ?').get(waveId)?.v || 0;
+      this.db.prepare('INSERT OR IGNORE INTO wave_key_metadata (wave_id, current_key_version, created_at) VALUES (?, ?, ?)').run(waveId, version, now);
+      this.db.prepare('UPDATE wave_key_metadata SET current_key_version = ?, last_rotated_at = ? WHERE wave_id = ? AND current_key_version < ?')
+        .run(version, now, waveId, version);
+      // Batch 3C: each version this copy moves to (or past) is made, here, now.
+      for (let v = before + 1; v <= version; v++) this.recordKeyVersion(waveId, v, now);
+    })();
+  }
+
+  /** Batch 3C: when a key version was made here (first record wins). */
+  recordKeyVersion(waveId, version, at = new Date().toISOString()) {
+    this.db.prepare('INSERT OR IGNORE INTO wave_key_versions (wave_id, key_version, made_at) VALUES (?, ?, ?)').run(waveId, version, at);
+  }
+
+  /**
+   * Batch 3C: when version `version` of a wave's key was made here, as ms, or
+   * null if nothing says. Versions from before 3C: the earliest key row for it.
+   */
+  keyVersionMadeAt(waveId, version) {
+    const row = this.db.prepare('SELECT made_at FROM wave_key_versions WHERE wave_id = ? AND key_version = ?').get(waveId, version);
+    const at = row?.made_at || this.db.prepare('SELECT MIN(created_at) AS t FROM wave_encryption_keys WHERE wave_id = ? AND key_version = ?').get(waveId, version)?.t;
+    const ms = at ? Date.parse(at) : NaN;
+    return Number.isFinite(ms) ? ms : null;
   }
 
   // ============ Key requests from other servers (v2.153.0) ============
 
   // `originRequestId` (v2.154.0): on a copy, the request as the wave's own
   // server knows it, passed on so members here can answer.
-  upsertRemoteWaveKeyRequest(waveId, nodeName, userId, handle, versions, originRequestId = null) {
+  // `originRound` (Batch 3C): on a copy, which opening of that request this
+  // is (the wave's server's time for it). One no newer than the opening held
+  // changes nothing and returns null: a late or repeated relay.
+  upsertRemoteWaveKeyRequest(waveId, nodeName, userId, handle, versions, originRequestId = null, originRound = null) {
     const now = new Date().toISOString();
-    const existing = this.db.prepare('SELECT id FROM remote_wave_key_requests WHERE wave_id = ? AND node_name = ? AND user_id = ?').get(waveId, nodeName, userId);
+    const existing = this.db.prepare('SELECT id, origin_request_id, origin_round FROM remote_wave_key_requests WHERE wave_id = ? AND node_name = ? AND user_id = ?').get(waveId, nodeName, userId);
     if (existing) {
-      this.db.prepare("UPDATE remote_wave_key_requests SET handle = ?, versions = ?, origin_request_id = ?, status = 'pending', created_at = ?, granted_at = NULL, granted_by = NULL WHERE id = ?")
-        .run(handle, JSON.stringify(versions), originRequestId, now, existing.id);
+      if (originRound && existing.origin_round && existing.origin_request_id === originRequestId && originRound <= existing.origin_round) return null;
+      this.db.prepare("UPDATE remote_wave_key_requests SET handle = ?, versions = ?, origin_request_id = ?, origin_round = ?, status = 'pending', created_at = ?, granted_at = NULL, granted_by = NULL WHERE id = ?")
+        .run(handle, JSON.stringify(versions), originRequestId, originRound, now, existing.id);
       return existing.id;
     }
     const id = `rkr-${uuidv4()}`;
-    this.db.prepare('INSERT INTO remote_wave_key_requests (id, wave_id, node_name, user_id, handle, versions, created_at, origin_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, waveId, nodeName, userId, handle, JSON.stringify(versions), now, originRequestId);
+    this.db.prepare('INSERT INTO remote_wave_key_requests (id, wave_id, node_name, user_id, handle, versions, created_at, origin_request_id, origin_round) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, waveId, nodeName, userId, handle, JSON.stringify(versions), now, originRequestId, originRound);
     return id;
   }
 
-  settleRelayedWaveKeyRequests(waveId, originRequestId) {
-    return this.db.prepare("UPDATE remote_wave_key_requests SET status = 'granted', granted_at = ? WHERE wave_id = ? AND origin_request_id = ? AND status = 'pending'")
-      .run(new Date().toISOString(), waveId, originRequestId).changes;
+  /** Batch 3C: the opening of a request (local or from another server) on the wave's server. */
+  waveKeyRequestRound(requestId) {
+    return this.db.prepare('SELECT created_at AS t FROM remote_wave_key_requests WHERE id = ?').get(requestId)?.t
+      || this.db.prepare('SELECT created_at AS t FROM wave_key_requests WHERE id = ?').get(requestId)?.t
+      || null;
+  }
+
+  // Batch 3C: only an opening no newer than the one settled (`originRound`).
+  settleRelayedWaveKeyRequests(waveId, originRequestId, originRound = null) {
+    return this.db.prepare(`UPDATE remote_wave_key_requests SET status = 'granted', granted_at = ?
+       WHERE wave_id = ? AND origin_request_id = ? AND status = 'pending'
+         AND (? IS NULL OR origin_round IS NULL OR origin_round <= ?)`)
+      .run(new Date().toISOString(), waveId, originRequestId, originRound, originRound).changes;
   }
 
   setFederatedWaveServers(waveId, nodeNames) {

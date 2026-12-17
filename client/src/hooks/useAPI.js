@@ -117,6 +117,12 @@ export function useAPI() {
     }
 
     const data = await res.json();
+    // Batch 3C: something was sealed with an older key than the wave's
+    // current one; the E2EE provider drops its cached keys so a retry uses
+    // the new one.
+    if (res.status === 409 && data?.code === 'KEY_RENEWED' && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cortex:key-renewed'));
+    }
     if (!res.ok) {
       // Preserve the machine-readable parts of the response: callers should be
       // able to branch on a code rather than pattern-matching the prose.
