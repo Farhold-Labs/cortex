@@ -472,7 +472,7 @@ CREATE TABLE IF NOT EXISTS wave_key_requests (
     status TEXT NOT NULL DEFAULT 'pending', -- pending | granted
     created_at TEXT NOT NULL,
     granted_at TEXT,
-    granted_by TEXT REFERENCES users(id),
+    granted_by TEXT REFERENCES users(id), round INTEGER NOT NULL DEFAULT 1,
     UNIQUE(wave_id, requester_id)           -- One pending request per wave per user
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_wave_key_requests_wave_user ON wave_key_requests(wave_id, requester_id);
@@ -1699,7 +1699,7 @@ CREATE TABLE IF NOT EXISTS remote_wave_key_requests (
         status     TEXT NOT NULL DEFAULT 'pending',
         created_at TEXT NOT NULL,
         granted_at TEXT,
-        granted_by TEXT, origin_request_id TEXT, origin_round TEXT,
+        granted_by TEXT, origin_request_id TEXT, origin_round TEXT, round INTEGER NOT NULL DEFAULT 1,
         UNIQUE (wave_id, node_name, user_id)
       );
 
@@ -1890,6 +1890,13 @@ CREATE TABLE IF NOT EXISTS wave_key_versions (
         key_version INTEGER NOT NULL,
         made_at     TEXT NOT NULL,
         PRIMARY KEY (wave_id, key_version)
+      );
+
+CREATE TABLE IF NOT EXISTS relayed_key_request_settlements (
+        wave_id           TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        origin_request_id TEXT NOT NULL,
+        settled_round     INTEGER NOT NULL,
+        PRIMARY KEY (wave_id, origin_request_id)
       );
 
 -- ============ Full-text search triggers ============

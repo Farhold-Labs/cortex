@@ -2358,7 +2358,8 @@ const FederationAdminPanel = ({ fetchAPI, showToast, isMobile, refreshTrigger = 
     setHandshakeLoading(nodeId);
     try {
       const result = await fetchAPI(`/admin/federation/nodes/${nodeId}/handshake`, {
-        method: 'POST'
+        method: 'POST',
+        stepUpReason: FEDERATION.trustStepUpReason, // Batch 3C: an ally restored or re-keyed
       });
       showToast(result.message || FEDERATION.dockingSuccessful, 'success');
       loadFederationData();
@@ -2402,6 +2403,7 @@ const FederationAdminPanel = ({ fetchAPI, showToast, isMobile, refreshTrigger = 
     try {
       const result = await fetchAPI('/admin/federation/request', {
         method: 'POST',
+        stepUpReason: FEDERATION.trustStepUpReason, // Batch 3C
         body: {
           baseUrl: requestUrl.trim(),
           message: requestMessage.trim() || null
@@ -2422,7 +2424,8 @@ const FederationAdminPanel = ({ fetchAPI, showToast, isMobile, refreshTrigger = 
     setAcceptLoading(requestId);
     try {
       const result = await fetchAPI(`/admin/federation/requests/${requestId}/accept`, {
-        method: 'POST'
+        method: 'POST',
+        stepUpReason: FEDERATION.trustStepUpReason, // Batch 3C
       });
       showToast(result.message || FEDERATION.dockingRequestAccepted, 'success');
       loadFederationData();

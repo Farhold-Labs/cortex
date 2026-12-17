@@ -4579,9 +4579,31 @@ export class DatabaseSQLite {
     {
       const cols = this.db.prepare('PRAGMA table_info(remote_wave_key_requests)').all().map(c => c.name);
       if (cols.length && !cols.includes('origin_round')) {
-        this.db.exec('ALTER TABLE remote_wave_key_requests ADD COLUMN origin_round TEXT');
+        this.db.exec('ALTER TABLE remote_wave_key_requests ADD COLUMN origin_round INTEGER');
+      }
+      // - round: on the wave's server, which opening of a request this is,
+      //   counted up on every (re)opening, so two openings in one millisecond
+      //   are still told apart (review 3C).
+      if (cols.length && !cols.includes('round')) {
+        this.db.exec('ALTER TABLE remote_wave_key_requests ADD COLUMN round INTEGER NOT NULL DEFAULT 1');
+      }
+      const localCols = this.db.prepare('PRAGMA table_info(wave_key_requests)').all().map(c => c.name);
+      if (localCols.length && !localCols.includes('round')) {
+        this.db.exec('ALTER TABLE wave_key_requests ADD COLUMN round INTEGER NOT NULL DEFAULT 1');
       }
     }
+    // - relayed_key_request_settlements: on a copy, the latest opening of a
+    //   relayed request that the wave's server said was settled, kept even
+    //   when no relay of it has arrived yet, so a relay arriving after its
+    //   settlement opens nothing (review 3C).
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS relayed_key_request_settlements (
+        wave_id           TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        origin_request_id TEXT NOT NULL,
+        settled_round     INTEGER NOT NULL,
+        PRIMARY KEY (wave_id, origin_request_id)
+      );
+    `);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS wave_key_versions (
         wave_id     TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
@@ -11685,6 +11707,18 @@ export class DatabaseSQLite {
    * The conflict clause now refuses to change a row whose provenance differs.
    * A caller that needs to know whether its write landed gets `applied` back.
    */
+  /**
+   * Review 3C: would this delivery of a ping change the text held for it?
+   * Not when nothing is held (that is a new ping), when the ping is held as
+   * deleted, or when it is no newer than what is held.
+   */
+  remotePingWouldChange(id, { version = null, editedAt = null } = {}) {
+    const held = this.getRemotePing(id);
+    if (!held || held.deleted) return false;
+    const ver = Number.isInteger(version) && version > 0 && version < 1e9 ? version : null;
+    return remotePingIsNewer(held, { version: ver, editedAt });
+  }
+
   cacheRemotePing({ id, waveId, originWaveId, originNode, authorId, authorNode, parentId, content, createdAt, editedAt, reactions, expiresAt,
     encrypted = false, nonce = null, keyVersion = null, format = 1, version = null }) {
     const now = new Date().toISOString();
@@ -14332,10 +14366,17 @@ export class DatabaseSQLite {
   // changes nothing and returns null: a late or repeated relay.
   upsertRemoteWaveKeyRequest(waveId, nodeName, userId, handle, versions, originRequestId = null, originRound = null) {
     const now = new Date().toISOString();
+    if (!Number.isInteger(originRound)) originRound = null;
+    // Review 3C: an opening already settled (the settlement may have come
+    // first) is not opened again.
+    if (originRequestId && originRound !== null) {
+      const settled = this.db.prepare('SELECT settled_round AS r FROM relayed_key_request_settlements WHERE wave_id = ? AND origin_request_id = ?').get(waveId, originRequestId)?.r;
+      if (Number.isInteger(settled) && originRound <= settled) return null;
+    }
     const existing = this.db.prepare('SELECT id, origin_request_id, origin_round FROM remote_wave_key_requests WHERE wave_id = ? AND node_name = ? AND user_id = ?').get(waveId, nodeName, userId);
     if (existing) {
-      if (originRound && existing.origin_round && existing.origin_request_id === originRequestId && originRound <= existing.origin_round) return null;
-      this.db.prepare("UPDATE remote_wave_key_requests SET handle = ?, versions = ?, origin_request_id = ?, origin_round = ?, status = 'pending', created_at = ?, granted_at = NULL, granted_by = NULL WHERE id = ?")
+      if (originRound !== null && Number.isInteger(existing.origin_round) && existing.origin_request_id === originRequestId && originRound <= existing.origin_round) return null;
+      this.db.prepare("UPDATE remote_wave_key_requests SET handle = ?, versions = ?, origin_request_id = ?, origin_round = ?, status = 'pending', created_at = ?, granted_at = NULL, granted_by = NULL, round = round + 1 WHERE id = ?")
         .run(handle, JSON.stringify(versions), originRequestId, originRound, now, existing.id);
       return existing.id;
     }
@@ -14345,19 +14386,32 @@ export class DatabaseSQLite {
     return id;
   }
 
-  /** Batch 3C: the opening of a request (local or from another server) on the wave's server. */
+  /**
+   * Batch 3C: which opening of a request (local or from another server) this
+   * is, on the wave's server: a count, one more on every (re)opening.
+   */
   waveKeyRequestRound(requestId) {
-    return this.db.prepare('SELECT created_at AS t FROM remote_wave_key_requests WHERE id = ?').get(requestId)?.t
-      || this.db.prepare('SELECT created_at AS t FROM wave_key_requests WHERE id = ?').get(requestId)?.t
-      || null;
+    const r = this.db.prepare('SELECT round FROM remote_wave_key_requests WHERE id = ?').get(requestId)?.round
+      ?? this.db.prepare('SELECT round FROM wave_key_requests WHERE id = ?').get(requestId)?.round;
+    return Number.isInteger(r) ? r : null;
   }
 
   // Batch 3C: only an opening no newer than the one settled (`originRound`).
+  // Review 3C: the settled opening is kept, so its relay, arriving later,
+  // opens nothing.
   settleRelayedWaveKeyRequests(waveId, originRequestId, originRound = null) {
-    return this.db.prepare(`UPDATE remote_wave_key_requests SET status = 'granted', granted_at = ?
-       WHERE wave_id = ? AND origin_request_id = ? AND status = 'pending'
-         AND (? IS NULL OR origin_round IS NULL OR origin_round <= ?)`)
-      .run(new Date().toISOString(), waveId, originRequestId, originRound, originRound).changes;
+    if (!Number.isInteger(originRound)) originRound = null;
+    return this.db.transaction(() => {
+      if (originRound !== null) {
+        this.db.prepare(`INSERT INTO relayed_key_request_settlements (wave_id, origin_request_id, settled_round) VALUES (?, ?, ?)
+           ON CONFLICT (wave_id, origin_request_id) DO UPDATE SET settled_round = MAX(settled_round, excluded.settled_round)`)
+          .run(waveId, originRequestId, originRound);
+      }
+      return this.db.prepare(`UPDATE remote_wave_key_requests SET status = 'granted', granted_at = ?
+         WHERE wave_id = ? AND origin_request_id = ? AND status = 'pending'
+           AND (? IS NULL OR origin_round IS NULL OR origin_round <= ?)`)
+        .run(new Date().toISOString(), waveId, originRequestId, originRound, originRound).changes;
+    })();
   }
 
   setFederatedWaveServers(waveId, nodeNames) {
@@ -14795,7 +14849,8 @@ export class DatabaseSQLite {
         status = 'pending',
         created_at = excluded.created_at,
         granted_at = NULL,
-        granted_by = NULL
+        granted_by = NULL,
+        round = wave_key_requests.round + 1
     `).run(id, waveId, requesterId, requesterPublicKey, now);
 
     return this.db.prepare(

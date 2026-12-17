@@ -811,18 +811,22 @@ export function E2EEProvider({ children, token, API_URL }) {
   // Request a wave key from other participants (v2.47.3 — redistribution)
   // Called when this user has lost their wave key (e.g. after an E2EE reset).
   // Silent — callers should treat the wave as temporarily unreadable while pending.
+  // Resolves true once the request is made (Batch 3C: callers that ask once
+  // ask again after a failure).
   const requestWaveKey = useCallback(async (waveId) => {
-    if (!token) return;
+    if (!token) return false;
     try {
       const res = await fetchAPI(`/waves/${waveId}/key-request`, { method: 'POST' });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         console.warn(`Wave key request failed for ${waveId}:`, err.error);
-      } else {
-        console.log(`E2EE: Wave key requested for ${waveId}`);
+        return false;
       }
+      console.log(`E2EE: Wave key requested for ${waveId}`);
+      return true;
     } catch (err) {
       console.warn('Wave key request error:', err);
+      return false;
     }
   }, [token, fetchAPI]);
 
@@ -1790,7 +1794,8 @@ export function E2EEProvider({ children, token, API_URL }) {
     if (entry?.current && entry.version < entry.current) {
       if (!staleAskedRef.current.has(waveId)) {
         staleAskedRef.current.add(waveId);
-        requestWaveKey(waveId);
+        // Review 3C: a request that failed is asked again on the next try.
+        requestWaveKey(waveId).then(ok => { if (!ok) staleAskedRef.current.delete(waveId); });
       }
       throw new Error('Your encryption key is being redistributed — please try again in a moment');
     }

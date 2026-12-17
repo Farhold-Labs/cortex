@@ -6421,22 +6421,37 @@ app.post('/api/auth/step-up', loginLimiter, authenticateToken, async (req, res) 
 // Gate for actions that must prove the person is present, not merely that a
 // session exists. Must be used *after* authenticateToken.
 function requireStepUp(req, res, next) {
+  if (!stepUpProven(req)) return stepUpRequired(res);
+  next();
+}
+
+/** Whether the request carries a step-up proof for its own user. */
+function stepUpProven(req) {
   const proof = req.headers['x-step-up-token'];
-  if (!proof) {
-    return res.status(401).json({
-      error: 'Please confirm your password to continue',
-      code: 'STEP_UP_REQUIRED',
-    });
+  if (!proof) return false;
+  try {
+    const decoded = jwt.verify(proof, JWT_SECRET);
+    return decoded?.purpose === 'step-up' && decoded?.userId === req.user?.userId;
+  } catch {
+    return false;
   }
-  jwt.verify(proof, JWT_SECRET, (err, decoded) => {
-    if (err || decoded?.purpose !== 'step-up' || decoded?.userId !== req.user.userId) {
-      return res.status(401).json({
-        error: 'Please confirm your password to continue',
-        code: 'STEP_UP_REQUIRED',
-      });
-    }
-    next();
+}
+
+function stepUpRequired(res) {
+  return res.status(401).json({
+    error: 'Please confirm your password to continue',
+    code: 'STEP_UP_REQUIRED',
   });
+}
+
+/**
+ * Batch 3C (review 3C): an ally that has a standing here (active, suspended
+ * or blocked). Anything that makes it active again or takes a new key for it
+ * changes that standing, and needs step-up as PUT and DELETE do. A first
+ * pairing (no standing yet) does not, pending the owner's decision.
+ */
+function allyHasStanding(node) {
+  return !!node && ['active', 'suspended', 'blocked'].includes(node.status);
 }
 
 // ============ Refresh-token rotation (v2.75.0) ============
@@ -21272,6 +21287,10 @@ app.post('/api/admin/federation/nodes/:id/handshake', authenticateToken, async (
   if (!node) {
     return res.status(404).json({ error: 'Federation node not found' });
   }
+  // Review 3C: a handshake with an ally that has a standing makes it active
+  // and takes whatever key it now shows: a suspended or blocked one restored,
+  // an active one's key replaced.
+  if (allyHasStanding(node) && !stepUpProven(req)) return stepUpRequired(res);
 
   try {
     // Fetch the remote server's identity
@@ -21427,6 +21446,9 @@ app.post('/api/admin/federation/request', authenticateToken, async (req, res) =>
       if (existingNode.status === 'outbound_pending') {
         return res.status(400).json({ error: 'Federation request already pending for this server' });
       }
+      // Review 3C: asking again of a suspended or blocked ally ends its
+      // suspension or block (or, if it asked us too, restores it at once).
+      if (allyHasStanding(existingNode) && !stepUpProven(req)) return stepUpRequired(res);
     }
 
     // Check if they have a pending request to us (auto-accept scenario)
@@ -21700,6 +21722,15 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
         const authorNode = typeof d.author?.nodeName === 'string' && d.author.nodeName ? d.author.nodeName : wave.originNode;
         if (authorNode === currentNodeName()) { failed++; console.warn(`⚠️ history: dropped ping ${d.id}: names an author on this server`); continue; }
         if (onlyMissing && db.getRemotePing(d.id)) continue;
+        // Batch 3C (K2, review 3C): history sealed with an older key is
+        // taken by when it says it was written; one that would replace text
+        // held is a change like an edit, and checked as one.
+        {
+          const replaces = db.remotePingWouldChange(d.id, { version: d.version, editedAt: d.editedAt });
+          const stale = (replaces || !db.getRemotePing(d.id))
+            && staleSealRefusal(wave.id, { ...d, ...encryptionFields(d) }, replaces ? (d.editedAt || d.createdAt) : d.createdAt, { live: replaces });
+          if (stale) { failed++; console.warn(`⚠️ history: dropped ping ${d.id}: ${stale}`); continue; }
+        }
         if (d.author && d.author.id && d.author.handle) {
           db.cacheRemoteUser({
             id: d.author.id,
@@ -21842,6 +21873,9 @@ app.post('/api/admin/federation/requests/:id/accept', authenticateToken, async (
   if (request.status !== 'pending') {
     return res.status(400).json({ error: `Request already ${request.status}` });
   }
+  // Review 3C: accepting a request from a server that is an ally here
+  // (suspended or blocked, say) makes it active with the key it asked with.
+  if (allyHasStanding(db.getFederationNodeByName(request.fromNodeName)) && !stepUpProven(req)) return stepUpRequired(res);
 
   try {
     // Verify the requesting server's identity by fetching their current public key
@@ -22631,7 +22665,12 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
 
         const priorPing = db.getRemotePing(fedPing.id);
         // Batch 3C (K2): a new ping sealed with an older key after a renewal.
-        const staleNew = !priorPing && staleSealRefusal(localWave.id, { ...fedPing, ...encryptionFields(fedPing) }, fedPing.createdAt);
+        // Review 3C: and a delivery of one held that would replace its text
+        // (a newer revision), by when that revision was written. A repeat
+        // that changes nothing is not checked.
+        const replacesHeld = !!priorPing && db.remotePingWouldChange(fedPing.id, { version: fedPing.version, editedAt: fedPing.editedAt });
+        const staleNew = (!priorPing || replacesHeld)
+          && staleSealRefusal(localWave.id, { ...fedPing, ...encryptionFields(fedPing) }, replacesHeld ? (fedPing.editedAt || fedPing.createdAt) : fedPing.createdAt);
         if (staleNew) {
           console.warn(`[federation] ${sourceNode.nodeName} sent ping ${fedPing.id} into wave ${localWave.id} ${staleNew} — refused`);
           reject(staleNew);
@@ -22864,11 +22903,17 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         const ally = db.getFederationNodeByName(node);
         if (!ally || ally.status !== 'active' || (ally.protocolVersion || 1) < 3) break;
         const current = db.getWaveKeyVersion(copy.id);
-        const versions = (Array.isArray(rVersions) ? rVersions : []).filter(v => Number.isInteger(v) && v >= 1 && v <= current).slice(0, 1000);
+        const asked = (Array.isArray(rVersions) ? rVersions : []).filter(v => Number.isInteger(v) && v >= 1).slice(0, 1000);
+        // Review 3C: a version this copy hasn't heard of yet (its renewal is
+        // still on the way; messages arrive in any order) is not yet: tried
+        // again later. Until then it was dropped, and nobody here offered it.
+        if (asked.some(v => v > current)) throw new FederationNotYet('a key version this copy has not reached yet');
+        const versions = asked;
         if (!versions.length) break;
         const handle = typeof rUser.handle === 'string' ? rUser.handle.slice(0, 100) : null;
-        // Batch 3C: a late or repeated relay of an earlier opening changes nothing.
-        const rRound = typeof payload.round === 'string' && payload.round.length <= 40 ? payload.round : null;
+        // Batch 3C: a late or repeated relay of an earlier opening changes
+        // nothing; nor does one whose settlement came first (review 3C).
+        const rRound = Number.isInteger(payload.round) && payload.round > 0 ? payload.round : null;
         const requestId = db.upsertRemoteWaveKeyRequest(copy.id, node, uid, handle, versions, rId, rRound);
         if (!requestId) break;
         for (const m of waveMemberIds(copy)) {
@@ -22881,7 +22926,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // v2.154.0 (copy side): someone gave it; stop offering it here.
         const copy = typeof payload?.originWaveId === 'string' && db.getWaveByOrigin(sourceNode.nodeName, payload.originWaveId);
         // Batch 3C: only the opening it settled, or an earlier one.
-        const sRound = typeof payload.round === 'string' && payload.round.length <= 40 ? payload.round : null;
+        const sRound = Number.isInteger(payload.round) && payload.round > 0 ? payload.round : null;
         if (copy && typeof payload.requestId === 'string') db.settleRelayedWaveKeyRequests(copy.id, payload.requestId, sRound);
         break;
       }
@@ -23028,6 +23073,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           const userId = typeof payload.userId === 'string' ? payload.userId : null;
           if (!userId || !participation.isParticipant(copy.id, userId) || !validWrappedKeys(kKeys)) break;
           const current = db.getWaveKeyVersion(copy.id);
+          // Review 3C: a grant of a version whose renewal hasn't reached this
+          // copy yet is not yet, and comes again. Until then it was dropped
+          // and acknowledged, and a renewal that left this person out sends
+          // them nothing more.
+          if (kKeys.some(k => k.keyVersion > current)) throw new FederationNotYet('a key version this copy has not reached yet');
           for (const k of kKeys) {
             if (k.keyVersion > current || db.hasWaveKeyRow(copy.id, userId, k.keyVersion)) continue;
             db.createWaveEncryptionKey(copy.id, userId, k.encryptedWaveKey, kSender, k.keyVersion, null, k.format === 2 ? 2 : 1, sender);
@@ -28785,27 +28835,36 @@ function sendRefusal(res, refusal) {
 }
 
 /**
- * Batch 3C (K2): a ping or edit from another server, sealed with an older
- * version than this server's current one, is taken only if it was made
- * before the next version existed here (plus five minutes for clocks): a ping
- * sealed just before a renewal reached its server. One made after that comes
- * from a server left behind, and would be readable by whoever the renewal
- * removed. The sending server's time is trusted for this: its own people
- * sealed it, and a server that wanted their text out needs no old key.
- * History (pulls, backfill, replays of pings held) is not checked: old pings
- * are sealed with old versions.
+ * Batch 3C (K2): text from another server, sealed with an older version than
+ * this server's current one, is taken only if it says it was written before
+ * the next version existed here (plus STALE_SEAL_SKEW_MS for clocks): a ping
+ * sealed just before a renewal reached its server. One written after that
+ * comes from a server left behind, and would be readable by whoever the
+ * renewal removed.
+ *
+ * Review 3C: the sender's time alone is a claim it can keep making, so a
+ * delivery (`live`) is also taken only within STALE_SEAL_ACCEPT_MS of the
+ * renewal by this server's own clock. Past that, old-key text is refused
+ * whatever it says, so an ally (honest but behind, or not honest) cannot go
+ * on adding text under the key the renewal took away; one that was really
+ * written in time but delivered later is lost here. History (`live` false: a
+ * ping not held yet, from a pull of the wave's history) is checked on its
+ * claim only, since old pings are sealed with old versions; anything that
+ * would replace text held is a delivery.
  * @returns {string|null} why it is refused
  */
 const STALE_SEAL_SKEW_MS = 5 * 60 * 1000;
-function staleSealRefusal(localWaveId, p, at) {
+const STALE_SEAL_ACCEPT_MS = 15 * 60 * 1000;
+function staleSealRefusal(localWaveId, p, at, { live = true } = {}) {
   if (!db.waveEncryptionState?.(localWaveId) || p?.encrypted !== true) return null;
   const v = p.keyVersion;
   if (!Number.isInteger(v) || v >= db.getWaveKeyVersion(localWaveId)) return null;
   const next = db.keyVersionMadeAt(localWaveId, v + 1);
   if (next === null) return null;
   const made = typeof at === 'string' ? Date.parse(at) : NaN;
-  if (Number.isFinite(made) && made <= next + STALE_SEAL_SKEW_MS) return null;
-  return `sealed with key version ${v} after version ${v + 1} was made`;
+  if (!Number.isFinite(made) || made > next + STALE_SEAL_SKEW_MS) return `sealed with key version ${v} after version ${v + 1} was made`;
+  if (live && Date.now() > next + STALE_SEAL_ACCEPT_MS) return `sealed with key version ${v}, arriving after version ${v + 1} was made`;
+  return null;
 }
 
 /** This server's name as it stands: the federation identity's, or the configured one. */
@@ -29533,10 +29592,6 @@ app.post('/api/waves/:id/key/rotate', authenticateToken, (req, res) => {
         newKeyVersion: result.newKeyVersion
       });
 
-      // Batch 3C (K3): each member left out is asked for now, so members'
-      // devices offer it without waiting for them to come online.
-      asked = leftOut.map(uid => askForWaveKey(wave, uid)).filter(Boolean);
-
       // v2.153.0: every server in the wave learns the new version, with the
       // wrapped keys for its own people (possibly none: they ask).
       if (wave.federationState === 'origin') {
@@ -29550,6 +29605,12 @@ app.post('/api/waves/:id/key/rotate', authenticateToken, (req, res) => {
           });
         }
       }
+
+      // Batch 3C (K3): each member left out is asked for now, so members'
+      // devices offer it without waiting for them to come online. After the
+      // renewal's own messages (review 3C); a copy that still gets a request
+      // first holds it until the renewal arrives.
+      asked = leftOut.map(uid => askForWaveKey(wave, uid)).filter(Boolean);
 
       return result;
     });
