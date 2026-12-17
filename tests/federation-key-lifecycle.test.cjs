@@ -1,0 +1,517 @@
+'use strict';
+
+// Batch 3C: the encryption lifecycle (PLAN-3C.md, guarantees K1–K6).
+//
+// One real server (host.example) and a fake, signed ally (peer.example,
+// protocol 4), plus far.example (allied, in no wave), as e2ee-across-servers.
+//
+//   F1  after a renewal, nothing new is sealed with an older version: here a
+//       send or edit at it is refused (409 KEY_RENEWED); from another server
+//       one made after the renewal is refused and one made before it taken
+//   F2  a renewal may leave out a member the device can't wrap for; the
+//       left-out member is asked for at once; a non-member is never included
+//   F3  a late "settled" or relay for an earlier round of a relayed key
+//       request doesn't change the current round on a copy
+//   F4  a renewal or grant that reaches a copy before it is encrypted is
+//       answered "not yet", and applied once the copy is encrypted
+//   F5  suspending, blocking, restoring and unpairing an ally need step-up
+//   K1  a renewal or grant made before a removal and delivered after it
+//       stores nothing for the removed person
+//   H1  a wrapped key row is never overwritten
+//
+// Every [3C Fn] check fails on v2.184.0 for its stated reason; run it there
+// with CORTEX_3C_SERVER=<v2.184.0 checkout>/server.
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const http = require('node:http');
+const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+
+const root = path.resolve(__dirname, '..');
+const serverSource = process.env.CORTEX_3C_SERVER ? path.resolve(process.env.CORTEX_3C_SERVER) : path.join(root, 'server');
+const password = 'KeyLifecycle-1!';
+
+function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {
+  const bodyString = JSON.stringify(body);
+  const digest = `SHA-256=${crypto.createHash('sha256').update(bodyString).digest('base64')}`;
+  const date = new Date().toUTCString();
+  const signingString = [`(request-target): ${method.toLowerCase()} ${pathname}`, `host: ${host}`, `date: ${date}`, `digest: ${digest}`].join('\n');
+  const signature = crypto.createSign('RSA-SHA256').update(signingString).sign(privateKey, 'base64');
+  return {
+    headers: {
+      'Content-Type': 'application/json', Date: date, Digest: digest,
+      Signature: `keyId="https://${nodeName}/api/federation/identity#main-key",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="${signature}"`,
+    },
+    bodyString,
+  };
+}
+const rsa = () => crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+const p384 = () => crypto.generateKeyPairSync('ec', { namedCurve: 'secp384r1' }).publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+const b64 = (n) => crypto.randomBytes(n).toString('base64');
+const wrapped = () => `${b64(48)}:${b64(12)}`;
+const cipher = () => ({ content: b64(64), nonce: b64(12) });
+const iso = (msAgo) => new Date(Date.now() - msAgo).toISOString();
+const HOUR = 3600 * 1000;
+
+async function fakePeer() {
+  const peer = { got: [], answer: { ok: true, accepted: true, wave: { title: 'Their wave', audience: 'people', encrypted: true, keyVersion: 1 } } };
+  peer.zedKey = p384();
+  peer.srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      let json = {};
+      try { json = JSON.parse(body || '{}'); } catch { /* ignore */ }
+      peer.got.push({ path: req.url, body: json });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/federation/wave-invitations/answer') return res.end(JSON.stringify(peer.answer));
+      if (req.url === '/api/federation/wave-backfill') return res.end(JSON.stringify({ pings: [], hasMore: false }));
+      if (req.url === '/api/federation/e2ee-keys') {
+        return res.end(JSON.stringify({ sealNodeName: 'peer.example', people: (json.userIds || []).includes('u-zed') ? [{ userId: 'u-zed', handle: 'zed', publicKey: peer.zedKey, identityKey: null, statements: [] }] : [] }));
+      }
+      res.end('{"success":true}');
+    });
+  });
+  await new Promise(r => peer.srv.listen(0, '127.0.0.1', r));
+  peer.base = `http://127.0.0.1:${peer.srv.address().port}`;
+  peer.of = (type) => peer.got.filter(m => m.body?.type === type).map(m => m.body.payload);
+  return peer;
+}
+
+/**
+ * Start host.example from a copy of `serverSource`, with `patches` applied to
+ * server.js ([find, replace] pairs, each of which must be found), and run `fn`.
+ */
+async function withHost({ patches = [], dbPatches = [] } = {}, fn) {
+  const c = await import(path.join(root, 'client/crypto.js'));
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-3c-'));
+  const peer = await fakePeer();
+  let child, output = '';
+  try {
+    const serverDir = path.join(temp, 'server');
+    fs.mkdirSync(serverDir);
+    for (const name of fs.readdirSync(serverSource)) {
+      if (/\.(js|sql)$/.test(name) || name === 'package.json') fs.copyFileSync(path.join(serverSource, name), path.join(serverDir, name));
+    }
+    fs.cpSync(path.join(serverSource, 'lib'), path.join(serverDir, 'lib'), { recursive: true });
+    fs.symlinkSync(path.join(root, 'server/node_modules'), path.join(serverDir, 'node_modules'), 'dir');
+    fs.mkdirSync(path.join(serverDir, 'data'));
+    const patch = (file, list) => {
+      const f = path.join(serverDir, file);
+      let src = fs.readFileSync(f, 'utf8');
+      for (const [find, replace] of list) {
+        assert.ok(src.includes(find), `counterfactual: not found in ${file}: ${find.slice(0, 120)}`);
+        src = src.split(find).join(replace);
+      }
+      fs.writeFileSync(f, src);
+    };
+    patch('server.js', patches);
+    patch('database-sqlite.js', dbPatches);
+    fs.appendFileSync(path.join(serverDir, 'server.js'), "\nserver.on('listening', () => console.log('KEYS3C_PORT=' + server.address().port));\n");
+
+    const keys = { 'peer.example': rsa(), 'far.example': rsa(), 'gone.example': rsa() };
+    const dbPath = path.join(serverDir, 'data/farhold.db');
+    const { DatabaseSQLite } = await import(path.join(serverDir, 'database-sqlite.js'));
+    const setup = new DatabaseSQLite({ dbPath });
+    const hash = require(path.join(root, 'server/node_modules/bcryptjs')).hashSync(password, 4);
+    for (const [id, handle] of [['u-admin', 'xadmin'], ['u-alice', 'alice'], ['u-bob', 'bob'], ['u-carol', 'carol'], ['u-dave', 'dave']]) {
+      setup.createUser({ id, handle, email: `${handle}@example.test`, passwordHash: hash, displayName: handle });
+    }
+    setup.db.prepare("UPDATE users SET role = 'user' WHERE id != 'u-admin'").run();
+    setup.db.prepare("UPDATE users SET role = 'admin' WHERE id = 'u-admin'").run();
+    const ours = rsa();
+    setup.setServerIdentity({ nodeName: 'host.example', publicKey: ours.publicKey, privateKey: ours.privateKey });
+    const now = new Date().toISOString();
+    for (const [node, base] of [['peer.example', peer.base], ['far.example', 'http://127.0.0.1:9'], ['gone.example', 'http://127.0.0.1:9']]) {
+      setup.db.prepare(`INSERT INTO federation_nodes (id, node_name, base_url, public_key, status, created_at, protocol_version)
+                        VALUES (?, ?, ?, ?, 'active', ?, 4)`).run(`fed-${node}`, node, base, keys[node].publicKey, now);
+    }
+    setup.db.close();
+
+    child = spawn(process.execPath, ['server.js'], {
+      cwd: serverDir,
+      env: {
+        PATH: process.env.PATH, NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0',
+        USE_SQLITE: 'true', JWT_SECRET: 'isolated-3c-key-lifecycle-000000000',
+        FEDERATION_ENABLED: 'true', FEDERATION_NODE_NAME: 'host.example', SEED_DEMO_DATA: 'false',
+        RATE_LIMIT_API_MAX: '10000', RATE_LIMIT_LOGIN_MAX: '1000',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', b => { output += b; });
+    child.stderr.on('data', b => { output += b; });
+    const deadline = Date.now() + 25000;
+    while (!/KEYS3C_PORT=(\d+)/.test(output)) {
+      if (child.exitCode !== null || Date.now() > deadline) throw new Error('startup failed: ' + output.slice(-4000));
+      await new Promise(r => setTimeout(r, 50));
+    }
+    const host = `127.0.0.1:${output.match(/KEYS3C_PORT=(\d+)/)[1]}`;
+    const base = `http://${host}`;
+    const api = async (method, urlPath, { token, body, stepUp } = {}) => {
+      const res = await fetch(base + urlPath, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(stepUp ? { 'X-Step-Up-Token': stepUp } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      let json = null;
+      try { json = await res.json(); } catch { /* none */ }
+      return { status: res.status, body: json };
+    };
+    const inbox = async (from, type, payload) => {
+      const pathname = '/api/federation/inbox';
+      const body = { id: `env-${crypto.randomUUID()}`, type, payload, protocolVersion: 4 };
+      const { headers, bodyString } = signedRequest({ method: 'POST', pathname, host, body, privateKey: keys[from].privateKey, nodeName: from });
+      const res = await fetch(base + pathname, { method: 'POST', headers, body: bodyString });
+      assert.notEqual(res.status, 401, 'signature rejected — the fixture is wrong');
+      let json = null;
+      try { json = await res.json(); } catch { /* none */ }
+      return { status: res.status, body: json };
+    };
+    const signed = async (from, pathname, body) => {
+      const { headers, bodyString } = signedRequest({ method: 'POST', pathname, host, body, privateKey: keys[from].privateKey, nodeName: from });
+      const res = await fetch(base + pathname, { method: 'POST', headers, body: bodyString });
+      let json = null;
+      try { json = await res.json(); } catch { /* none */ }
+      return { status: res.status, body: json };
+    };
+    const settle = () => new Promise(r => setTimeout(r, 700));
+    const raw = (sql, ...args) => {
+      const d = new (require(path.join(root, 'server/node_modules/better-sqlite3')))(dbPath);
+      try { return d.prepare(sql)[/^\s*select/i.test(sql) ? 'all' : 'run'](...args); } finally { d.close(); }
+    };
+    const login = async (handle) => (await api('POST', '/api/auth/login', { body: { handle, password } })).body.token;
+    const tokens = {};
+    const enc = {};
+    for (const h of ['alice', 'bob', 'carol', 'dave']) {
+      tokens[h] = await login(h);
+      enc[h] = await c.setupUserE2EE(password);
+      await api('POST', '/api/e2ee/keys/register', { token: tokens[h], body: { publicKey: enc[h].publicKey, encryptedPrivateKey: enc[h].encryptedPrivateKey, salt: enc[h].salt } });
+    }
+    tokens.admin = await login('xadmin');
+    const accept = async (who) => {
+      const inv = ((await api('GET', '/api/wave-invitations', { token: tokens[who] })).body?.invitations || [])[0];
+      assert.ok(inv, `no invitation for ${who}`);
+      return api('POST', `/api/wave-invitations/${inv.id}/accept`, { token: tokens[who] });
+    };
+    // alice's encrypted wave with `local` people here (invited, then accepting) and `remote` ones elsewhere
+    const makeWave = async ({ local = [], remote = [] } = {}) => {
+      const w = await api('POST', '/api/waves', { token: tokens.alice, body: {
+        title: 'Lifecycle', privacy: 'private', participants: [...local, ...remote], encrypted: true,
+        keyDistribution: [{ userId: null, encryptedWaveKey: wrapped(), senderPublicKey: enc.alice.publicKey },
+          ...local.map(h => ({ userId: `u-${h}`, encryptedWaveKey: wrapped(), senderPublicKey: enc.alice.publicKey }))],
+      } });
+      assert.equal(w.status, 201, `wave not created: ${JSON.stringify(w.body)}`);
+      for (const h of local) assert.equal((await accept(h)).status, 200);
+      return w.body.id;
+    };
+    const rotate = (waveId, { version, local = [], remote = [], ifNeeded } = {}) => api('POST', `/api/waves/${waveId}/key/rotate`, { token: tokens.alice, body: {
+      keyVersion: version, ...(ifNeeded ? { ifNeeded: true } : {}),
+      keyDistribution: [{ userId: null, encryptedWaveKey: wrapped(), senderPublicKey: enc.alice.publicKey, format: 2 },
+        ...local.map(h => ({ userId: `u-${h}`, encryptedWaveKey: wrapped(), senderPublicKey: enc.alice.publicKey, format: 2 })),
+        ...remote.map(([nodeName, userId]) => ({ remote: { nodeName, userId }, encryptedWaveKey: wrapped(), senderPublicKey: enc.alice.publicKey, format: 2 }))],
+    } });
+    const keyRows = (waveId, userId) => raw('SELECT key_version AS v FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? ORDER BY key_version', waveId, userId).map(x => x.v);
+    const version = (waveId) => raw('SELECT current_key_version AS v FROM wave_key_metadata WHERE wave_id = ?', waveId)[0]?.v;
+    // host holds a copy of peer's wave `originId`, accepted by bob
+    const takeCopy = async (originId, { encrypted = true, keyVersion = 1 } = {}) => {
+      peer.answer = { ok: true, accepted: true, wave: { title: 'Their wave', audience: 'people', encrypted, keyVersion } };
+      await inbox('peer.example', 'wave_invite', { wave: { id: originId, title: 'Their wave', encrypted }, participants: [], invitedUserHandle: 'bob', invitedBy: { id: 'u-zed', handle: 'zed', displayName: 'Zed' }, memberCount: 1 });
+      const acc = await accept('bob');
+      assert.equal(acc.status, 200, `copy not accepted: ${JSON.stringify(acc.body)}`);
+      await settle();
+      return acc.body.wave.id;
+    };
+    const zedAccepts = async (waveId) => {
+      const a = await signed('peer.example', '/api/federation/wave-invitations/answer', { originWaveId: waveId, handle: 'zed', accepted: true, user: { id: 'u-zed', displayName: 'Zed' } });
+      assert.equal(a.status, 200, `zed's acceptance: ${JSON.stringify(a.body)}`);
+    };
+    return await fn({ api, inbox, signed, raw, settle, peer, tokens, enc, makeWave, rotate, keyRows, version, takeCopy, zedAccepts, accept, logs: () => output });
+  } finally {
+    if (child && child.exitCode === null) child.kill('SIGTERM');
+    peer.srv.close();
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------- F1
+
+async function f1Local(h) {
+  const { api, tokens, makeWave, rotate } = h;
+  const waveId = await makeWave({ local: ['bob'] });
+  const r = {};
+  const first = await api('POST', '/api/pings', { token: tokens.bob, body: { wave_id: waveId, ...cipher(), encrypted: true, keyVersion: 1, format: 2 } });
+  r.beforeRenewal = first.status;
+  // bob leaves: the wave is renewed without him (v2); carol never was in it
+  const renewed = await rotate(waveId, { version: 2, local: ['bob'] });
+  r.renewed = renewed.status;
+  // A device that missed the renewal seals with version 1
+  const stale = await api('POST', '/api/pings', { token: tokens.bob, body: { wave_id: waveId, ...cipher(), encrypted: true, keyVersion: 1, format: 2 } });
+  r.staleSend = { status: stale.status, code: stale.body?.code || null };
+  const edit = await api('PUT', `/api/pings/${first.body?.id}`, { token: tokens.bob, body: { ...cipher(), encrypted: true, keyVersion: 1, format: 2 } });
+  r.staleEdit = { status: edit.status, code: edit.body?.code || null };
+  const current = await api('POST', '/api/pings', { token: tokens.bob, body: { wave_id: waveId, ...cipher(), encrypted: true, keyVersion: 2, format: 2 } });
+  r.currentSend = current.status;
+  const future = await api('POST', '/api/pings', { token: tokens.bob, body: { wave_id: waveId, ...cipher(), encrypted: true, keyVersion: 3, format: 2 } });
+  r.futureSend = future.status;
+  return r;
+}
+
+async function f1Remote(h) {
+  const { inbox, raw, settle, makeWave, rotate, zedAccepts } = h;
+  const waveId = await makeWave({ remote: ['@zed@peer.example'] });
+  await settle();
+  await zedAccepts(waveId);
+  const r = {};
+  const renewed = await rotate(waveId, { version: 2, remote: [['peer.example', 'u-zed']] });
+  r.renewed = renewed.status;
+  // The renewal was made an hour ago
+  raw('UPDATE wave_encryption_keys SET created_at = ? WHERE wave_id = ? AND key_version = 2', iso(HOUR), waveId);
+  raw('UPDATE wave_key_metadata SET last_rotated_at = ? WHERE wave_id = ?', iso(HOUR), waveId);
+  try { raw('UPDATE wave_key_versions SET made_at = ? WHERE wave_id = ? AND key_version = 2', iso(HOUR), waveId); } catch { /* v2.184.0 has no such table */ }
+  const send = (id, createdAt, keyVersion) => inbox('peer.example', 'new_ping', {
+    originWaveId: waveId, author: { id: 'u-zed', handle: 'zed', nodeName: 'peer.example', displayName: 'Zed' },
+    ping: { id, ...cipher(), encrypted: true, keyVersion, format: 2, createdAt },
+  });
+  const held = (id) => raw('SELECT COUNT(*) AS n FROM remote_pings WHERE id = ?', id)[0].n;
+  // Sealed with version 1 two hours ago, before the renewal: taken
+  await send('zp-before', iso(2 * HOUR), 1);
+  // Sealed with version 1 a minute ago, long after it: refused
+  const after = await send('zp-after', iso(60 * 1000), 1);
+  // At the current version: taken
+  await send('zp-current', iso(60 * 1000), 2);
+  r.before = held('zp-before');
+  r.after = { held: held('zp-after'), rejected: !!after.body?.rejected };
+  r.current = held('zp-current');
+  // An edit at version 1, made now, of a ping it holds
+  const edit = await inbox('peer.example', 'ping_edited', {
+    originWaveId: waveId, pingId: 'zp-current', ...cipher(), encrypted: true, keyVersion: 1, format: 2, editedAt: iso(30 * 1000), version: 2,
+  });
+  r.staleEdit = { version: raw('SELECT key_version AS v FROM remote_pings WHERE id = ?', 'zp-current')[0]?.v, rejected: !!edit.body?.rejected };
+  return r;
+}
+
+test('[3C F1] after a renewal, a send or edit here at the older version is refused', { timeout: 180000 }, async () => {
+  const r = await withHost({}, f1Local);
+  assert.equal(r.beforeRenewal, 201);
+  assert.equal(r.renewed, 200);
+  assert.deepEqual(r.staleSend, { status: 409, code: 'KEY_RENEWED' }, 'a ping sealed with the old version was taken');
+  assert.deepEqual(r.staleEdit, { status: 409, code: 'KEY_RENEWED' }, 'an edit sealed with the old version was taken');
+  assert.equal(r.currentSend, 201);
+  assert.equal(r.futureSend, 400, 'a version beyond the current is refused, as before');
+});
+
+test('[3C F1] from another server, an old-version ping made after the renewal is refused, one made before it taken', { timeout: 180000 }, async () => {
+  const r = await withHost({}, f1Remote);
+  assert.equal(r.renewed, 200);
+  assert.equal(r.before, 1, 'sealed before the renewal: taken');
+  assert.deepEqual(r.after, { held: 0, rejected: true }, 'sealed with the old version an hour after the renewal: taken');
+  assert.equal(r.current, 1);
+  assert.deepEqual(r.staleEdit, { version: 2, rejected: true }, 'an edit sealed with the old version after the renewal: applied');
+});
+
+// ---------------------------------------------------------------- F2
+
+async function f2(h) {
+  const { api, raw, tokens, makeWave, rotate, keyRows } = h;
+  const waveId = await makeWave({ local: ['bob', 'carol'] });
+  const r = {};
+  // Not a member: never
+  const stranger = await rotate(waveId, { version: 2, local: ['bob', 'carol', 'dave'] });
+  r.stranger = { status: stranger.status, daveKeys: keyRows(waveId, 'u-dave') };
+  // carol's keys can't be checked on alice's device: left out
+  const partial = await rotate(waveId, { version: 2, local: ['bob'] });
+  r.partial = { status: partial.status, version: partial.body?.newKeyVersion };
+  r.carol = { keys: keyRows(waveId, 'u-carol'),
+    asked: raw("SELECT COUNT(*) AS n FROM wave_key_requests WHERE wave_id = ? AND requester_id = 'u-carol' AND status = 'pending'", waveId)[0].n };
+  // ...and alice's device sees it, to answer when it can check carol's keys
+  const open = (await api('GET', '/api/e2ee/key-requests', { token: tokens.bob })).body?.requests || [];
+  r.offered = open.filter(q => q.waveId === waveId && q.requesterId === 'u-carol').map(q => q.versions);
+  // Without the rotator's own key: refused
+  const noSelf = await api('POST', `/api/waves/${waveId}/key/rotate`, { token: tokens.alice, body: { keyVersion: 3, keyDistribution: [
+    { userId: 'u-bob', encryptedWaveKey: wrapped(), senderPublicKey: h.enc.alice.publicKey, format: 2 }] } });
+  r.noSelf = noSelf.status;
+  return r;
+}
+
+test('[3C F2] a renewal may leave out a member the device can\'t wrap for, who is then asked for', { timeout: 180000 }, async () => {
+  const r = await withHost({}, f2);
+  assert.equal(r.stranger.status, 409, 'someone not in the wave is never given the key');
+  assert.deepEqual(r.stranger.daveKeys, []);
+  assert.deepEqual(r.partial, { status: 200, version: 2 }, 'one member left out blocked the renewal');
+  assert.deepEqual(r.carol, { keys: [1], asked: 1 }, 'the member left out was not asked for');
+  assert.deepEqual(r.offered, [[2]]);
+  assert.equal(r.noSelf, 409, 'the rotator must give themselves the key');
+});
+
+// ---------------------------------------------------------------- F3
+
+async function f3(h) {
+  const { inbox, raw, takeCopy } = h;
+  const copyId = await takeCopy('their-f3', { keyVersion: 2 });
+  const r = {};
+  const relay = (round) => inbox('peer.example', 'wave_key_request_relay', {
+    originWaveId: 'their-f3', requestId: 'R1', round, user: { id: 'u-yan', handle: 'yan', nodeName: 'far.example' }, versions: [1, 2],
+  });
+  const settled = (round) => inbox('peer.example', 'wave_key_request_settled', { originWaveId: 'their-f3', requestId: 'R1', round });
+  const state = () => raw("SELECT status FROM remote_wave_key_requests WHERE wave_id = ? AND origin_request_id = 'R1'", copyId)[0]?.status;
+  await relay(1);
+  r.first = state();
+  // Round 1 settled at the wave's server and round 2 opened, with the same id;
+  // round 2's relay arrives first, round 1's "settled" late
+  await relay(2);
+  await settled(1);
+  r.lateSettle = state();
+  await settled(2);
+  r.settled = state();
+  // A late relay of round 1 doesn't open it again
+  await relay(1);
+  r.lateRelay = state();
+  // Without rounds (a server before 3C), as before
+  await inbox('peer.example', 'wave_key_request_relay', { originWaveId: 'their-f3', requestId: 'R2', user: { id: 'u-yan2', handle: 'yan2', nodeName: 'far.example' }, versions: [1] });
+  await inbox('peer.example', 'wave_key_request_settled', { originWaveId: 'their-f3', requestId: 'R2' });
+  r.unnumbered = raw("SELECT status FROM remote_wave_key_requests WHERE wave_id = ? AND origin_request_id = 'R2'", copyId)[0]?.status;
+  return r;
+}
+
+test('[3C F3] a late settle or relay of an earlier round leaves a relayed key request\'s current round alone', { timeout: 180000 }, async () => {
+  const r = await withHost({}, f3);
+  assert.equal(r.first, 'pending');
+  assert.equal(r.lateSettle, 'pending', 'a late "settled" of round 1 closed round 2');
+  assert.equal(r.settled, 'granted');
+  assert.equal(r.lateRelay, 'granted', 'a late relay of round 1 opened a settled round 2 again');
+  assert.equal(r.unnumbered, 'granted');
+});
+
+// ---------------------------------------------------------------- F4
+
+async function f4(h) {
+  const { inbox, raw, peer, takeCopy, keyRows, version } = h;
+  const copyId = await takeCopy('their-f4', { encrypted: false });
+  const r = {};
+  const rotation = { originWaveId: 'their-f4', keyVersion: 2, keys: [{ userId: 'u-bob', encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } };
+  const grant = { originWaveId: 'their-f4', userId: 'u-bob', keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } };
+  // Both arrive before wave_encrypted
+  const early = await inbox('peer.example', 'wave_key_rotated', rotation);
+  const earlyGrant = await inbox('peer.example', 'wave_key_grant', grant);
+  r.early = { rotation: early.status, code: early.body?.code || null, grant: earlyGrant.status, grantCode: earlyGrant.body?.code || null, keys: keyRows(copyId, 'u-bob') };
+  await inbox('peer.example', 'wave_encrypted', { originWaveId: 'their-f4', keyVersion: 1, servers: ['peer.example', 'host.example'] });
+  // The sender's retries
+  await inbox('peer.example', 'wave_key_rotated', rotation);
+  await inbox('peer.example', 'wave_key_grant', grant);
+  r.after = { version: version(copyId), keys: keyRows(copyId, 'u-bob'),
+    flag: raw('SELECT encrypted FROM waves WHERE id = ?', copyId)[0]?.encrypted };
+  return r;
+}
+
+test('[3C F4] a renewal or grant that reaches a copy before it is encrypted waits for it', { timeout: 180000 }, async () => {
+  const r = await withHost({}, f4);
+  assert.deepEqual(r.early, { rotation: 409, code: 'NOT_YET', grant: 409, grantCode: 'NOT_YET', keys: [] }, 'a renewal before the copy was encrypted was dropped');
+  assert.deepEqual(r.after, { version: 2, keys: [1, 2], flag: 1 });
+});
+
+// ---------------------------------------------------------------- F5
+
+async function f5(h) {
+  const { api, raw, tokens } = h;
+  const r = {};
+  const node = (name) => raw('SELECT id, status, base_url AS url FROM federation_nodes WHERE node_name = ?', name)[0];
+  const far = node('far.example');
+  const gone = node('gone.example');
+  const without = {};
+  for (const [label, method, p, body] of [
+    ['suspend', 'PUT', `/api/admin/federation/nodes/${far.id}`, { status: 'suspended' }],
+    ['block', 'PUT', `/api/admin/federation/nodes/${far.id}`, { status: 'blocked' }],
+    ['address', 'PUT', `/api/admin/federation/nodes/${far.id}`, { baseUrl: 'http://127.0.0.1:8' }],
+    ['unpair', 'DELETE', `/api/admin/federation/nodes/${gone.id}`, undefined],
+  ]) {
+    const res = await api(method, p, { token: tokens.admin, body });
+    without[label] = `${res.status}:${res.body?.code || ''}`;
+  }
+  r.without = without;
+  r.unchanged = { far: node('far.example').status, url: node('far.example').url, gone: !!node('gone.example') };
+  // A wrong password gives no proof
+  r.wrongPassword = (await api('POST', '/api/auth/step-up', { token: tokens.admin, body: { password: 'nope' } })).status;
+  const proof = (await api('POST', '/api/auth/step-up', { token: tokens.admin, body: { password } })).body?.stepUpToken;
+  // Someone else's proof doesn't count
+  const alicesProof = (await api('POST', '/api/auth/step-up', { token: tokens.alice, body: { password } })).body?.stepUpToken;
+  r.othersProof = (await api('PUT', `/api/admin/federation/nodes/${far.id}`, { token: tokens.admin, stepUp: alicesProof, body: { status: 'suspended' } })).status;
+  const withIt = {};
+  for (const [label, method, p, body] of [
+    ['suspend', 'PUT', `/api/admin/federation/nodes/${far.id}`, { status: 'suspended' }],
+    ['restore', 'PUT', `/api/admin/federation/nodes/${far.id}`, { status: 'active' }],
+    ['block', 'PUT', `/api/admin/federation/nodes/${far.id}`, { status: 'blocked' }],
+    ['unpair', 'DELETE', `/api/admin/federation/nodes/${gone.id}`, undefined],
+  ]) {
+    withIt[label] = (await api(method, p, { token: tokens.admin, stepUp: proof, body })).status;
+  }
+  r.withIt = withIt;
+  r.after = { far: node('far.example').status, gone: !!node('gone.example') };
+  // A non-admin with a proof is still refused
+  r.notAdmin = (await api('PUT', `/api/admin/federation/nodes/${far.id}`, { token: tokens.alice, stepUp: alicesProof, body: { status: 'active' } })).status;
+  return r;
+}
+
+test('[3C F5] suspending, blocking, restoring, readdressing and unpairing an ally need step-up', { timeout: 180000 }, async () => {
+  const r = await withHost({}, f5);
+  assert.deepEqual(r.without, { suspend: '401:STEP_UP_REQUIRED', block: '401:STEP_UP_REQUIRED', address: '401:STEP_UP_REQUIRED', unpair: '401:STEP_UP_REQUIRED' }, 'a trust change went through on a session alone');
+  assert.deepEqual(r.unchanged, { far: 'active', url: 'http://127.0.0.1:9', gone: true });
+  assert.equal(r.wrongPassword, 401);
+  assert.equal(r.othersProof, 401);
+  assert.deepEqual(r.withIt, { suspend: 200, restore: 200, block: 200, unpair: 200 });
+  assert.deepEqual(r.after, { far: 'blocked', gone: false });
+  assert.equal(r.notAdmin, 403);
+});
+
+// ---------------------------------------------------------------- K1 (holds; delayed cases)
+
+async function k1(h) {
+  const { api, inbox, raw, settle, peer, tokens, makeWave, takeCopy, keyRows, zedAccepts } = h;
+  const r = {};
+  // Origin: zed asked for the key, then left; a grant made after that stores and sends nothing
+  const waveId = await makeWave({ remote: ['@zed@peer.example'] });
+  await settle();
+  await zedAccepts(waveId);
+  await inbox('peer.example', 'wave_key_request', { originWaveId: waveId, user: { id: 'u-zed', handle: 'zed' }, versions: [1] });
+  const req = ((await api('GET', '/api/e2ee/key-requests', { token: tokens.alice })).body.requests || []).find(q => q.remote?.userId === 'u-zed');
+  await inbox('peer.example', 'wave_member_left', { originWaveId: waveId, handle: 'zed', remaining: 0 });
+  peer.got.length = 0;
+  const late = await api('POST', `/api/waves/${waveId}/key-grant-remote`, { token: tokens.alice, body: {
+    requestId: req.requestId, senderPublicKey: h.enc.alice.publicKey, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }] } });
+  await settle();
+  r.originGrant = { status: late.status, sent: peer.of('wave_key_grant').length };
+  // Copy: bob left; a renewal and a grant made before that, delivered after, store nothing for him
+  const copyId = await takeCopy('their-k1', { keyVersion: 1 });
+  const left = await api('DELETE', `/api/waves/${copyId}/participants/u-bob`, { token: tokens.bob });
+  r.left = left.status;
+  await inbox('peer.example', 'wave_key_rotated', { originWaveId: 'their-k1', keyVersion: 2, keys: [{ userId: 'u-bob', encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+  await inbox('peer.example', 'wave_key_grant', { originWaveId: 'their-k1', userId: 'u-bob', keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+  r.copyKeys = raw('SELECT COUNT(*) AS n FROM waves WHERE id = ?', copyId)[0].n ? keyRows(copyId, 'u-bob') : 'copy deleted';
+  return r;
+}
+
+test('[3C K1] a grant or renewal made before a removal and delivered after it gives the removed person nothing', { timeout: 180000 }, async () => {
+  const r = await withHost({}, k1);
+  assert.deepEqual(r.originGrant, { status: 403, sent: 0 });
+  assert.equal(r.left, 200);
+  assert.ok(r.copyKeys === 'copy deleted' || (Array.isArray(r.copyKeys) && r.copyKeys.length === 0), `bob was given keys after leaving: ${JSON.stringify(r.copyKeys)}`);
+});
+
+// ---------------------------------------------------------------- H1
+
+test('[3C H1] a wrapped key row is never overwritten', { timeout: 60000 }, async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-3c-h1-'));
+  try {
+    const { DatabaseSQLite } = await import(path.join(serverSource, 'database-sqlite.js'));
+    const db = new DatabaseSQLite({ dbPath: path.join(temp, 'h1.db') });
+    db.createUser({ id: 'u-a', handle: 'a', email: 'a@example.test', passwordHash: 'x', displayName: 'a' });
+    db.db.prepare("INSERT INTO waves (id, title, privacy, created_by, created_at, updated_at) VALUES ('w1', 't', 'private', 'u-a', ?, ?)").run(new Date().toISOString(), new Date().toISOString());
+    const first = wrapped();
+    db.createWaveEncryptionKey('w1', 'u-a', first, p384(), 1, null, 2, { userId: 'u-a' });
+    db.createWaveEncryptionKey('w1', 'u-a', wrapped(), p384(), 1, null, 1, { userId: 'u-b' });
+    const row = db.db.prepare('SELECT encrypted_wave_key AS k, format, sender_user_id AS s FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version = 1').get('w1', 'u-a');
+    db.db.close();
+    assert.deepEqual(row, { k: first, format: 2, s: 'u-a' }, 'a second write replaced the wrapped key');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
