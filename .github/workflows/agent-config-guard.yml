@@ -7,16 +7,23 @@
 # folder-open tasks) and a step injected into CI workflows. Each commit reused
 # the previous commit's message and date, so the log looked unchanged.
 #
-# This fails a pull request that adds, changes or removes any such file unless
-# it carries the label `agent-config-reviewed`, which someone adds after
-# reading the change. It makes such a change impossible to miss in review; it
-# is not a barrier against someone who holds a token with write access (they
-# can add the label too), which is why tokens are kept narrow as well.
+# This fails a pull request that adds, changes, renames or removes any such
+# file unless it carries the label `agent-config-reviewed`, which someone adds
+# after reading the change. It makes such a change impossible to miss in
+# review; it is not a barrier against someone who holds a token with write
+# access (they can add the label too), which is why tokens are kept narrow.
+#
+# pull_request_target, so the guard that runs is always the target branch's
+# copy: on pull_request a pull request runs its own edited workflow, and could
+# rewrite the guard to pass. Nothing from the pull request is checked out or
+# run here; the list of changed files comes from the API, with a read-only
+# token, and is only compared against a pattern. Keep it that way: never add
+# a checkout of the pull request's code to this workflow.
 
 name: Agent config guard
 
 on:
-  pull_request:
+  pull_request_target:
     branches: [develop, qa, master]
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
@@ -26,6 +33,7 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   guard:
@@ -33,28 +41,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
       - name: Look for changes to files agents, editors or CI run
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
           REVIEWED: ${{ contains(github.event.pull_request.labels.*.name, 'agent-config-reviewed') }}
         run: |
+          set -eo pipefail
           # Paths that run code or steer an agent without anyone typing a
           # command: agent settings and hooks, editor tasks, MCP servers, CI,
           # npm configuration, git hook managers, and agent instruction files.
           pattern='(^|/)(\.claude|\.gemini|\.cursor|\.vscode|\.github|\.husky|\.devcontainer)/|(^|/)(\.mcp\.json|\.npmrc|\.yarnrc(\.yml)?|CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules)$'
-          changed=$(git diff --name-only "$BASE...$HEAD" | grep -E "$pattern" || true)
+          # Both sides of a rename count: moving a hook file in or out is a change.
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')
+          changed=$(printf '%s\n' "$files" | grep -E "$pattern" | sort -u || true)
           if [ -z "$changed" ]; then
             echo "No agent, editor, CI or npm configuration changed."
             exit 0
           fi
           echo "This pull request changes files that agents, editors or CI act on:"
-          echo "$changed" | sed 's/^/  /'
+          printf '%s\n' "$changed" | sed 's/^/  /'
           if [ "$REVIEWED" = "true" ]; then
             echo "Labelled agent-config-reviewed: accepted."
             exit 0
