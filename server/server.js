@@ -6457,10 +6457,13 @@ function allyHasStanding(node) {
 /**
  * Review 3C round 2: the trust a federation node holds here (which record,
  * its status, its key), to tell whether it changed while a route waited on
- * the network.
+ * the network. Round 3: and its address. A handshake or acceptance fetches
+ * the identity from the address it began with; if another admin moved the
+ * node meanwhile, that answer is from an endpoint no longer on record, and
+ * an acceptance would also write the old address back.
  */
 function federationTrustOf(node) {
-  return node ? JSON.stringify([node.id, node.status, node.publicKey || null]) : null;
+  return node ? JSON.stringify([node.id, node.status, node.publicKey || null, node.baseUrl || null]) : null;
 }
 
 /**
@@ -22934,7 +22937,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           break;
         }
         const current = db.getWaveKeyVersion(ours.id);
-        const versions = (Array.isArray(rqVersions) ? rqVersions : []).filter(v => Number.isInteger(v) && v >= 1 && v <= current).slice(0, 1000);
+        const versions = newestKeyVersions((Array.isArray(rqVersions) ? rqVersions : []).filter(v => Number.isInteger(v) && v >= 1 && v <= current));
         if (!versions.length) break;
         const handle = typeof rqUser.handle === 'string' ? rqUser.handle.slice(0, 100) : null;
         const requestId = db.upsertRemoteWaveKeyRequest(ours.id, sourceNode.nodeName, rqId, handle, versions);
@@ -22967,7 +22970,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         const ally = db.getFederationNodeByName(node);
         if (!ally || ally.status !== 'active' || (ally.protocolVersion || 1) < 3) break;
         const current = db.getWaveKeyVersion(copy.id);
-        const asked = (Array.isArray(rVersions) ? rVersions : []).filter(v => Number.isInteger(v) && v >= 1).slice(0, 1000);
+        const asked = newestKeyVersions((Array.isArray(rVersions) ? rVersions : []).filter(v => Number.isInteger(v) && v >= 1));
         // Review 3C: a version this copy hasn't heard of yet (its renewal is
         // still on the way; messages arrive in any order) is not yet: tried
         // again later. Until then it was dropped, and nobody here offered it.
@@ -23002,7 +23005,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // From it only; the copy becomes encrypted at its version, and its
         // people here ask for the key.
         const { originWaveId: eWave, keyVersion: eVersion, servers: eServers } = payload || {};
-        const copy = typeof eWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, eWave);
+        // Review 3C round 3: a copy someone here is still joining is waited
+        // for. The wave's server may have accepted them into it unencrypted
+        // and then encrypted it before the copy is made here from that
+        // earlier answer; dropping this left the copy plain for good.
+        const copy = typeof eWave === 'string' && copyOrNotYet(sourceNode.nodeName, eWave);
         if (!copy || copy.federationState !== 'participant' || db.isWaveEncrypted(copy.id)) break;
         db.setWaveEncrypted(copy.id, true);
         db.setWaveKeyVersion(copy.id, validKeyVersion(eVersion) ? eVersion : 1);
@@ -23027,8 +23034,13 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // Only from the wave's server, only into an encrypted copy, only
         // ciphertext, and only over a plain ping of that copy.
         const { originWaveId: rWave, pings: rPings } = payload || {};
-        const copy = typeof rWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, rWave);
-        if (!copy || copy.federationState !== 'participant' || !db.isWaveEncrypted(copy.id) || !Array.isArray(rPings)) break;
+        const copy = typeof rWave === 'string' && copyOrNotYet(sourceNode.nodeName, rWave);
+        if (!copy || copy.federationState !== 'participant' || !Array.isArray(rPings)) break;
+        // Review 3C round 3: the wave's server re-encrypts only once the wave
+        // is encrypted, so a copy still plain here has its wave_encrypted on
+        // the way (or being tried again): wait for it. Dropping this left the
+        // earlier pings here in plain text.
+        if (!db.isWaveEncrypted(copy.id)) throw new FederationNotYet('the copy is not encrypted yet, for re-encrypted pings');
         let replaced = 0;
         for (const item of rPings.slice(0, 200)) {
           if (typeof item?.id !== 'string' || item.id.length > 100) continue;
@@ -29326,12 +29338,35 @@ app.post('/api/waves/:id/key-grant', authenticateToken, (req, res) => {
 // itself, through its own server, and checks their signed statement. Each
 // server stores wrapped keys only for its own people.
 
+// The most key versions one request names; the wave's server and a relay
+// take no more than this.
+const MAX_KEY_REQUEST_VERSIONS = 1000;
+
+/**
+ * Review 3C round 3: at most MAX_KEY_REQUEST_VERSIONS of `versions`, the
+ * newest, in ascending order. Keeping the first ones instead dropped the
+ * current key when more were asked for (a copy whose version jumped ahead).
+ */
+function newestKeyVersions(versions) {
+  return [...new Set(versions)].sort((a, b) => b - a).slice(0, MAX_KEY_REQUEST_VERSIONS).sort((a, b) => a - b);
+}
+
+/**
+ * The versions of a copy's key someone here lacks, newest first up to
+ * MAX_KEY_REQUEST_VERSIONS (returned ascending). Review 3C round 3: a copy's
+ * version can jump far ahead (up to MAX_KEY_VERSION), so this no longer
+ * lists every version from 1: it walks down from the current one and stops
+ * at the limit, so the current key is always asked for and the work is
+ * bounded. Older ones still lacking are named by the next request (a
+ * device asks when a ping sealed with one it lacks won't open, once a
+ * session per wave).
+ */
 function copyMissingKeyVersions(waveId, userId) {
   const current = db.getWaveKeyVersion(waveId);
   const held = new Set(db.getAllWaveKeysForUser(waveId, userId).map(k => k.keyVersion));
   const missing = [];
-  for (let v = 1; v <= current; v++) if (!held.has(v)) missing.push(v);
-  return missing;
+  for (let v = current; v >= 1 && missing.length < MAX_KEY_REQUEST_VERSIONS; v--) if (!held.has(v)) missing.push(v);
+  return missing.reverse();
 }
 
 function forwardKeyRequest(copy, requester, versions) {

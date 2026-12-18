@@ -23,6 +23,10 @@
 //       refused; a relay before encryption, or anything before its copy is
 //       made, waits; a block made while a pairing waits is not overwritten
 //       (these fail on ae1711e: CORTEX_3C_SERVER=<ae1711e checkout>/server)
+//   R3-1..3 (third review) the encryption notice and re-encrypted pings
+//       wait for a copy being made, or for its encryption; an address
+//       changed while a pairing waits stands; a key request names at most
+//       1,000 versions, the newest (these fail on 765203a)
 //
 // Every [3C Fn] check fails on v2.184.0 for its stated reason; run it there
 // with CORTEX_3C_SERVER=<v2.184.0 checkout>/server.
@@ -862,6 +866,129 @@ test('[3C R2-4] a block made while a pairing waits on the network is not overwri
   assert.deepEqual(r.undisturbed, { status: 200, node: 'active' });
 });
 
+// ---------------------------------------------------------------- review 3C, round 3
+
+const code = (res) => `${res.status}:${res.body?.code || (res.body?.rejected ? 'rejected' : '')}`;
+const pause = (ms) => new Promise(res => setTimeout(res, ms));
+
+/** R3-1: the encryption notice, and re-encrypted pings, ahead of the copy or of its encryption. */
+async function r3Encrypted(h) {
+  const { inbox, raw, peer, accept, takeCopy } = h;
+  const encrypted = (id) => [1, 2].includes(raw('SELECT encrypted FROM waves WHERE id = ?', id)[0]?.encrypted);
+  const notice = (wave) => inbox('peer.example', 'wave_encrypted', { originWaveId: wave, keyVersion: 1, servers: ['peer.example', 'host.example'] });
+  const r = {};
+  // The wave's server accepted bob while the wave was plain, and its answer
+  // is on the way; meanwhile it encrypts the wave and re-encrypts its pings
+  peer.answer = { ok: true, accepted: true, wave: { title: 'Their wave', audience: 'people', encrypted: false } };
+  await inbox('peer.example', 'wave_invite', { wave: { id: 'their-r3e', title: 'Their wave', encrypted: false }, participants: [], invitedUserHandle: 'bob', invitedBy: { id: 'u-zed', handle: 'zed', displayName: 'Zed' }, memberCount: 1 });
+  peer.delays = { '/api/federation/wave-invitations/answer': 1500 };
+  const joining = accept('bob');
+  await pause(500);
+  const early = { notice: code(await notice('their-r3e')), pings: code(await inbox('peer.example', 'pings_reencrypted', { originWaveId: 'their-r3e', pings: [{ id: 'r3e-zed', ...cipher(), keyVersion: 1 }] })) };
+  const acc = await joining;
+  peer.delays = {};
+  r.early = { joined: acc.status, ...early };
+  // The sender tries again only if it was told "not yet"
+  if (early.notice === '409:NOT_YET') await notice('their-r3e');
+  r.copyEncrypted = encrypted(acc.body?.wave?.id);
+  // A copy that exists but is still plain: its notice comes after the pings
+  const plain = await takeCopy('their-r3p', { encrypted: false });
+  await inbox('peer.example', 'new_ping', { originWaveId: 'their-r3p', author: { id: 'u-zed', handle: 'zed', nodeName: 'peer.example', displayName: 'Zed' }, ping: { id: 'r3p-zed', content: 'zed in the clear', createdAt: new Date().toISOString() } });
+  const sealedText = cipher();
+  const batch = () => inbox('peer.example', 'pings_reencrypted', { originWaveId: 'their-r3p', pings: [{ id: 'r3p-zed', ...sealedText, keyVersion: 1 }] });
+  const zed = () => raw("SELECT encrypted, content FROM remote_pings WHERE id = 'r3p-zed'")[0];
+  const first = code(await batch());
+  r.plainCopy = { batch: first, stillPlain: zed()?.content === 'zed in the clear' };
+  await notice('their-r3p');
+  if (first === '409:NOT_YET') await batch();
+  r.replaced = encrypted(plain) && zed()?.encrypted === 1 && zed()?.content === sealedText.content;
+  // No copy and nobody joining: nothing to wait for
+  r.nobody = code(await notice('their-none'));
+  return r;
+}
+
+test('[3C R3-1] an encryption notice, or re-encrypted pings, ahead of the copy or of its encryption wait for it', { timeout: 180000 }, async () => {
+  const r = await withHost({}, r3Encrypted);
+  assert.deepEqual(r.early, { joined: 200, notice: '409:NOT_YET', pings: '409:NOT_YET' }, 'a notice for a copy being made was dropped');
+  assert.equal(r.copyEncrypted, true, 'the copy made from the earlier answer stayed plain');
+  assert.deepEqual(r.plainCopy, { batch: '409:NOT_YET', stillPlain: true }, 're-encrypted pings before the notice were dropped');
+  assert.equal(r.replaced, true);
+  assert.equal(r.nobody, '200:');
+});
+
+/** R3-2: an address changed while a pairing waits on the network. */
+async function r3Address(h) {
+  const { api, raw, peer, tokens, stepUp } = h;
+  const node = () => raw("SELECT id, status, base_url AS url, public_key AS key FROM federation_nodes WHERE node_name = 'far.example'")[0];
+  const pending = () => raw("UPDATE federation_nodes SET status = 'pending', base_url = ?, public_key = ? WHERE node_name = 'far.example'", peer.base, h.keys['far.example'].publicKey);
+  const moved = 'http://127.0.0.1:9';
+  const newKey = rsa().publicKey;
+  peer.identity = { nodeName: 'far.example', publicKey: newKey, protocolVersion: 4 };
+  const proof = await stepUp();
+  const moveMeanwhile = async (call, waitPath) => {
+    peer.delays = { [waitPath]: 1500 };
+    const started = call();
+    await pause(500);
+    const move = await api('PUT', `/api/admin/federation/nodes/${node().id}`, { token: tokens.admin, stepUp: proof, body: { baseUrl: moved } });
+    const res = await started;
+    peer.delays = {};
+    return { move: move.status, answer: `${res.status}:${res.body?.code || ''}`, movedKept: node().url === moved, keyKept: node().key !== newKey };
+  };
+  const r = {};
+  // A handshake with a pending server: the identity came from its old address
+  pending();
+  r.handshake = await moveMeanwhile(() => api('POST', `/api/admin/federation/nodes/${node().id}/handshake`, { token: tokens.admin }), '/api/federation/identity');
+  // Asking it to pair, while our request waits on its answer
+  pending();
+  r.request = await moveMeanwhile(() => api('POST', '/api/admin/federation/request', { token: tokens.admin, body: { baseUrl: peer.base } }), '/api/federation/inbox/request');
+  // Accepting its request, which would write the request's address back
+  pending();
+  raw("INSERT INTO federation_requests (id, from_node_name, from_base_url, from_public_key, to_node_name, status, created_at) VALUES ('fr-r3', 'far.example', ?, ?, 'host.example', 'pending', ?)", peer.base, newKey, new Date().toISOString());
+  r.accept = await moveMeanwhile(() => api('POST', '/api/admin/federation/requests/fr-r3/accept', { token: tokens.admin }), '/api/federation/identity');
+  return r;
+}
+
+test('[3C R3-2] an address changed while a pairing waits on the network stands, and the old endpoint\'s answer is not applied', { timeout: 180000 }, async () => {
+  const r = await withHost({}, r3Address);
+  const held = { move: 200, answer: '409:NODE_CHANGED', movedKept: true, keyKept: true };
+  assert.deepEqual(r.handshake, held, 'a handshake applied the old address\'s key');
+  assert.deepEqual(r.request, held, 'a pairing request went on after the address changed');
+  assert.deepEqual(r.accept, held, 'an acceptance applied the old address\'s key, or wrote the old address back');
+});
+
+/** R3-3: a key request names at most 1,000 versions, the newest, the current one among them. */
+async function r3Bounded(h) {
+  const { api, inbox, raw, peer, tokens, takeCopy, makeWave, zedAccepts, settle } = h;
+  const r = {};
+  const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+  const span = (list) => list && { n: list.length, first: list[0], last: list[list.length - 1] };
+  // A copy whose version jumped from 1 to 5,000: bob lacks every one
+  const copyId = await takeCopy('their-r3b', { keyVersion: 1 });
+  await inbox('peer.example', 'wave_key_rotated', { originWaveId: 'their-r3b', keyVersion: 5000, keys: [], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+  peer.got.length = 0;
+  const asked = await api('POST', `/api/waves/${copyId}/key-request`, { token: tokens.bob });
+  await settle();
+  r.copy = { route: span(asked.body?.versions), sent: span(peer.of('wave_key_request').at(-1)?.versions) };
+  // A relay naming 1,500 versions: the newest 1,000 are kept
+  await inbox('peer.example', 'wave_key_request_relay', { originWaveId: 'their-r3b', requestId: 'RQB', round: 1, user: { id: 'u-yan', handle: 'yan', nodeName: 'far.example' }, versions: range(1, 1500) });
+  r.relay = span(JSON.parse(raw("SELECT versions FROM remote_wave_key_requests WHERE wave_id = ? AND origin_request_id = 'RQB'", copyId)[0]?.versions || 'null'));
+  // On the wave's own server, at version 1,500, someone elsewhere asks for all of them
+  const waveId = await makeWave({ remote: ['@zed@peer.example'] });
+  await zedAccepts(waveId);
+  raw('UPDATE wave_key_metadata SET current_key_version = 1500 WHERE wave_id = ?', waveId);
+  await inbox('peer.example', 'wave_key_request', { originWaveId: waveId, user: { id: 'u-zed', handle: 'zed' }, versions: range(1, 1500) });
+  r.origin = span(JSON.parse(raw("SELECT versions FROM remote_wave_key_requests WHERE wave_id = ? AND user_id = 'u-zed'", waveId)[0]?.versions || 'null'));
+  return r;
+}
+
+test('[3C R3-3] a key request names at most 1,000 versions, the newest, so the current key is always asked for', { timeout: 180000 }, async () => {
+  const r = await withHost({}, r3Bounded);
+  const newest = { n: 1000, first: 4001, last: 5000 };
+  assert.deepEqual(r.copy, { route: newest, sent: newest }, 'a copy asked for every version, or not for the current one');
+  assert.deepEqual(r.relay, { n: 1000, first: 501, last: 1500 }, 'a relay kept the oldest versions, not the current one');
+  assert.deepEqual(r.origin, { n: 1000, first: 501, last: 1500 }, 'the wave\'s server kept the oldest versions, not the current one');
+});
+
 // ---------------------------------------------------------------- counterfactuals
 
 const CF_LOCAL_STALE = '  if (version < db.getWaveKeyVersion(waveId)) return keyRenewed();\n';
@@ -1008,4 +1135,41 @@ test('counterfactual [3C R2-4]: without the check after the wait, a block made m
   // The pairing request is not asserted: without the check its write fails
   // on the existing record anyway (see r2Race).
   assert.equal(r.accept.status, 'active', 'accept: the bug did not reappear');
+});
+
+const CF_R3_NOTICE = "        const copy = typeof eWave === 'string' && copyOrNotYet(sourceNode.nodeName, eWave);\n";
+const CF_R3_PINGS_COPY = "        const copy = typeof rWave === 'string' && copyOrNotYet(sourceNode.nodeName, rWave);\n";
+const CF_R3_PINGS_PLAIN = "        if (!db.isWaveEncrypted(copy.id)) throw new FederationNotYet('the copy is not encrypted yet, for re-encrypted pings');\n";
+const CF_R3_ADDRESS = '  return node ? JSON.stringify([node.id, node.status, node.publicKey || null, node.baseUrl || null]) : null;\n';
+const CF_R3_NEWEST = '  return [...new Set(versions)].sort((a, b) => b - a).slice(0, MAX_KEY_REQUEST_VERSIONS).sort((a, b) => a - b);\n';
+const CF_R3_MISSING = '  for (let v = current; v >= 1 && missing.length < MAX_KEY_REQUEST_VERSIONS; v--) if (!held.has(v)) missing.push(v);\n  return missing.reverse();\n';
+
+test('counterfactual [3C R3-1]: dropping an encryption notice or re-encrypted pings that come early leaves the copy, or its pings, plain', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [
+    [CF_R3_NOTICE, "        const copy = typeof eWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, eWave);\n"],
+    [CF_R3_PINGS_COPY, "        const copy = typeof rWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, rWave);\n"],
+    [CF_R3_PINGS_PLAIN, '        if (!db.isWaveEncrypted(copy.id)) break;\n'],
+  ] }, r3Encrypted);
+  assert.deepEqual(r.early, { joined: 200, notice: '200:', pings: '200:' }, 'early: the bug did not reappear');
+  assert.equal(r.copyEncrypted, false, 'the copy was encrypted after all');
+  assert.deepEqual(r.plainCopy, { batch: '200:', stillPlain: true }, 'plain copy: the bug did not reappear');
+  assert.equal(r.replaced, false, 'the pings were replaced after all');
+});
+
+test('counterfactual [3C R3-2]: without the address in the check, the old endpoint\'s key is applied and an acceptance writes the old address back', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [[CF_R3_ADDRESS, '  return node ? JSON.stringify([node.id, node.status, node.publicKey || null]) : null;\n']] }, r3Address);
+  assert.deepEqual(r.handshake, { move: 200, answer: '200:', movedKept: true, keyKept: false }, 'handshake: the bug did not reappear');
+  assert.deepEqual(r.accept, { move: 200, answer: '200:', movedKept: false, keyKept: false }, 'accept: the bug did not reappear');
+  // The pairing request is not asserted: without the check its write fails
+  // on the existing record anyway (see r2Race).
+});
+
+test('counterfactual [3C R3-3]: listing every version, and keeping the first 1,000, leaves the current key out', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [
+    [CF_R3_NEWEST, '  return versions.slice(0, MAX_KEY_REQUEST_VERSIONS);\n'],
+    [CF_R3_MISSING, '  for (let v = 1; v <= current; v++) if (!held.has(v)) missing.push(v);\n  return missing;\n'],
+  ] }, r3Bounded);
+  assert.deepEqual(r.copy.route, { n: 5000, first: 1, last: 5000 }, 'copy: the bug did not reappear');
+  assert.deepEqual(r.relay, { n: 1000, first: 1, last: 1000 }, 'relay: the bug did not reappear');
+  assert.deepEqual(r.origin, { n: 1000, first: 1, last: 1000 }, 'origin: the bug did not reappear');
 });
