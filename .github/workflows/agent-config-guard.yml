@@ -64,6 +64,22 @@ jobs:
           # files.
           pattern='(^|/)(\.claude|\.gemini|\.cursor|\.codex|\.continue|\.windsurf|\.roo|\.vscode|\.github|\.husky|\.devcontainer)/|(^|/)(\.mcp\.json|\.npmrc|\.npm-extension\.(mjs|cjs|js)|\.yarnrc(\.yml)?|\.gitmodules|\.gitattributes|\.lfsconfig|CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.aider\.conf\.yml)$|\.code-workspace$'
 
+          # Everything below is read from the pull request as it is now, but
+          # HEAD_SHA is the commit this run's event named; a re-run keeps its
+          # original event. Go on only while they are the same commit, checked
+          # before reading the diff and again before passing, so a re-run of an
+          # older event can't judge a later diff by a review of an earlier
+          # commit (independent review, 2026-12-18). A newer push starts its
+          # own run.
+          same_head() {
+            live=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
+            if [ "$live" != "$HEAD_SHA" ]; then
+              echo "::error::This run is for $HEAD_SHA, but the pull request is now at $live. Its own run decides; this one fails."
+              exit 1
+            fi
+          }
+          same_head
+
           # The file list API returns at most 3,000 files. Fail closed unless
           # what came back is the whole diff.
           total=$(gh api "repos/$REPO/pulls/$PR" --jq '.changed_files')
@@ -76,6 +92,7 @@ jobs:
           # Both sides of a rename count: moving a hook file in or out is a change.
           changed=$(printf '%s\n' "$listing" | tr '\t' '\n' | grep -E "$pattern" | sort -u || true)
           if [ -z "$changed" ]; then
+            same_head
             echo "No agent, editor, git, CI or npm configuration changed."
             exit 0
           fi
@@ -90,6 +107,7 @@ jobs:
             | select(((.body // "") | split("\n")[0] | gsub("\\s"; "") | ascii_downcase) == "agent-config-reviewed")
             | .user.login' | sort -u)
           if [ -n "$reviewers" ]; then
+            same_head
             echo "Reviewed on $HEAD_SHA by: $reviewers"
             exit 0
           fi
