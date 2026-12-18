@@ -8,24 +8,31 @@
 # the previous commit's message and date, so the log looked unchanged.
 #
 # This fails a pull request that adds, changes, renames or removes any such
-# file unless it carries the label `agent-config-reviewed`, which someone adds
-# after reading the change. It makes such a change impossible to miss in
-# review; it is not a barrier against someone who holds a token with write
-# access (they can add the label too), which is why tokens are kept narrow.
+# file until someone who read the change approves it ON THE PULL REQUEST'S
+# LATEST COMMIT: a pull-request review (an approval or a plain comment review
+# does) whose first line is `agent-config-reviewed`, by the repository's
+# owner, an organisation member or a collaborator. GitHub records which commit
+# every review was made on, so any later push needs a new review; a label
+# could not say what it approved (independent review, 2026-12-18). After
+# submitting the review, re-run this check. It makes such a change impossible
+# to miss; it is not a barrier against someone who holds a token with write
+# access (they can review too), which is why tokens are kept narrow.
 #
 # pull_request_target, so the guard that runs is always the target branch's
 # copy: on pull_request a pull request runs its own edited workflow, and could
 # rewrite the guard to pass. Nothing from the pull request is checked out or
-# run here; the list of changed files comes from the API, with a read-only
-# token, and is only compared against a pattern. Keep it that way: never add
-# a checkout of the pull request's code to this workflow.
+# run here; the changed files and reviews come from the API, with a read-only
+# token, and are only compared. Keep it that way: never add a checkout of the
+# pull request's code to this workflow. (A pull request that adds or changes
+# this file is guarded by the copy already on its target branch; the first
+# one to add it is reviewed by hand.)
 
 name: Agent config guard
 
 on:
   pull_request_target:
     branches: [develop, qa, master]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened]
 
 concurrency:
   group: agent-config-guard-${{ github.event.pull_request.number }}
@@ -41,30 +48,50 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Look for changes to files agents, editors or CI run
+      - name: Look for changes to files agents, editors, git or CI act on
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-          REVIEWED: ${{ contains(github.event.pull_request.labels.*.name, 'agent-config-reviewed') }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -eo pipefail
-          # Paths that run code or steer an agent without anyone typing a
-          # command: agent settings and hooks, editor tasks, MCP servers, CI,
-          # npm configuration, git hook managers, and agent instruction files.
-          pattern='(^|/)(\.claude|\.gemini|\.cursor|\.vscode|\.github|\.husky|\.devcontainer)/|(^|/)(\.mcp\.json|\.npmrc|\.yarnrc(\.yml)?|CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules)$'
+          # Paths that run code or steer an agent, editor or git without anyone
+          # typing a command: agent settings, hooks and rules (Claude, Gemini,
+          # Cursor, Codex, Continue, Windsurf, Cline, Roo, Aider), editor tasks
+          # and workspaces, MCP servers, CI, npm configuration, git hook
+          # managers, git attributes, submodules and LFS, and agent instruction
+          # files.
+          pattern='(^|/)(\.claude|\.gemini|\.cursor|\.codex|\.continue|\.windsurf|\.roo|\.vscode|\.github|\.husky|\.devcontainer)/|(^|/)(\.mcp\.json|\.npmrc|\.npm-extension\.(mjs|cjs|js)|\.yarnrc(\.yml)?|\.gitmodules|\.gitattributes|\.lfsconfig|CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.aider\.conf\.yml)$|\.code-workspace$'
+
+          # The file list API returns at most 3,000 files. Fail closed unless
+          # what came back is the whole diff.
+          total=$(gh api "repos/$REPO/pulls/$PR" --jq '.changed_files')
+          listing=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | [.filename, (.previous_filename // "")] | @tsv')
+          listed=$(printf '%s\n' "$listing" | grep -c . || true)
+          if [ "$total" -ge 3000 ] || [ "$listed" -ne "$total" ]; then
+            echo "::error::Could not see the whole diff ($listed of $total files listed; the API stops at 3,000). Split the pull request."
+            exit 1
+          fi
           # Both sides of a rename count: moving a hook file in or out is a change.
-          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')
-          changed=$(printf '%s\n' "$files" | grep -E "$pattern" | sort -u || true)
+          changed=$(printf '%s\n' "$listing" | tr '\t' '\n' | grep -E "$pattern" | sort -u || true)
           if [ -z "$changed" ]; then
-            echo "No agent, editor, CI or npm configuration changed."
+            echo "No agent, editor, git, CI or npm configuration changed."
             exit 0
           fi
-          echo "This pull request changes files that agents, editors or CI act on:"
+          echo "This pull request changes files that agents, editors, git or CI act on:"
           printf '%s\n' "$changed" | sed 's/^/  /'
-          if [ "$REVIEWED" = "true" ]; then
-            echo "Labelled agent-config-reviewed: accepted."
+
+          # A review of THIS commit whose first line is agent-config-reviewed.
+          reviewers=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]
+            | select(.commit_id == env.HEAD_SHA)
+            | select(.state == "APPROVED" or .state == "COMMENTED")
+            | select(.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")
+            | select(((.body // "") | split("\n")[0] | gsub("\\s"; "") | ascii_downcase) == "agent-config-reviewed")
+            | .user.login' | sort -u)
+          if [ -n "$reviewers" ]; then
+            echo "Reviewed on $HEAD_SHA by: $reviewers"
             exit 0
           fi
-          echo "::error::Read these changes, then add the label agent-config-reviewed to this pull request."
+          echo "::error::Read these changes, then submit a review on the latest commit ($HEAD_SHA) whose first line is agent-config-reviewed, and re-run this check."
           exit 1

@@ -241,8 +241,11 @@ cd /opt/cortex/app/server
 # Remove standard sqlite binding
 npm uninstall better-sqlite3
 
-# Install SQLCipher binding (compiles against system libsqlcipher)
-npm install @journeyapps/sqlcipher --build-from-source
+# Install SQLCipher binding (compiles against system libsqlcipher). Install
+# scripts are off (server/.npmrc), so the install fetches the package and the
+# named rebuild compiles it.
+npm install @journeyapps/sqlcipher
+npm rebuild @journeyapps/sqlcipher --ignore-scripts=false --build-from-source
 ```
 
 The `@journeyapps/sqlcipher` package is a drop-in replacement — same API as `better-sqlite3` but compiled against SQLCipher.
