@@ -45,7 +45,8 @@ const password = 'KeyRelay-1!';
 const IN_WAVE_CHECK = "        if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) { reject('sender is not in this wave'); break; }\n        if (typeof gId !== 'string'";
 // CORTEX-FED-002 (review round 3): a relayed grant that can't be passed on is not acknowledged.
 const RELAY_UNQUEUED = "          if (!q.queued) throw new Error(`grant for ${remoteReq.userId}@${remoteReq.nodeName} can't be passed on yet: their server can't be sent to`);\n";
-const RELAY_COPY = "        const copy = typeof rWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, rWave);\n";
+// Review 3C round 2: the lookup goes through copyOrNotYet, which keeps the origin check.
+const RELAY_COPY = "        const copy = copyOrNotYet(sourceNode.nodeName, rWave);\n";
 
 function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {
   const bodyString = JSON.stringify(body);

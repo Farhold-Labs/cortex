@@ -23,7 +23,7 @@ import { authenticator } from 'otplib';
 import QRCode from 'qrcode';
 import ffmpeg from 'fluent-ffmpeg';
 import { Readable } from 'stream';
-import { DatabaseSQLite } from './database-sqlite.js';
+import { DatabaseSQLite, validKeyVersion } from './database-sqlite.js';
 import { getEmailService } from './email-service.js';
 import { storage } from './storage.js';
 import * as waveParticipationCrypto from './lib/wave-participation-crypto.js';
@@ -6452,6 +6452,37 @@ function stepUpRequired(res) {
  */
 function allyHasStanding(node) {
   return !!node && ['active', 'suspended', 'blocked'].includes(node.status);
+}
+
+/**
+ * Review 3C round 2: the trust a federation node holds here (which record,
+ * its status, its key), to tell whether it changed while a route waited on
+ * the network.
+ */
+function federationTrustOf(node) {
+  return node ? JSON.stringify([node.id, node.status, node.publicKey || null]) : null;
+}
+
+/**
+ * Review 3C round 2: just before a route writes a node's status or key after
+ * waiting on the network, check again: still an admin; the node's standing
+ * and key as they were when the route began (else 409 NODE_CHANGED, and the
+ * admin sees the change and decides again); and step-up if it now has a
+ * standing. Nothing awaits between this and the write, so no other request
+ * runs in between. Without it, an admin's suspension or block made during
+ * the wait was overwritten by a request that had been let through without a
+ * password because the node was only pending when it began.
+ * @returns {boolean} true to go on; false when it has answered
+ */
+function federationTrustStillHolds(req, res, before, nodeNow) {
+  const user = db.findUserById(req.user.userId);
+  if (!requireRole(user, ROLES.ADMIN, res)) return false;
+  if (federationTrustOf(nodeNow) !== before) {
+    res.status(409).json({ error: 'This server\'s standing changed meanwhile. Check it and try again.', code: 'NODE_CHANGED' });
+    return false;
+  }
+  if (allyHasStanding(nodeNow) && !stepUpProven(req)) { stepUpRequired(res); return false; }
+  return true;
 }
 
 // ============ Refresh-token rotation (v2.75.0) ============
@@ -20624,6 +20655,20 @@ function tellOriginAboutPing(copy, messageType, payload) {
  */
 class FederationNotYet extends Error {}
 
+/**
+ * Review 3C round 2: this server's copy of `originWaveId` from `originNode`;
+ * or, while someone here holds an open invitation into it (their accepting
+ * may have reached the wave's server, which can then send to the copy
+ * before it is made here), FederationNotYet, so the message is tried again.
+ * Null when there is no copy and none is coming.
+ */
+function copyOrNotYet(originNode, originWaveId) {
+  const copy = db.getWaveByOrigin(originNode, originWaveId);
+  if (copy) return copy;
+  if (db.hasOpenFederatedInvitation(originNode, originWaveId)) throw new FederationNotYet('the copy is not made yet');
+  return null;
+}
+
 // Rate limiter for federation inbox (higher limits for server-to-server)
 const federationInboxLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
@@ -21291,6 +21336,7 @@ app.post('/api/admin/federation/nodes/:id/handshake', authenticateToken, async (
   // and takes whatever key it now shows: a suspended or blocked one restored,
   // an active one's key replaced.
   if (allyHasStanding(node) && !stepUpProven(req)) return stepUpRequired(res);
+  const trustBefore = federationTrustOf(node);
 
   try {
     // Fetch the remote server's identity
@@ -21336,6 +21382,8 @@ app.post('/api/admin/federation/nodes/:id/handshake', authenticateToken, async (
     // v2.147.0: say when the key changed, with both fingerprints, so the admin
     // can compare the new one with the other server's admin. A key replaced at
     // once (exposed) reaches its allies only this way.
+    // Review 3C round 2: as it stands now, not as it stood before the wait.
+    if (!federationTrustStillHolds(req, res, trustBefore, db.getFederationNode(nodeId))) return;
     const previousKeyId = federationKeyId(node.publicKey);
     const keyId = federationKeyId(remoteIdentity.publicKey);
     const updatedNode = db.updateFederationNode(nodeId, {
@@ -21450,6 +21498,7 @@ app.post('/api/admin/federation/request', authenticateToken, async (req, res) =>
       // suspension or block (or, if it asked us too, restores it at once).
       if (allyHasStanding(existingNode) && !stepUpProven(req)) return stepUpRequired(res);
     }
+    const trustBefore = federationTrustOf(existingNode);
 
     // Check if they have a pending request to us (auto-accept scenario)
     const incomingRequest = db.getPendingRequestFromNode(remoteIdentity.nodeName);
@@ -21514,9 +21563,9 @@ app.post('/api/admin/federation/request', authenticateToken, async (req, res) =>
       });
     }
 
-    // Step 3: Create local node entry with outbound_pending status
-    const nodeId = `node-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    const now = new Date().toISOString();
+    // Step 3: Create local node entry with outbound_pending status.
+    // Review 3C round 2: unless its standing here changed during the wait.
+    if (!federationTrustStillHolds(req, res, trustBefore, db.getFederationNodeByName(remoteIdentity.nodeName))) return;
     db.addFederationNode({
       nodeName: remoteIdentity.nodeName,
       baseUrl: normalizedBaseUrl,
@@ -21875,7 +21924,9 @@ app.post('/api/admin/federation/requests/:id/accept', authenticateToken, async (
   }
   // Review 3C: accepting a request from a server that is an ally here
   // (suspended or blocked, say) makes it active with the key it asked with.
-  if (allyHasStanding(db.getFederationNodeByName(request.fromNodeName)) && !stepUpProven(req)) return stepUpRequired(res);
+  const nodeBefore = db.getFederationNodeByName(request.fromNodeName);
+  if (allyHasStanding(nodeBefore) && !stepUpProven(req)) return stepUpRequired(res);
+  const trustBefore = federationTrustOf(nodeBefore);
 
   try {
     // Verify the requesting server's identity by fetching their current public key
@@ -21905,6 +21956,13 @@ app.post('/api/admin/federation/requests/:id/accept', authenticateToken, async (
         details: 'The remote server\'s public key has changed since the request was made. Please decline and have them re-request.'
       });
     }
+
+    // Review 3C round 2: the request still open, and the server's standing
+    // here as it was, after the wait.
+    if (db.getFederationRequest(requestId)?.status !== 'pending') {
+      return res.status(409).json({ error: 'This request was answered meanwhile', code: 'REQUEST_CHANGED' });
+    }
+    if (!federationTrustStillHolds(req, res, trustBefore, db.getFederationNodeByName(request.fromNodeName))) return;
 
     // Accept the request (creates federation_nodes entry)
     const accepted = db.acceptFederationRequest(requestId);
@@ -22894,8 +22952,14 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // on a server we are allied with (we look them up there; their device
         // looks up whoever wraps the key here).
         const { originWaveId: rWave, requestId: rId, user: rUser, versions: rVersions, servers: rServers, serversSeq: rSeq } = payload || {};
-        const copy = typeof rWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, rWave);
-        if (!copy || !db.isWaveEncrypted(copy.id) || typeof rId !== 'string' || !rId || rId.length > 100) { reject('malformed or unknown copy'); break; }
+        if (typeof rWave !== 'string' || typeof rId !== 'string' || !rId || rId.length > 100) { reject('malformed relay'); break; }
+        // Review 3C round 2: a copy not made yet, or not told yet that its
+        // wave is encrypted, is waiting for another message (they arrive in
+        // any order): not yet, tried again later, as for grants. Only a copy
+        // nobody here is joining is refused.
+        const copy = copyOrNotYet(sourceNode.nodeName, rWave);
+        if (!copy) { reject('unknown copy'); break; }
+        if (!db.isWaveEncrypted(copy.id)) throw new FederationNotYet('the copy is not encrypted yet, for a relayed request');
         storeWaveServers(copy, sourceNode.nodeName, rServers, rSeq);
         const node = typeof rUser?.nodeName === 'string' ? rUser.nodeName.slice(0, 255) : null;
         const uid = typeof rUser?.id === 'string' ? rUser.id.slice(0, 100) : null;
@@ -22924,7 +22988,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
 
       case 'wave_key_request_settled': {
         // v2.154.0 (copy side): someone gave it; stop offering it here.
-        const copy = typeof payload?.originWaveId === 'string' && db.getWaveByOrigin(sourceNode.nodeName, payload.originWaveId);
+        // Review 3C round 2: for a copy about to be made, not yet; dropping
+        // it would let its relay, coming after, open it there.
+        const copy = typeof payload?.originWaveId === 'string' && copyOrNotYet(sourceNode.nodeName, payload.originWaveId);
         // Batch 3C: only the opening it settled, or an earlier one.
         const sRound = Number.isInteger(payload.round) && payload.round > 0 ? payload.round : null;
         if (copy && typeof payload.requestId === 'string') db.settleRelayedWaveKeyRequests(copy.id, payload.requestId, sRound);
@@ -22939,7 +23005,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         const copy = typeof eWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, eWave);
         if (!copy || copy.federationState !== 'participant' || db.isWaveEncrypted(copy.id)) break;
         db.setWaveEncrypted(copy.id, true);
-        db.setWaveKeyVersion(copy.id, Number.isInteger(eVersion) && eVersion > 0 && eVersion < 1e6 ? eVersion : 1);
+        db.setWaveKeyVersion(copy.id, validKeyVersion(eVersion) ? eVersion : 1);
         storeWaveServers(copy, sourceNode.nodeName, eServers, payload.serversSeq);
         broadcastToWave(copy.id, { type: 'wave_encrypted', waveId: copy.id, encryptionState: 1 });
         for (const userId of participation.getWaveParticipants(copy.id)) {
@@ -23048,7 +23114,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // here. Only from it, only into a copy of its wave, only for people
         // in that copy, never over a key someone already has.
         const { originWaveId: kWave, keys: kKeys, senderPublicKey: kSender, sender: kWho } = payload || {};
-        const copy = typeof kWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, kWave);
+        // Review 3C round 2: one for a copy about to be made (accepting
+        // answers the wave's server before the copy exists here) is not yet.
+        const copy = typeof kWave === 'string' && copyOrNotYet(sourceNode.nodeName, kWave);
         if (!copy) break;
         // Batch 3C: before this copy has heard the wave was encrypted (3A
         // delivers in any order): not yet, so it is tried again after. Until
@@ -23059,7 +23127,8 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         const sender = { userId: typeof kWho?.userId === 'string' ? kWho.userId.slice(0, 100) : null, node: senderNode };
         const stored = new Set();
         if (type === 'wave_key_rotated') {
-          if (!Number.isInteger(payload.keyVersion) || payload.keyVersion < 1) break;
+          // Review 3C round 2: a version out of range is refused, not recorded.
+          if (!validKeyVersion(payload.keyVersion)) { reject('key version out of range'); break; }
           db.setWaveKeyVersion(copy.id, payload.keyVersion);
           for (const k of Array.isArray(kKeys) ? kKeys.slice(0, 5000) : []) {
             if (typeof k?.userId !== 'string' || !participation.isParticipant(copy.id, k.userId)) continue;
@@ -28218,7 +28287,7 @@ async function acceptFederatedInvitation(req, res, invitation) {
   syncFederatedPingTtl(localWave, origin);
   if (origin.encrypted === true) {
     db.setWaveEncrypted(localWave.id, true);
-    db.setWaveKeyVersion(localWave.id, Number.isInteger(origin.keyVersion) && origin.keyVersion > 0 ? origin.keyVersion : 1);
+    db.setWaveKeyVersion(localWave.id, validKeyVersion(origin.keyVersion) ? origin.keyVersion : 1); // review 3C round 2: in range
   }
   participation.addParticipant(localWave.id, user.id);
   db.addWaveFederationNode(localWave.id, originNode.nodeName);
@@ -28860,7 +28929,10 @@ function staleSealRefusal(localWaveId, p, at, { live = true } = {}) {
   const v = p.keyVersion;
   if (!Number.isInteger(v) || v >= db.getWaveKeyVersion(localWaveId)) return null;
   const next = db.keyVersionMadeAt(localWaveId, v + 1);
-  if (next === null) return null;
+  // Review 3C round 2: when nothing here says when the next version was made
+  // (no row, no key row, no later version), old-key text is refused, never
+  // taken unchecked. It let a copy from before 3C take anything.
+  if (next === null) return `sealed with key version ${v}, and when version ${v + 1} was made is not known here`;
   const made = typeof at === 'string' ? Date.parse(at) : NaN;
   if (!Number.isFinite(made) || made > next + STALE_SEAL_SKEW_MS) return `sealed with key version ${v} after version ${v + 1} was made`;
   if (live && Date.now() > next + STALE_SEAL_ACCEPT_MS) return `sealed with key version ${v}, arriving after version ${v + 1} was made`;

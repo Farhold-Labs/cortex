@@ -25,6 +25,14 @@ import { CAPS as COMMUNITY_CAPS } from './lib/communities/limits.js';
 const COMMUNITY_MEMBER_CAP = COMMUNITY_CAPS.membersPerCommunity;
 // Review 3B round 12/13: the highest membership number (server.js isMembershipNumber).
 const MEMBERSHIP_NUMBER_MAX = 2 ** 52;
+// Review 3C round 2: the highest wave key version taken from another server.
+// A wave renews its key when someone leaves; a million renewals is far past
+// any real wave, and the bound keeps a version from another server an
+// ordinary number.
+export const MAX_KEY_VERSION = 1_000_000;
+export function validKeyVersion(v) {
+  return Number.isInteger(v) && v >= 1 && v <= MAX_KEY_VERSION;
+}
 import * as crawlSecrets from './lib/crawl-secret-crypto.js';
 import { BUILT_IN_ROLES, VOICE_CAPABILITIES, isCapability, unionCapabilities } from './lib/communities/capabilities.js';
 import { isReservedHandle } from './lib/reserved-handles.js';
@@ -528,6 +536,7 @@ export class DatabaseSQLite {
     this.prepareStatements();
 
     this.backfillFederationAudience();
+    this.backfillKeyVersions();
 
     if (this._channelAudienceMigrationDue) {
       this._channelAudienceMigrationDue = false;
@@ -14330,15 +14339,24 @@ export class DatabaseSQLite {
    * set at acceptance and on each rotation there. Never backwards.
    */
   setWaveKeyVersion(waveId, version) {
+    // Review 3C round 2: the version comes from another server; one out of
+    // range changes nothing (MAX_KEY_VERSION).
+    if (!validKeyVersion(version)) return false;
     const now = new Date().toISOString();
     this.db.transaction(() => {
       const before = this.db.prepare('SELECT current_key_version AS v FROM wave_key_metadata WHERE wave_id = ?').get(waveId)?.v || 0;
       this.db.prepare('INSERT OR IGNORE INTO wave_key_metadata (wave_id, current_key_version, created_at) VALUES (?, ?, ?)').run(waveId, version, now);
       this.db.prepare('UPDATE wave_key_metadata SET current_key_version = ?, last_rotated_at = ? WHERE wave_id = ? AND current_key_version < ?')
         .run(version, now, waveId, version);
-      // Batch 3C: each version this copy moves to (or past) is made, here, now.
-      for (let v = before + 1; v <= version; v++) this.recordKeyVersion(waveId, v, now);
+      // Batch 3C: the version this copy moves to is made, here, now. Review 3C
+      // round 2: only that one row, however far it moves; a version skipped
+      // on the way takes the time of the next one recorded (keyVersionMadeAt),
+      // which is when this copy learned of it. One row per skipped version
+      // let a server name a version far ahead and make this one write rows
+      // without end.
+      if (version > before) this.recordKeyVersion(waveId, version, now);
     })();
+    return true;
   }
 
   /** Batch 3C: when a key version was made here (first record wins). */
@@ -14352,9 +14370,47 @@ export class DatabaseSQLite {
    */
   keyVersionMadeAt(waveId, version) {
     const row = this.db.prepare('SELECT made_at FROM wave_key_versions WHERE wave_id = ? AND key_version = ?').get(waveId, version);
-    const at = row?.made_at || this.db.prepare('SELECT MIN(created_at) AS t FROM wave_encryption_keys WHERE wave_id = ? AND key_version = ?').get(waveId, version)?.t;
+    // Review 3C round 2, in order: its own row; the earliest key row for it
+    // (a version from before 3C); else the next version recorded after it,
+    // since this server had it no later than that (a version skipped on the
+    // way, or one from before 3C nobody here was given). The version current
+    // at the upgrade is recorded at boot from wave_key_metadata
+    // (backfillKeyVersions), so that last step never reaches past it to a
+    // later renewal's time. Null only when nothing at all says.
+    const at = row?.made_at
+      || this.db.prepare('SELECT MIN(created_at) AS t FROM wave_encryption_keys WHERE wave_id = ? AND key_version = ?').get(waveId, version)?.t
+      || this.db.prepare('SELECT made_at FROM wave_key_versions WHERE wave_id = ? AND key_version > ? ORDER BY key_version LIMIT 1').get(waveId, version)?.made_at;
     const ms = at ? Date.parse(at) : NaN;
     return Number.isFinite(ms) ? ms : null;
+  }
+
+  /**
+   * Review 3C round 2: each wave's current key version, as it stood before
+   * 3C recorded versions, gets a row from wave_key_metadata (when it was
+   * last renewed, or made). Without it a copy whose current version came
+   * before the upgrade, and which holds no key row for it, had no time for
+   * it at all, and the old-key check let everything through. A version
+   * recorded already keeps its time (first record wins). Run at every boot;
+   * it adds a row only where one is missing.
+   */
+  backfillKeyVersions() {
+    return this.db.prepare(`
+      INSERT OR IGNORE INTO wave_key_versions (wave_id, key_version, made_at)
+      SELECT wave_id, current_key_version, COALESCE(last_rotated_at, created_at)
+        FROM wave_key_metadata
+       WHERE current_key_version IS NOT NULL AND COALESCE(last_rotated_at, created_at) IS NOT NULL
+    `).run().changes;
+  }
+
+  /**
+   * Review 3C round 2: someone here holds an open invitation into this wave
+   * from its server, so its copy may be about to be made (accepting answers
+   * the wave's server first, which can then send to the copy before it
+   * exists here).
+   */
+  hasOpenFederatedInvitation(originNode, originWaveId) {
+    return !!this.db.prepare('SELECT 1 FROM federated_wave_invitations WHERE origin_node = ? AND origin_wave_id = ? AND expires_at > ? LIMIT 1')
+      .get(originNode, originWaveId, new Date().toISOString());
   }
 
   // ============ Key requests from other servers (v2.153.0) ============
