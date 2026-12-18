@@ -102,6 +102,8 @@ Restart **`cortex-web` as well** after every client build. `serve.mjs` holds `in
 
 It runs on PRs, but merges use `--admin`, so run the tests yourself before merging.
 
+**Supply chain (2026-12, after AI-Hulud).** Actions are pinned to commit hashes (check a new hash is the tag's signed commit) and checkout keeps no token. npm install scripts are off (`.npmrc`); the server rebuilds `better-sqlite3` by name (`docs/DEPLOYMENT.md`). A PR touching agent settings, editor tasks, CI, `.npmrc` or agent instruction files fails the **Agent config guard** until someone who read it adds the label `agent-config-reviewed`. Never open a repo from outside in an agent before reading its `.claude/`, `.gemini/`, `.cursor/`, `.vscode/` and `.mcp.json`.
+
 Then test the affected functionality manually. For UI work, drive the real running app headlessly (Chrome DevTools Protocol) at a phone size; it catches what a build cannot. Real-device behaviour (rotation, camera, downloads in the Android app) needs a person with a phone, so say when something is only verified headlessly.
 
 ### Documentation requirements

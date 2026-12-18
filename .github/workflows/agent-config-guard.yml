@@ -1,0 +1,63 @@
+# Agent and pipeline configuration guard (supply-chain hardening, 2026-12)
+#
+# The AI-Hulud campaign (AIR Research Lab, 2026-12-10) used stolen GitHub
+# tokens to commit files that coding agents and editors run on their own when a
+# folder is opened (.claude/settings.json and .gemini/settings.json
+# SessionStart hooks, .cursor/rules with alwaysApply, .vscode/tasks.json
+# folder-open tasks) and a step injected into CI workflows. Each commit reused
+# the previous commit's message and date, so the log looked unchanged.
+#
+# This fails a pull request that adds, changes or removes any such file unless
+# it carries the label `agent-config-reviewed`, which someone adds after
+# reading the change. It makes such a change impossible to miss in review; it
+# is not a barrier against someone who holds a token with write access (they
+# can add the label too), which is why tokens are kept narrow as well.
+
+name: Agent config guard
+
+on:
+  pull_request:
+    branches: [develop, qa, master]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+concurrency:
+  group: agent-config-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: Agent and workflow config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Look for changes to files agents, editors or CI run
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEWED: ${{ contains(github.event.pull_request.labels.*.name, 'agent-config-reviewed') }}
+        run: |
+          # Paths that run code or steer an agent without anyone typing a
+          # command: agent settings and hooks, editor tasks, MCP servers, CI,
+          # npm configuration, git hook managers, and agent instruction files.
+          pattern='(^|/)(\.claude|\.gemini|\.cursor|\.vscode|\.github|\.husky|\.devcontainer)/|(^|/)(\.mcp\.json|\.npmrc|\.yarnrc(\.yml)?|CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules)$'
+          changed=$(git diff --name-only "$BASE...$HEAD" | grep -E "$pattern" || true)
+          if [ -z "$changed" ]; then
+            echo "No agent, editor, CI or npm configuration changed."
+            exit 0
+          fi
+          echo "This pull request changes files that agents, editors or CI act on:"
+          echo "$changed" | sed 's/^/  /'
+          if [ "$REVIEWED" = "true" ]; then
+            echo "Labelled agent-config-reviewed: accepted."
+            exit 0
+          fi
+          echo "::error::Read these changes, then add the label agent-config-reviewed to this pull request."
+          exit 1

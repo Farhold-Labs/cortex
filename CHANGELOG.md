@@ -5,6 +5,14 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **Supply-chain hardening, after the AI-Hulud campaign** (AIR Research Lab, 2026-12-10; stolen GitHub tokens used to plant agent hooks and CI steps). A check of this machine, every local checkout, Cortex's history and the GitHub accounts found none of its indicators; both Claude and Codex checked.
+  - **CI's Actions are pinned to commit hashes** (`actions/checkout` and `actions/setup-node` v4.4.0, each the tag's signed commit), and checkout keeps no token on the runner (`persist-credentials: false`).
+  - **A pull request that changes agent settings, editor tasks, CI, npm configuration or agent instruction files** (`.claude/`, `.gemini/`, `.cursor/`, `.vscode/`, `.github/`, `.mcp.json`, `.npmrc`, `CLAUDE.md`, `AGENTS.md` and the like) fails the new **Agent config guard** until it carries the label `agent-config-reviewed`, added by whoever read it. Such a change can't slip through review unseen; it does not stop someone holding a write token.
+  - **npm install scripts are off** (`.npmrc` at the root, in `server/` and in `client/`). `better-sqlite3` is rebuilt by name; see `docs/DEPLOYMENT.md`. Measured: a clean `npm ci` of the server with scripts off leaves no SQLite binding; the named rebuild restores it, and `firebase-admin` and `protobufjs` load without theirs.
+
 ## [2.184.0] - 2026-12-16
 
 ### Security
