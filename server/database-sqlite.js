@@ -14408,6 +14408,18 @@ export class DatabaseSQLite {
    * the wave's server first, which can then send to the copy before it
    * exists here).
    */
+  // Review 3C round 4: the key versions the encrypted pings held in a wave
+  // are sealed with (ours and other servers' people's), newest first, at
+  // most `limit`.
+  keyVersionsSealingWave(waveId, limit) {
+    return this.db.prepare(`
+      SELECT key_version AS v FROM pings WHERE wave_id = ? AND encrypted = 1 AND key_version IS NOT NULL
+      UNION
+      SELECT key_version AS v FROM remote_pings WHERE wave_id = ? AND encrypted = 1 AND key_version IS NOT NULL
+      ORDER BY v DESC LIMIT ?
+    `).all(waveId, waveId, limit).map(r => r.v);
+  }
+
   hasOpenFederatedInvitation(originNode, originWaveId) {
     return !!this.db.prepare('SELECT 1 FROM federated_wave_invitations WHERE origin_node = ? AND origin_wave_id = ? AND expires_at > ? LIMIT 1')
       .get(originNode, originWaveId, new Date().toISOString());

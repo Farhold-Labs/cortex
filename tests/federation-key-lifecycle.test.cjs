@@ -27,6 +27,10 @@
 //       wait for a copy being made, or for its encryption; an address
 //       changed while a pairing waits stands; a key request names at most
 //       1,000 versions, the newest (these fail on 765203a)
+//   R4-1..3 (fourth review) plain history refused in a copy encrypted
+//       meanwhile is fetched again as ciphertext; history arriving already
+//       edited is judged by its edit's time; versions held pings need are
+//       asked for ahead of a jump's skipped ones (these fail on 14c0db4)
 //
 // Every [3C Fn] check fails on v2.184.0 for its stated reason; run it there
 // with CORTEX_3C_SERVER=<v2.184.0 checkout>/server.
@@ -98,7 +102,7 @@ async function fakePeer() {
  * Start host.example from a copy of `serverSource`, with `patches` applied to
  * server.js ([find, replace] pairs, each of which must be found), and run `fn`.
  */
-async function withHost({ patches = [], dbPatches = [] } = {}, fn) {
+async function withHost({ patches = [], dbPatches = [], env = {} } = {}, fn) {
   const c = await import(path.join(root, 'client/crypto.js'));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-3c-'));
   const peer = await fakePeer();
@@ -156,6 +160,7 @@ async function withHost({ patches = [], dbPatches = [] } = {}, fn) {
         USE_SQLITE: 'true', JWT_SECRET: 'isolated-3c-key-lifecycle-000000000',
         FEDERATION_ENABLED: 'true', FEDERATION_NODE_NAME: 'host.example', SEED_DEMO_DATA: 'false',
         RATE_LIMIT_API_MAX: '10000', RATE_LIMIT_LOGIN_MAX: '1000',
+        ...env,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -989,6 +994,72 @@ test('[3C R3-3] a key request names at most 1,000 versions, the newest, so the c
   assert.deepEqual(r.origin, { n: 1000, first: 501, last: 1500 }, 'the wave\'s server kept the oldest versions, not the current one');
 });
 
+// ---------------------------------------------------------------- review 3C, round 4
+
+const zedAuthor = { id: 'u-zed', handle: 'zed', displayName: 'Zed', nodeName: 'peer.example' };
+
+/** R4-1: plain history refused in a copy encrypted meanwhile is fetched again, as ciphertext. */
+async function r4History(h) {
+  const { raw, peer, takeCopy } = h;
+  // The wave's server is still re-encrypting: its history page carries a
+  // ping in plain text, whose re-encrypted copy was sent before it was here
+  peer.backfill = [{ id: 'r4h-zed', content: 'zed before encryption', createdAt: iso(HOUR), version: 1, author: zedAuthor }];
+  const copyId = await takeCopy('their-r4h', { encrypted: true, keyVersion: 1 });
+  const held = () => raw("SELECT encrypted FROM remote_pings WHERE id = 'r4h-zed'")[0]?.encrypted ?? null;
+  const pulled = () => raw('SELECT COUNT(*) AS n FROM federated_history_pulls WHERE wave_id = ?', copyId)[0].n === 1;
+  const r = { first: { held: held(), pulled: pulled() } };
+  // Its re-encryption done, the next page carries the ciphertext
+  peer.backfill = [{ id: 'r4h-zed', ...cipher(), encrypted: true, keyVersion: 1, format: 1, createdAt: iso(HOUR), version: 1, author: zedAuthor }];
+  await pause(4000);
+  r.later = { held: held(), pulled: pulled() };
+  return r;
+}
+
+test('[3C R4-1] plain history refused because the copy became encrypted is fetched again, as ciphertext, never as plain text', { timeout: 180000 }, async () => {
+  const r = await withHost({ env: { HISTORY_PULL_DELAY_MS: '1500' } }, r4History);
+  assert.deepEqual(r.first, { held: null, pulled: false }, 'the history was recorded as pulled with a ping missing');
+  assert.deepEqual(r.later, { held: 1, pulled: true }, 'the missing ping was not fetched again');
+});
+
+/** R4-2: history arriving already edited is judged by its edit's time. */
+async function r4Edited(h) {
+  const { api, inbox, raw, peer, tokens, takeCopy } = h;
+  const copyId = await takeCopy('their-r4e', { keyVersion: 1 });
+  await inbox('peer.example', 'wave_key_rotated', { originWaveId: 'their-r4e', keyVersion: 2, keys: [], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+  raw('UPDATE wave_key_versions SET made_at = ? WHERE wave_id = ? AND key_version = 2', iso(HOUR), copyId);
+  // Both first sent under v1 before v2 was made; one edited, still under v1, after it
+  peer.backfill = [
+    { id: 'r4e-plain', ...cipher(), encrypted: true, keyVersion: 1, format: 2, createdAt: iso(2 * HOUR), version: 1, author: zedAuthor },
+    { id: 'r4e-edited', ...cipher(), encrypted: true, keyVersion: 1, format: 2, createdAt: iso(2 * HOUR), editedAt: iso(60 * 1000), version: 2, author: zedAuthor },
+  ];
+  const pull = await api('POST', `/api/admin/federation/waves/${copyId}/resync`, { token: tokens.admin });
+  const held = (id) => raw('SELECT COUNT(*) AS n FROM remote_pings WHERE id = ?', id)[0].n;
+  return { status: pull.status, unedited: held('r4e-plain'), edited: held('r4e-edited') };
+}
+
+test('[3C R4-2] history arriving already edited under an older key is judged by when it was edited', { timeout: 180000 }, async () => {
+  const r = await withHost({}, r4Edited);
+  assert.deepEqual(r, { status: 200, unedited: 1, edited: 0 }, 'an edit sealed with the old key after the renewal was taken');
+});
+
+/** R4-3: versions held pings need are asked for ahead of versions skipped by a jump. */
+async function r4Starve(h) {
+  const { api, inbox, raw, peer, tokens, takeCopy } = h;
+  const copyId = await takeCopy('their-r4s', { keyVersion: 3 });
+  await inbox('peer.example', 'new_ping', { originWaveId: 'their-r4s', author: zedAuthor, ping: { id: 'r4s-zed', ...cipher(), encrypted: true, keyVersion: 3, format: 2, createdAt: new Date().toISOString(), version: 1 } });
+  // As if it came with the history, sealed with v2
+  raw("UPDATE remote_pings SET key_version = 2 WHERE id = 'r4s-zed'");
+  // The wave's server jumps past 1,000 versions nobody made
+  await inbox('peer.example', 'wave_key_rotated', { originWaveId: 'their-r4s', keyVersion: 5000, keys: [], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+  const asked = (await api('POST', `/api/waves/${copyId}/key-request`, { token: tokens.bob })).body?.versions || [];
+  return { held: raw("SELECT COUNT(*) AS n FROM remote_pings WHERE id = 'r4s-zed'")[0].n, n: asked.length, current: asked.includes(5000), needed: asked.includes(2) };
+}
+
+test('[3C R4-3] the versions held pings are sealed with are asked for ahead of a jump\'s skipped versions', { timeout: 180000 }, async () => {
+  const r = await withHost({}, r4Starve);
+  assert.deepEqual(r, { held: 1, n: 1000, current: true, needed: true }, 'a version a held ping needs was crowded out');
+});
+
 // ---------------------------------------------------------------- counterfactuals
 
 const CF_LOCAL_STALE = '  if (version < db.getWaveKeyVersion(waveId)) return keyRenewed();\n';
@@ -1142,7 +1213,9 @@ const CF_R3_PINGS_COPY = "        const copy = typeof rWave === 'string' && copy
 const CF_R3_PINGS_PLAIN = "        if (!db.isWaveEncrypted(copy.id)) throw new FederationNotYet('the copy is not encrypted yet, for re-encrypted pings');\n";
 const CF_R3_ADDRESS = '  return node ? JSON.stringify([node.id, node.status, node.publicKey || null, node.baseUrl || null]) : null;\n';
 const CF_R3_NEWEST = '  return [...new Set(versions)].sort((a, b) => b - a).slice(0, MAX_KEY_REQUEST_VERSIONS).sort((a, b) => a - b);\n';
-const CF_R3_MISSING = '  for (let v = current; v >= 1 && missing.length < MAX_KEY_REQUEST_VERSIONS; v--) if (!held.has(v)) missing.push(v);\n  return missing.reverse();\n';
+// Round 4 rewrote the walk (versions sealing held pings come first); this
+// stands for listing every version from 1, as before round 3.
+const CF_R3_MISSING = '  add(current);\n  for (const v of db.keyVersionsSealingWave(waveId, MAX_KEY_REQUEST_VERSIONS)) add(v);\n  for (let v = current; v >= 1 && missing.size < MAX_KEY_REQUEST_VERSIONS; v--) add(v);\n';
 
 test('counterfactual [3C R3-1]: dropping an encryption notice or re-encrypted pings that come early leaves the copy, or its pings, plain', { timeout: 180000 }, async () => {
   const r = await withHost({ patches: [
@@ -1167,9 +1240,29 @@ test('counterfactual [3C R3-2]: without the address in the check, the old endpoi
 test('counterfactual [3C R3-3]: listing every version, and keeping the first 1,000, leaves the current key out', { timeout: 180000 }, async () => {
   const r = await withHost({ patches: [
     [CF_R3_NEWEST, '  return versions.slice(0, MAX_KEY_REQUEST_VERSIONS);\n'],
-    [CF_R3_MISSING, '  for (let v = 1; v <= current; v++) if (!held.has(v)) missing.push(v);\n  return missing;\n'],
+    [CF_R3_MISSING, '  for (let v = 1; v <= current; v++) if (!held.has(v)) missing.add(v);\n'],
   ] }, r3Bounded);
   assert.deepEqual(r.copy.route, { n: 5000, first: 1, last: 5000 }, 'copy: the bug did not reappear');
   assert.deepEqual(r.relay, { n: 1000, first: 1, last: 1000 }, 'relay: the bug did not reappear');
   assert.deepEqual(r.origin, { n: 1000, first: 1, last: 1000 }, 'origin: the bug did not reappear');
+});
+
+const CF_R4_INCOMPLETE = '    complete = false;\n    console.warn(`⚠️ history of ${wave.id}: ${plainRefused} plain ping(s) refused in an encrypted copy; pulling what is missing again later`);\n';
+const CF_R4_EDITED = '            && staleSealRefusal(wave.id, { ...d, ...encryptionFields(d) }, textWrittenAt(d), { live: replaces });\n';
+const CF_R4_SEALING = '  for (const v of db.keyVersionsSealingWave(waveId, MAX_KEY_REQUEST_VERSIONS)) add(v);\n';
+
+test('counterfactual [3C R4-1]: recording the history as pulled with plain pings refused loses them', { timeout: 180000 }, async () => {
+  const r = await withHost({ env: { HISTORY_PULL_DELAY_MS: '1500' }, patches: [[CF_R4_INCOMPLETE, '']] }, r4History);
+  assert.deepEqual(r.first, { held: null, pulled: true }, 'the bug did not reappear');
+  assert.deepEqual(r.later, { held: null, pulled: true }, 'the ping was fetched after all');
+});
+
+test('counterfactual [3C R4-2]: judging a ping not held by when it was sent takes an edit made after the renewal', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [[CF_R4_EDITED, '            && staleSealRefusal(wave.id, { ...d, ...encryptionFields(d) }, replaces ? (d.editedAt || d.createdAt) : d.createdAt, { live: replaces });\n']] }, r4Edited);
+  assert.deepEqual(r, { status: 200, unedited: 1, edited: 1 }, 'the bug did not reappear');
+});
+
+test('counterfactual [3C R4-3]: newest first alone, the version a held ping needs is never asked for', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [[CF_R4_SEALING, '']] }, r4Starve);
+  assert.deepEqual(r, { held: 1, n: 1000, current: true, needed: false }, 'the bug did not reappear');
 });

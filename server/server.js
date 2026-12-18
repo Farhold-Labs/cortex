@@ -21746,8 +21746,8 @@ app.post('/api/federation/inbox/request', federationRequestLimiter, async (req, 
  * wave from another server (v2.137.0).
  */
 // `onlyMissing`: add pings this copy lacks and leave every one it has alone.
-async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMissing = false } = {}) {
-  let before = null, cached = 0, failed = 0, pages = 0, complete = false;
+async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMissing = false, repullSoon = true } = {}) {
+  let before = null, cached = 0, failed = 0, pages = 0, complete = false, plainRefused = 0;
   const MAX_PAGES = maxPages; // safety bound (~100k pings at 500)
   while (pages < MAX_PAGES) {
     pages++;
@@ -21767,7 +21767,14 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
     for (const d of pings) {
       try {
         const plain = federatedCiphertextRefusal(wave.id, d);
-        if (plain) { failed++; console.warn(`⚠️ history: dropped ping ${d.id}: ${plain}`); continue; }
+        if (plain) {
+          failed++;
+          // Missing here, and ours to hold (not one of our own people's).
+          const theirs = (typeof d?.author?.nodeName === 'string' && d.author.nodeName ? d.author.nodeName : wave.originNode) !== currentNodeName();
+          if (d?.encrypted !== true && theirs && typeof d?.id === 'string' && !db.getRemotePing(d.id)) plainRefused++;
+          console.warn(`⚠️ history: dropped ping ${d.id}: ${plain}`);
+          continue;
+        }
         // v2.155.0: the wave's server also sends its travellers' pings, each
         // with its author's server. Never one claiming to be by someone here:
         // our own people's pings are ours, not the origin's to hand back.
@@ -21778,9 +21785,12 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
         // taken by when it says it was written; one that would replace text
         // held is a change like an edit, and checked as one.
         {
+          // Review 3C round 4: judged by when its text was written, its
+          // last edit if it has one, for a ping not held yet too: one
+          // arriving already edited was judged by when it was first sent.
           const replaces = db.remotePingWouldChange(d.id, { version: d.version, editedAt: d.editedAt });
           const stale = (replaces || !db.getRemotePing(d.id))
-            && staleSealRefusal(wave.id, { ...d, ...encryptionFields(d) }, replaces ? (d.editedAt || d.createdAt) : d.createdAt, { live: replaces });
+            && staleSealRefusal(wave.id, { ...d, ...encryptionFields(d) }, textWrittenAt(d), { live: replaces });
           if (stale) { failed++; console.warn(`⚠️ history: dropped ping ${d.id}: ${stale}`); continue; }
         }
         if (d.author && d.author.id && d.author.handle) {
@@ -21819,9 +21829,38 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
     before = pings[pings.length - 1].createdAt; // oldest in this page
     if (!data.hasMore) { complete = true; break; }
   }
+  // Review 3C round 4: plain text refused because the copy became encrypted
+  // while this pull ran (or its server was still re-encrypting) is not lost
+  // for good. The re-encrypted copies of those pings were sent before the
+  // rows existed here, and applied to nothing; the wave's server holds them
+  // as ciphertext now. So the history is not recorded as pulled, and the
+  // older copies' pull fetches what is missing again, soon and then every
+  // 6 hours, never taking the plain text.
+  if (plainRefused) {
+    complete = false;
+    console.warn(`⚠️ history of ${wave.id}: ${plainRefused} plain ping(s) refused in an encrypted copy; pulling what is missing again later`);
+    if (repullSoon) {
+      setTimeout(() => pullOlderCopiesHistory().catch(err => console.warn('[federation] older copies\' history:', err.message)),
+        parseInt(process.env.HISTORY_PULL_DELAY_MS, 10) || 60_000).unref?.();
+    }
+  }
   // Stopped at the page limit: not the whole history yet.
   if (complete) db.markFederatedHistoryPulled(wave.id);
   return { cached, failed, pages };
+}
+
+/**
+ * Review 3C round 4: when a ping's current text was written, as its wave's
+ * server says: its last edit if it has one (the later of the two, if they
+ * disagree), else when it was sent. An edit time that can't be read is
+ * passed on as it is, and refused as unreadable where a time matters.
+ */
+function textWrittenAt(d) {
+  if (d.editedAt === undefined || d.editedAt === null || d.editedAt === '') return d.createdAt;
+  const edited = typeof d.editedAt === 'string' ? Date.parse(d.editedAt) : NaN;
+  if (!Number.isFinite(edited)) return d.editedAt;
+  const sent = typeof d.createdAt === 'string' ? Date.parse(d.createdAt) : NaN;
+  return Number.isFinite(sent) && sent > edited ? d.createdAt : d.editedAt;
 }
 
 // v2.155.2: copies made before v2.155.0 pulled their history when the wave's
@@ -21845,7 +21884,7 @@ async function pullOlderCopiesHistoryNow() {
     if (await encryptedServersRefusal([wave.originNode], 4)) { waiting++; continue; }
     const origin = db.getFederationNodeByName(wave.originNode);
     try {
-      const r = await pullFederatedHistory(wave, origin, { onlyMissing: true });
+      const r = await pullFederatedHistory(wave, origin, { onlyMissing: true, repullSoon: false });
       done++;
       if (r.cached) {
         console.log(`📥 History of ${waveId}: ${r.cached} earlier ping(s) added from ${wave.originNode}`);
@@ -29352,21 +29391,28 @@ function newestKeyVersions(versions) {
 }
 
 /**
- * The versions of a copy's key someone here lacks, newest first up to
- * MAX_KEY_REQUEST_VERSIONS (returned ascending). Review 3C round 3: a copy's
+ * The versions of a copy's key someone here lacks, at most
+ * MAX_KEY_REQUEST_VERSIONS, returned ascending. Review 3C round 3: a copy's
  * version can jump far ahead (up to MAX_KEY_VERSION), so this no longer
- * lists every version from 1: it walks down from the current one and stops
- * at the limit, so the current key is always asked for and the work is
- * bounded. Older ones still lacking are named by the next request (a
- * device asks when a ping sealed with one it lacks won't open, once a
- * session per wave).
+ * lists every version from 1, and the current one is always asked for.
+ * Review 3C round 4: next come the versions the pings held here are sealed
+ * with, newest first, then the rest newest first. Without that, a jump past
+ * 1,000 versions nobody ever made (only the wave's server can cause one)
+ * filled every request with them, and the older versions the held pings
+ * need were never asked for. The work is bounded by the keys held plus the
+ * limit.
  */
 function copyMissingKeyVersions(waveId, userId) {
   const current = db.getWaveKeyVersion(waveId);
   const held = new Set(db.getAllWaveKeysForUser(waveId, userId).map(k => k.keyVersion));
-  const missing = [];
-  for (let v = current; v >= 1 && missing.length < MAX_KEY_REQUEST_VERSIONS; v--) if (!held.has(v)) missing.push(v);
-  return missing.reverse();
+  const missing = new Set();
+  const add = (v) => {
+    if (missing.size < MAX_KEY_REQUEST_VERSIONS && Number.isInteger(v) && v >= 1 && v <= current && !held.has(v)) missing.add(v);
+  };
+  add(current);
+  for (const v of db.keyVersionsSealingWave(waveId, MAX_KEY_REQUEST_VERSIONS)) add(v);
+  for (let v = current; v >= 1 && missing.size < MAX_KEY_REQUEST_VERSIONS; v--) add(v);
+  return [...missing].sort((a, b) => a - b);
 }
 
 function forwardKeyRequest(copy, requester, versions) {
