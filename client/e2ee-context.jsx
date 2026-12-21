@@ -87,6 +87,13 @@ export const useE2EE = () => {
 };
 
 // ============ Provider ============
+// Review 3C (browser check): the key to seal with is on its way (asked for,
+// or being redistributed). Coded, so the composer shows this message rather
+// than its generic "Failed to encrypt message".
+function keyPending() {
+  return Object.assign(new Error('Your encryption key is being redistributed — please try again in a moment'), { code: 'KEY_PENDING' });
+}
+
 export function E2EEProvider({ children, token, API_URL }) {
   // E2EE State
   const [e2eeStatus, setE2eeStatus] = useState(null);  // null = loading, { enabled: bool }
@@ -1797,7 +1804,7 @@ export function E2EEProvider({ children, token, API_URL }) {
         // Review 3C: a request that failed is asked again on the next try.
         requestWaveKey(waveId).then(ok => { if (!ok) staleAskedRef.current.delete(waveId); });
       }
-      throw new Error('Your encryption key is being redistributed — please try again in a moment');
+      throw keyPending();
     }
   }, [requestWaveKey]);
 
@@ -1814,7 +1821,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       version = waveKeyCacheRef.current.get(waveId)?.version;
     }
     if (!waveKey || !version) {
-      throw new Error('Your encryption key is being redistributed — please try again in a moment');
+      throw keyPending();
     }
     refuseStaleSeal(waveId);
 
@@ -1919,7 +1926,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     let waveKey = await getWaveKey(waveId);
     let version = waveKeyCacheRef.current.get(waveId)?.version;
     if (waveKey && !version) { waveKey = await getWaveKey(waveId); version = waveKeyCacheRef.current.get(waveId)?.version; }
-    if (!waveKey || !version) throw new Error('Your encryption key is being redistributed — please try again in a moment');
+    if (!waveKey || !version) throw keyPending();
     refuseStaleSeal(waveId);
     const sealed = await crypto.sealSheet(text, waveKey, makeContext(await originOf(waveId)));
     return { data: sealed.data, nonce: sealed.nonce, keyVersion: version };
