@@ -37,7 +37,8 @@ const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const password = 'AcrossServers-1!';
-const COPY_BY_ORIGIN = "        const copy = typeof kWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, kWave);\n";
+// Review 3C round 2: the lookup goes through copyOrNotYet, which keeps the origin check.
+const COPY_BY_ORIGIN = "        const copy = typeof kWave === 'string' && copyOrNotYet(sourceNode.nodeName, kWave);\n";
 const MEMBER_CHECK = '        if (!rqId || !remoteWaveMember(ours.id, sourceNode.nodeName, rqId)) {\n';
 // CORTEX-FED-002 (review round 2): a grant settles its request only once its row is queued.
 const GRANT_SETTLE_IF_QUEUED = '      if (q.queued && give.length === request.versions.length) {\n        db.settleRemoteWaveKeyRequest(request.id, granterId);\n        announceRequestSettled';

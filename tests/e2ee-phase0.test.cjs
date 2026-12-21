@@ -59,10 +59,10 @@ function editFile(dir, file, pairs) {
 // The fixes, taken out (the counterfactual).
 function withoutFixes(dir) {
   editFile(dir, 'server.js', [
-    ['  if (plainRefusal) return res.status(400).json(plainRefusal);', '  if (false && plainRefusal) return res.status(400).json(plainRefusal);'],
+    ['  if (plainRefusal) return sendRefusal(res, plainRefusal);', '  if (false && plainRefusal) return sendRefusal(res, plainRefusal);'],
     ['    if (db.hasWaveKeyRow(waveId, userId, currentVersion)) {', '    if (false && db.hasWaveKeyRow(waveId, userId, currentVersion)) {'],
     ['    if (!canAccessWaveFromCache(waveId, userId)) {\n      return res.status(403).json({ error: `They are not in this', '    if (false) {\n      return res.status(403).json({ error: `They are not in this'],
-    ['    if (seen.size !== expected.size || [...seen].some(uid => !expected.has(uid))) {', '    if (false) {'],
+    ['    if (!seen.has(req.user.userId) || [...seen].some(uid => !expected.has(uid))) {', '    if (false) {'],
   ]);
   editFile(dir, 'database-sqlite.js', [
     ['      WHERE id = ? AND wave_id = ? AND COALESCE(encrypted, 0) = 0\n    `).run(encryptedContent, nonce, keyVersion, pingId, waveId).changes;',
@@ -244,7 +244,9 @@ test('counterfactual: without the fixes the old behaviour returns', { timeout: 2
   assert.equal(r.plainReply, '201');
   assert.equal(r.plainEdit, '200');
   assert.ok(r.storedPlain >= 2);
-  assert.equal(r.overwrite, '200', 'a member overwrites another member\'s key');
+  // Since Batch 3C the store itself never replaces a key (H1), so the route
+  // answers 200 without the row changing; the route's own check is what this shows.
+  assert.equal(r.overwrite, '200', 'the route takes a key for someone who already has one');
   assert.equal(r.toOutsider, '200');
   assert.equal(r.rotateIncludingLeaver, '200', 'the new key goes to someone who left');
   assert.equal(r.victimRewritten, true, 'another wave\'s ping is overwritten');

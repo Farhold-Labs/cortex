@@ -87,6 +87,13 @@ export const useE2EE = () => {
 };
 
 // ============ Provider ============
+// Review 3C (browser check): the key to seal with is on its way (asked for,
+// or being redistributed). Coded, so the composer shows this message rather
+// than its generic "Failed to encrypt message".
+function keyPending() {
+  return Object.assign(new Error('Your encryption key is being redistributed — please try again in a moment'), { code: 'KEY_PENDING' });
+}
+
 export function E2EEProvider({ children, token, API_URL }) {
   // E2EE State
   const [e2eeStatus, setE2eeStatus] = useState(null);  // null = loading, { enabled: bool }
@@ -118,6 +125,8 @@ export function E2EEProvider({ children, token, API_URL }) {
   // invalidation), so work that was already in flight can't write a key back
   // into a cache that has just been cleared.
   const keyGenerationRef = useRef(0);
+  // Batch 3C: waves this device has asked for a renewed key in, once each until it comes.
+  const staleAskedRef = useRef(new Set());
   // The last status check that could not be answered: { reason }, a new object
   // each time, or null (CORTEX-SEC-012). It never changes what is known.
   const [statusProblem, setStatusProblem] = useState(null);
@@ -809,18 +818,22 @@ export function E2EEProvider({ children, token, API_URL }) {
   // Request a wave key from other participants (v2.47.3 — redistribution)
   // Called when this user has lost their wave key (e.g. after an E2EE reset).
   // Silent — callers should treat the wave as temporarily unreadable while pending.
+  // Resolves true once the request is made (Batch 3C: callers that ask once
+  // ask again after a failure).
   const requestWaveKey = useCallback(async (waveId) => {
-    if (!token) return;
+    if (!token) return false;
     try {
       const res = await fetchAPI(`/waves/${waveId}/key-request`, { method: 'POST' });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         console.warn(`Wave key request failed for ${waveId}:`, err.error);
-      } else {
-        console.log(`E2EE: Wave key requested for ${waveId}`);
+        return false;
       }
+      console.log(`E2EE: Wave key requested for ${waveId}`);
+      return true;
     } catch (err) {
       console.warn('Wave key request error:', err);
+      return false;
     }
   }, [token, fetchAPI]);
 
@@ -890,7 +903,7 @@ export function E2EEProvider({ children, token, API_URL }) {
           throw new Error(err.error || 'Failed to fetch wave key');
         }
 
-        const { encrypted, encryptedWaveKey, senderPublicKey, keyVersion, format, originWaveId, senderUserId, senderNode } = await res.json();
+        const { encrypted, encryptedWaveKey, senderPublicKey, keyVersion, format, originWaveId, senderUserId, senderNode, currentKeyVersion } = await res.json();
 
         if (!encrypted) {
           return null;  // Wave not encrypted
@@ -906,7 +919,9 @@ export function E2EEProvider({ children, token, API_URL }) {
             const firstKey = waveKeyCacheRef.current.keys().next().value;
             waveKeyCacheRef.current.delete(firstKey);
           }
-          waveKeyCacheRef.current.set(waveId, { waveKey, version: keyVersion });
+          // Batch 3C: and the wave's current version, which may be newer than
+          // any held (left out of a renewal): such a key opens, never seals.
+          waveKeyCacheRef.current.set(waveId, { waveKey, version: keyVersion, current: currentKeyVersion || keyVersion });
         }
 
         return waveKey;
@@ -1778,6 +1793,21 @@ export function E2EEProvider({ children, token, API_URL }) {
     }
   }, [privateKey, publicKeyBase64, lookUpKey, fetchAPI, bindInitialKeys]);
 
+  // Batch 3C (K2): never seal with a version older than the wave's current
+  // one: whoever the renewal removed holds it. This device was left out of
+  // the renewal (no key for it yet), so it asks, as a newcomer does.
+  const refuseStaleSeal = useCallback((waveId) => {
+    const entry = waveKeyCacheRef.current.get(waveId);
+    if (entry?.current && entry.version < entry.current) {
+      if (!staleAskedRef.current.has(waveId)) {
+        staleAskedRef.current.add(waveId);
+        // Review 3C: a request that failed is asked again on the next try.
+        requestWaveKey(waveId).then(ok => { if (!ok) staleAskedRef.current.delete(waveId); });
+      }
+      throw keyPending();
+    }
+  }, [requestWaveKey]);
+
   // ============ Encrypt/Decrypt Pings ============
   // Returns the version of the key it actually used (v2.143.0). Callers used
   // to ask the server for the current version separately, which, once keys
@@ -1791,8 +1821,9 @@ export function E2EEProvider({ children, token, API_URL }) {
       version = waveKeyCacheRef.current.get(waveId)?.version;
     }
     if (!waveKey || !version) {
-      throw new Error('Your encryption key is being redistributed — please try again in a moment');
+      throw keyPending();
     }
+    refuseStaleSeal(waveId);
 
     // v2.151.0: signed (format 2) when this person has a fingerprint whose
     // statement names the keys in use; otherwise format 1, as before.
@@ -1807,7 +1838,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     }
     const { ciphertext, nonce } = await crypto.encryptPing(content, waveKey);
     return { ciphertext, nonce, keyVersion: version };
-  }, [getWaveKey, getSigner, getSealIdentity, originOf]);
+  }, [getWaveKey, getSigner, getSealIdentity, originOf, refuseStaleSeal]);
 
   // `seal` (v2.149.0): { format, authorId } from the ping. Format 2 is bound
   // to the wave and its author, so a ping moved to another wave or credited to
@@ -1895,10 +1926,11 @@ export function E2EEProvider({ children, token, API_URL }) {
     let waveKey = await getWaveKey(waveId);
     let version = waveKeyCacheRef.current.get(waveId)?.version;
     if (waveKey && !version) { waveKey = await getWaveKey(waveId); version = waveKeyCacheRef.current.get(waveId)?.version; }
-    if (!waveKey || !version) throw new Error('Your encryption key is being redistributed — please try again in a moment');
+    if (!waveKey || !version) throw keyPending();
+    refuseStaleSeal(waveId);
     const sealed = await crypto.sealSheet(text, waveKey, makeContext(await originOf(waveId)));
     return { data: sealed.data, nonce: sealed.nonce, keyVersion: version };
-  }, [getWaveKey, originOf]);
+  }, [getWaveKey, originOf, refuseStaleSeal]);
 
   const openBlob = useCallback(async (data, nonce, waveId, keyVersion, makeContext) => {
     const current = waveKeyCacheRef.current.get(waveId);
@@ -2393,8 +2425,25 @@ export function E2EEProvider({ children, token, API_URL }) {
   }, [token, clearE2EE]);
 
   // ============ Invalidate wave key cache ============
+  // Batch 3C (K2): the server refused something sealed with an older key
+  // (KEY_RENEWED, raised by useAPI): this device missed a renewal. Drop every
+  // wave's current key and the GM keys, so the next seal fetches them; the
+  // older versions, which only open, stay.
+  useEffect(() => {
+    const onRenewed = () => {
+      keyGenerationRef.current++;
+      waveKeyInFlightRef.current.clear();
+      for (const key of [...waveKeyCacheRef.current.keys()]) if (!key.includes(':')) waveKeyCacheRef.current.delete(key);
+      gmKeysRef.current.clear();
+      staleAskedRef.current.clear();
+    };
+    window.addEventListener('cortex:key-renewed', onRenewed);
+    return () => window.removeEventListener('cortex:key-renewed', onRenewed);
+  }, []);
+
   const invalidateWaveKey = useCallback((waveId) => {
     keyGenerationRef.current++;
+    staleAskedRef.current.delete(waveId);
     waveKeyInFlightRef.current.delete(waveId);
     keyListInFlightRef.current.delete(waveId);
     for (const key of [...versionKeyInFlightRef.current.keys()]) {
