@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **History refused as plain text because the copy became encrypted meanwhile is fetched again, as ciphertext.** The re-encrypted copies of those pings reached the copy before the pings did and changed nothing, and the pull was recorded as complete, so they were missing for good. Now such a pull isn't recorded as complete; what is missing is fetched again about a minute later and then every 6 hours. Plain text is never taken.
     - **History arriving already edited is judged by when it was edited**, not when it was first sent, for a ping not held yet too. An edit sealed with the old key after a renewal was taken.
     - **The versions the pings held in a copy are sealed with are asked for right after the current one**, then the rest newest first. A jump past 1,000 versions nobody made filled every request, and the older versions held pings need were never asked for.
+  - **Fifth independent review.**
+    - **A revision with no edit time is no longer judged by when it was first sent.** A ping whose version says it was edited, but which carries no edit time, has no known writing time, so under an older key it is refused, from history and live. A ping that says it is unedited (version 1), or names no version at all (an older server, or a traveller's ping its wave's server holds without one), is still judged by when it was sent.
+    - **Versions already held no longer take the places of missing ones.** The versions held pings are sealed with were limited to 1,000 before leaving out the ones the person holds, so 1,000 held versions could fill the list and an older missing one was never asked for. The database now leaves out held versions, and any outside 1 to the current version, before the limit.
 
 ### Upgrading
 - **This release migrates:** two tables and three columns are added at boot, all additive. **Back up the database first.**

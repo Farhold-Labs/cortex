@@ -31,6 +31,10 @@
 //       meanwhile is fetched again as ciphertext; history arriving already
 //       edited is judged by its edit's time; versions held pings need are
 //       asked for ahead of a jump's skipped ones (these fail on 14c0db4)
+//   R5-1..2 (fifth review) a revision with no edit time is not judged by
+//       its sending time, from history or live; versions already held don't
+//       take the places of missing ones a held ping needs (these fail on
+//       9b9cff7)
 //
 // Every [3C Fn] check fails on v2.184.0 for its stated reason; run it there
 // with CORTEX_3C_SERVER=<v2.184.0 checkout>/server.
@@ -1060,6 +1064,69 @@ test('[3C R4-3] the versions held pings are sealed with are asked for ahead of a
   assert.deepEqual(r, { held: 1, n: 1000, current: true, needed: true }, 'a version a held ping needs was crowded out');
 });
 
+/** R5-1: a revision with no edit time has no known writing time. */
+async function r5Undated(h) {
+  const { api, inbox, raw, peer, tokens, takeCopy } = h;
+  const copyId = await takeCopy('their-r5u', { keyVersion: 1 });
+  await inbox('peer.example', 'wave_key_rotated', { originWaveId: 'their-r5u', keyVersion: 2, keys: [], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+  raw('UPDATE wave_key_versions SET made_at = ? WHERE wave_id = ? AND key_version = 2', iso(HOUR), copyId);
+  // All sent under v1 before v2 was made; none carries an edit time
+  const old = { ...cipher(), encrypted: true, keyVersion: 1, format: 2, createdAt: iso(2 * HOUR), author: zedAuthor };
+  peer.backfill = [
+    { id: 'r5u-original', ...old, version: 1 },
+    { id: 'r5u-unversioned', ...old },
+    { id: 'r5u-revised', ...old, version: 2 },
+  ];
+  const pull = await api('POST', `/api/admin/federation/waves/${copyId}/resync`, { token: tokens.admin });
+  const held = (id) => raw('SELECT COUNT(*) AS n FROM remote_pings WHERE id = ?', id)[0].n;
+  const r = { status: pull.status, original: held('r5u-original'), unversioned: held('r5u-unversioned'), revised: held('r5u-revised') };
+  // Live, within the 15 minutes after v2 was made
+  raw('UPDATE wave_key_versions SET made_at = ? WHERE wave_id = ? AND key_version = 2', iso(60 * 1000), copyId);
+  const send = (id, extra) => inbox('peer.example', 'new_ping', {
+    originWaveId: 'their-r5u', author: zedAuthor,
+    ping: { id, ...cipher(), encrypted: true, keyVersion: 1, format: 2, createdAt: iso(2 * HOUR), ...extra },
+  });
+  await send('r5u-live-original', { version: 1 });
+  const revised = await send('r5u-live-revised', { version: 3 });
+  r.live = { original: held('r5u-live-original'), revised: held('r5u-live-revised'), rejected: !!revised.body?.rejected };
+  return r;
+}
+
+test('[3C R5-1] an old-key revision with no edit time is refused, from history and live; unedited and unversioned ones are taken', { timeout: 180000 }, async () => {
+  const r = await withHost({}, r5Undated);
+  assert.deepEqual(r, { status: 200, original: 1, unversioned: 1, revised: 0, live: { original: 1, revised: 0, rejected: true } },
+    'a revision with no edit time passed on its sending time');
+});
+
+/** R5-2: versions already held don't fill the places of missing ones held pings need. */
+async function r5Held(h) {
+  const { api, inbox, raw, peer, tokens, takeCopy } = h;
+  const copyId = await takeCopy('their-r5h', { keyVersion: 3 });
+  await inbox('peer.example', 'new_ping', { originWaveId: 'their-r5h', author: zedAuthor, ping: { id: 'r5h-zed', ...cipher(), encrypted: true, keyVersion: 3, format: 2, createdAt: new Date().toISOString(), version: 1 } });
+  // As if from a long history: one ping sealed with v2, missing here, and
+  // 1,000 sealed with v1001..v2000, whose keys bob holds
+  raw("UPDATE remote_pings SET key_version = 2 WHERE id = 'r5h-zed'");
+  const cols = raw("SELECT name FROM pragma_table_info('remote_pings')").map(c => c.name);
+  const pick = cols.map(c => (c === 'id' ? "'r5h-' || n.v" : c === 'key_version' ? 'n.v' : `p.${c}`)).join(', ');
+  raw(`WITH RECURSIVE n(v) AS (SELECT 1001 UNION ALL SELECT v + 1 FROM n WHERE v < 2000)
+       INSERT INTO remote_pings (${cols.join(', ')}) SELECT ${pick} FROM n, remote_pings p WHERE p.id = 'r5h-zed'`);
+  raw(`WITH RECURSIVE n(v) AS (SELECT 1001 UNION ALL SELECT v + 1 FROM n WHERE v < 2000)
+       INSERT INTO wave_encryption_keys (id, wave_id, user_id, encrypted_wave_key, sender_public_key, key_version, created_at)
+       SELECT 'r5h-key-' || v, ?, 'u-bob', 'wrapped', 'sender', v, ? FROM n`, copyId, new Date().toISOString());
+  // The wave's server jumps past 1,000 versions nobody made
+  await inbox('peer.example', 'wave_key_rotated', { originWaveId: 'their-r5h', keyVersion: 5000, keys: [], senderPublicKey: peer.zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+  const asked = (await api('POST', `/api/waves/${copyId}/key-request`, { token: tokens.bob })).body?.versions || [];
+  return {
+    sealed: raw("SELECT COUNT(*) AS n FROM remote_pings WHERE wave_id = ? AND key_version BETWEEN 1001 AND 2000", copyId)[0].n,
+    n: asked.length, current: asked.includes(5000), needed: asked.includes(2), heldAsked: asked.some(v => v >= 1001 && v <= 2000),
+  };
+}
+
+test('[3C R5-2] versions held don\'t crowd out a missing version a held ping needs', { timeout: 180000 }, async () => {
+  const r = await withHost({}, r5Held);
+  assert.deepEqual(r, { sealed: 1000, n: 1000, current: true, needed: true, heldAsked: false }, 'a missing version a held ping needs was crowded out');
+});
+
 // ---------------------------------------------------------------- counterfactuals
 
 const CF_LOCAL_STALE = '  if (version < db.getWaveKeyVersion(waveId)) return keyRenewed();\n';
@@ -1215,7 +1282,7 @@ const CF_R3_ADDRESS = '  return node ? JSON.stringify([node.id, node.status, nod
 const CF_R3_NEWEST = '  return [...new Set(versions)].sort((a, b) => b - a).slice(0, MAX_KEY_REQUEST_VERSIONS).sort((a, b) => a - b);\n';
 // Round 4 rewrote the walk (versions sealing held pings come first); this
 // stands for listing every version from 1, as before round 3.
-const CF_R3_MISSING = '  add(current);\n  for (const v of db.keyVersionsSealingWave(waveId, MAX_KEY_REQUEST_VERSIONS)) add(v);\n  for (let v = current; v >= 1 && missing.size < MAX_KEY_REQUEST_VERSIONS; v--) add(v);\n';
+const CF_R3_MISSING = '  add(current);\n  for (const v of db.missingKeyVersionsSealingWave(waveId, userId, current, MAX_KEY_REQUEST_VERSIONS)) add(v);\n  for (let v = current; v >= 1 && missing.size < MAX_KEY_REQUEST_VERSIONS; v--) add(v);\n';
 
 test('counterfactual [3C R3-1]: dropping an encryption notice or re-encrypted pings that come early leaves the copy, or its pings, plain', { timeout: 180000 }, async () => {
   const r = await withHost({ patches: [
@@ -1249,7 +1316,7 @@ test('counterfactual [3C R3-3]: listing every version, and keeping the first 1,0
 
 const CF_R4_INCOMPLETE = '    complete = false;\n    console.warn(`⚠️ history of ${wave.id}: ${plainRefused} plain ping(s) refused in an encrypted copy; pulling what is missing again later`);\n';
 const CF_R4_EDITED = '            && staleSealRefusal(wave.id, { ...d, ...encryptionFields(d) }, textWrittenAt(d), { live: replaces });\n';
-const CF_R4_SEALING = '  for (const v of db.keyVersionsSealingWave(waveId, MAX_KEY_REQUEST_VERSIONS)) add(v);\n';
+const CF_R4_SEALING = '  for (const v of db.missingKeyVersionsSealingWave(waveId, userId, current, MAX_KEY_REQUEST_VERSIONS)) add(v);\n';
 
 test('counterfactual [3C R4-1]: recording the history as pulled with plain pings refused loses them', { timeout: 180000 }, async () => {
   const r = await withHost({ env: { HISTORY_PULL_DELAY_MS: '1500' }, patches: [[CF_R4_INCOMPLETE, '']] }, r4History);
@@ -1265,4 +1332,17 @@ test('counterfactual [3C R4-2]: judging a ping not held by when it was sent take
 test('counterfactual [3C R4-3]: newest first alone, the version a held ping needs is never asked for', { timeout: 180000 }, async () => {
   const r = await withHost({ patches: [[CF_R4_SEALING, '']] }, r4Starve);
   assert.deepEqual(r, { held: 1, n: 1000, current: true, needed: false }, 'the bug did not reappear');
+});
+
+const CF_R5_UNDATED = '    return unrevised ? d.createdAt : null;\n';
+const CF_R5_HELD = "      WHERE typeof(v) = 'integer' AND v BETWEEN 1 AND ?\n        AND v NOT IN (SELECT key_version FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version IS NOT NULL)\n";
+
+test('counterfactual [3C R5-1]: falling back to the sending time takes an undated revision', { timeout: 180000 }, async () => {
+  const r = await withHost({ patches: [[CF_R5_UNDATED, '    return d.createdAt;\n']] }, r5Undated);
+  assert.deepEqual(r, { status: 200, original: 1, unversioned: 1, revised: 1, live: { original: 1, revised: 1, rejected: false } }, 'the bug did not reappear');
+});
+
+test('counterfactual [3C R5-2]: limiting before leaving out held versions crowds out the needed one', { timeout: 180000 }, async () => {
+  const r = await withHost({ dbPatches: [[CF_R5_HELD, '      WHERE coalesce(?, ?, ?) IS NOT NULL\n']] }, r5Held);
+  assert.deepEqual(r, { sealed: 1000, n: 1000, current: true, needed: false, heldAsked: false }, 'the bug did not reappear');
 });

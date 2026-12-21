@@ -14410,14 +14410,20 @@ export class DatabaseSQLite {
    */
   // Review 3C round 4: the key versions the encrypted pings held in a wave
   // are sealed with (ours and other servers' people's), newest first, at
-  // most `limit`.
-  keyVersionsSealingWave(waveId, limit) {
+  // most `limit`. Review 3C round 5: only versions 1..`current` that
+  // `userId` holds no key for, left out before the limit, so held versions
+  // can't fill it.
+  missingKeyVersionsSealingWave(waveId, userId, current, limit) {
     return this.db.prepare(`
-      SELECT key_version AS v FROM pings WHERE wave_id = ? AND encrypted = 1 AND key_version IS NOT NULL
-      UNION
-      SELECT key_version AS v FROM remote_pings WHERE wave_id = ? AND encrypted = 1 AND key_version IS NOT NULL
+      SELECT v FROM (
+        SELECT key_version AS v FROM pings WHERE wave_id = ? AND encrypted = 1 AND key_version IS NOT NULL
+        UNION
+        SELECT key_version AS v FROM remote_pings WHERE wave_id = ? AND encrypted = 1 AND key_version IS NOT NULL
+      )
+      WHERE typeof(v) = 'integer' AND v BETWEEN 1 AND ?
+        AND v NOT IN (SELECT key_version FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version IS NOT NULL)
       ORDER BY v DESC LIMIT ?
-    `).all(waveId, waveId, limit).map(r => r.v);
+    `).all(waveId, waveId, current, waveId, userId, limit).map(r => r.v);
   }
 
   hasOpenFederatedInvitation(originNode, originWaveId) {

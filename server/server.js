@@ -21854,9 +21854,17 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
  * server says: its last edit if it has one (the later of the two, if they
  * disagree), else when it was sent. An edit time that can't be read is
  * passed on as it is, and refused as unreadable where a time matters.
+ * Review 3C round 5: with no edit time, the sending time stands only for a
+ * ping that says it is unedited (version 1) or says no version at all (an
+ * older server, or a traveller's ping held without one: the compatibility
+ * case). A later revision with no edit time has no known writing time, so
+ * null, which staleSealRefusal refuses for old-key text.
  */
 function textWrittenAt(d) {
-  if (d.editedAt === undefined || d.editedAt === null || d.editedAt === '') return d.createdAt;
+  if (d.editedAt === undefined || d.editedAt === null || d.editedAt === '') {
+    const unrevised = d.version === undefined || d.version === null || d.version === 1;
+    return unrevised ? d.createdAt : null;
+  }
   const edited = typeof d.editedAt === 'string' ? Date.parse(d.editedAt) : NaN;
   if (!Number.isFinite(edited)) return d.editedAt;
   const sent = typeof d.createdAt === 'string' ? Date.parse(d.createdAt) : NaN;
@@ -22769,8 +22777,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // (a newer revision), by when that revision was written. A repeat
         // that changes nothing is not checked.
         const replacesHeld = !!priorPing && db.remotePingWouldChange(fedPing.id, { version: fedPing.version, editedAt: fedPing.editedAt });
+        // Review 3C round 5: by when its current text was written
+        // (textWrittenAt), for a ping not held as for one held: a revision
+        // with no edit time no longer passes on its sending time.
         const staleNew = (!priorPing || replacesHeld)
-          && staleSealRefusal(localWave.id, { ...fedPing, ...encryptionFields(fedPing) }, replacesHeld ? (fedPing.editedAt || fedPing.createdAt) : fedPing.createdAt);
+          && staleSealRefusal(localWave.id, { ...fedPing, ...encryptionFields(fedPing) }, textWrittenAt(fedPing));
         if (staleNew) {
           console.warn(`[federation] ${sourceNode.nodeName} sent ping ${fedPing.id} into wave ${localWave.id} ${staleNew} — refused`);
           reject(staleNew);
@@ -29401,6 +29412,10 @@ function newestKeyVersions(versions) {
  * filled every request with them, and the older versions the held pings
  * need were never asked for. The work is bounded by the keys held plus the
  * limit.
+ * Review 3C round 5: the database leaves out versions this person holds,
+ * and ones outside 1..current, before it applies the limit. Limiting first
+ * let 1,000 held versions fill the list, and an older missing one never
+ * came.
  */
 function copyMissingKeyVersions(waveId, userId) {
   const current = db.getWaveKeyVersion(waveId);
@@ -29410,7 +29425,7 @@ function copyMissingKeyVersions(waveId, userId) {
     if (missing.size < MAX_KEY_REQUEST_VERSIONS && Number.isInteger(v) && v >= 1 && v <= current && !held.has(v)) missing.add(v);
   };
   add(current);
-  for (const v of db.keyVersionsSealingWave(waveId, MAX_KEY_REQUEST_VERSIONS)) add(v);
+  for (const v of db.missingKeyVersionsSealingWave(waveId, userId, current, MAX_KEY_REQUEST_VERSIONS)) add(v);
   for (let v = current; v >= 1 && missing.size < MAX_KEY_REQUEST_VERSIONS; v--) add(v);
   return [...missing].sort((a, b) => a - b);
 }
