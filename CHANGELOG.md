@@ -5,7 +5,7 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.185.0] - 2026-12-21
 
 ### Security
 - **[SECURITY] The encryption lifecycle across servers (Batch 3C).** The guarantees were written first (renewals, removals, late messages, trust changes). Each gap below was reproduced against v2.184.0 (`tests/federation-key-lifecycle.test.cjs`), and each fix has a counterfactual that strips it from a copy of the server and shows the defect return.
@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **This release migrates:** two tables and three columns are added at boot, all additive. **Back up the database first.**
 - **Every server should upgrade.** An older server sends no `round` (its relays behave as before), and sends pings from a device that missed a renewal; this release refuses those once they say they were written more than five minutes after the renewal, or arrive more than 15 minutes after it.
 - **A refused send is not retried by the app:** the person sees "try again", and the next send uses the new key.
+- **History pulled for the first time is judged by the times the wave's server gives.** A ping first imported from a wave's history is checked by the time that server says its text was last written, not by when it arrives, so the 15-minute limit applies to live delivery only. A wave's server could backdate old-key text in history it serves (owner decision, 2026-12-18: keep the 15-minute window, trust the wave's server for history).
 
 ## [2.184.0] - 2026-12-16
 
