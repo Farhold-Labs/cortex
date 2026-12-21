@@ -419,10 +419,19 @@ async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extr
   lab.hasTable = (name, table) => lab.sql(name, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", table).length > 0;
 
   // --- API, as a person
-  lab.api = async (name, method, urlPath, { as, body } = {}) => {
+  // `stepUp` (Batch 3C): confirm `as`'s password first, for routes that ask.
+  lab.api = async (name, method, urlPath, { as, body, stepUp = false } = {}) => {
     const node = lab.nodes[name];
     const headers = { 'Content-Type': 'application/json' };
     if (as) headers.Authorization = `Bearer ${await lab.token(name, as)}`;
+    if (stepUp) {
+      const r = await fetch(node.base() + '/api/auth/step-up', {
+        method: 'POST', headers: { ...headers }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), body: JSON.stringify({ password: PASSWORD }),
+      });
+      const j = await r.json().catch(() => null);
+      assert.ok(j?.stepUpToken, `${as}@${name} could not confirm their password: ${r.status} ${JSON.stringify(j)}`);
+      headers['X-Step-Up-Token'] = j.stepUpToken;
+    }
     const res = await fetch(node.base() + urlPath, {
       method, headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),

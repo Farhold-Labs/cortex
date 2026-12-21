@@ -131,7 +131,7 @@ if (lab.isolate(__filename)) {
   test('[defect FED-002] a ping waits while its ally is suspended and is sent when it is restored', { timeout: 120000 }, async (t) => {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
     const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
-    const set = (status) => L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', body: { status } });
+    const set = (status) => L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', stepUp: true, body: { status } });
     assert.equal((await set('suspended')).status, 200);
     await post(L, 'a', 'alice', w.id, 'while suspended');
     await passTime(L, [6, 26, 126, 626]);
@@ -144,7 +144,7 @@ if (lab.isolate(__filename)) {
   test('a message that waited more than 7 days for a suspended ally is not sent', { timeout: 120000 }, async (t) => {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
     const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
-    const set = (status) => L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', body: { status } });
+    const set = (status) => L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', stepUp: true, body: { status } });
     await set('suspended');
     await post(L, 'a', 'alice', w.id, 'too old');
     await passTime(L, [8 * 24 * 60]);
@@ -254,7 +254,7 @@ if (lab.isolate(__filename)) {
   test('[defect, related] what waited for a blocked ally is not sent if it is unblocked', { timeout: 120000 }, async (t) => {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
     const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob']] });
-    const set = (status) => L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', body: { status } });
+    const set = (status) => L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', stepUp: true, body: { status } });
     L.link('a', 'b').set('down');
     await post(L, 'a', 'alice', w.id, 'before the block');
     await L.waitFor(() => L.link('a', 'b').inbox('new_ping').length >= 1, 'the first try');
@@ -502,7 +502,7 @@ db.claimFederationMessage = (id) => {
 
   test('[review 3A r2] a wave promoted while its only ally is suspended reaches it once restored', { timeout: 120000 }, async (t) => {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
-    const set = (status) => L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', body: { status } });
+    const set = (status) => L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', stepUp: true, body: { status } });
     const title = `Lab promoted ${Date.now()}`;
     const made = await L.api('a', 'POST', '/api/waves', { as: 'admin', body: { title, privacy: 'private' } });
     assert.ok(made.body?.id, `wave not made: ${made.status}`);

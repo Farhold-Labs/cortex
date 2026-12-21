@@ -45,7 +45,8 @@ const password = 'KeyRelay-1!';
 const IN_WAVE_CHECK = "        if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) { reject('sender is not in this wave'); break; }\n        if (typeof gId !== 'string'";
 // CORTEX-FED-002 (review round 3): a relayed grant that can't be passed on is not acknowledged.
 const RELAY_UNQUEUED = "          if (!q.queued) throw new Error(`grant for ${remoteReq.userId}@${remoteReq.nodeName} can't be passed on yet: their server can't be sent to`);\n";
-const RELAY_COPY = "        const copy = typeof rWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, rWave);\n";
+// Review 3C round 2: the lookup goes through copyOrNotYet, which keeps the origin check.
+const RELAY_COPY = "        const copy = copyOrNotYet(sourceNode.nodeName, rWave);\n";
 
 function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {
   const bodyString = JSON.stringify(body);
@@ -270,7 +271,10 @@ async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnque
     await inbox('peer.example', 'wave_key_grant', { originWaveId: 'their-wave', userId: 'u-cy', keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
 
     // relayed requests: from peer for yan@third (kept), from far (not), for someone on a server we aren't allied with (not)
-    await inbox('peer.example', 'wave_key_request_relay', { originWaveId: 'their-wave', requestId: 'rkr-origin-1', user: { id: 'u-yan', handle: 'yan', nodeName: 'third.example' }, versions: [1, 4], servers: ['peer.example', 'third.example', 'host.example'] });
+    // Batch 3C (review): a version the copy hasn't reached yet is "not yet", retried, not dropped
+    const ahead = await inbox('peer.example', 'wave_key_request_relay', { originWaveId: 'their-wave', requestId: 'rkr-origin-1', user: { id: 'u-yan', handle: 'yan', nodeName: 'third.example' }, versions: [1, 4], servers: ['peer.example', 'third.example', 'host.example'] });
+    r.relayAhead = `${ahead.status}:${ahead.body?.code || ''}`;
+    await inbox('peer.example', 'wave_key_request_relay', { originWaveId: 'their-wave', requestId: 'rkr-origin-1', user: { id: 'u-yan', handle: 'yan', nodeName: 'third.example' }, versions: [1], servers: ['peer.example', 'third.example', 'host.example'] });
     await inbox('far.example', 'wave_key_request_relay', { originWaveId: 'their-wave', requestId: 'rkr-far-1', user: { id: 'u-fay', handle: 'fay', nodeName: 'far.example' }, versions: [1] });
     await inbox('peer.example', 'wave_key_request_relay', { originWaveId: 'their-wave', requestId: 'rkr-origin-2', user: { id: 'u-nan', handle: 'nan', nodeName: 'nowhere.example' }, versions: [1] });
     const offered = (await api('GET', '/api/e2ee/key-requests', { token: cy })).body.requests.filter(q => q.remote);
@@ -312,6 +316,7 @@ test('key requests are relayed to every server in the wave, and answered through
   assert.equal(r.localNotOverwritten, true, 'never over a key they have');
   assert.deepEqual(r.copyServers, ['peer.example', 'third.example'], 'a copy knows the wave\'s servers');
   assert.deepEqual(r.lookups, { third: ['u-cy'], far: [] }, 'a server in the wave may look up people here; one not in it may not');
+  assert.equal(r.relayAhead, '409:NOT_YET', 'a relay naming a version the copy has not reached is held for later (Batch 3C)');
   assert.deepEqual(r.copyOffered, ['u-yan@third.example:1'], 'only from the wave\'s server, for someone on an allied server, versions that exist');
   assert.equal(r.copyWrongSender, 'SENDER_KEY_MISMATCH');
   assert.deepEqual(r.copyGrant, { status: 200, wave: 'their-wave', request: 'rkr-origin-1', versions: [1], sender: 'u-cy', toThird: 0 }, 'back through the wave\'s server, only versions held');
