@@ -36,7 +36,9 @@ const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const password = 'EncryptLater-1!';
-const ORIGIN_CHECK = "const copy = typeof rWave === 'string' && db.getWaveByOrigin(sourceNode.nodeName, rWave);\n        if (!copy || copy.federationState !== 'participant' || !db.isWaveEncrypted(copy.id) || !Array.isArray(rPings)) break;";
+// Review 3C round 3: the copy is found through copyOrNotYet (by the sending
+// server too), and a copy still plain waits on the line after.
+const ORIGIN_CHECK = "const copy = typeof rWave === 'string' && copyOrNotYet(sourceNode.nodeName, rWave);\n";
 
 function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {
   const bodyString = JSON.stringify(body);
@@ -103,7 +105,7 @@ async function run({ anyCopy = false } = {}) {
     let src = fs.readFileSync(f, 'utf8');
     if (anyCopy) {
       assert.ok(src.includes(ORIGIN_CHECK), 'counterfactual: origin check not found');
-      src = src.split(ORIGIN_CHECK).join("const anyRow = typeof rWave === 'string' && db.db.prepare('SELECT id FROM waves WHERE origin_wave_id = ?').get(rWave);\n        const copy = anyRow && db.getWave(anyRow.id);\n        if (!copy || copy.federationState !== 'participant' || !db.isWaveEncrypted(copy.id) || !Array.isArray(rPings)) break;");
+      src = src.split(ORIGIN_CHECK).join("const anyRow = typeof rWave === 'string' && db.db.prepare('SELECT id FROM waves WHERE origin_wave_id = ?').get(rWave);\n        const copy = anyRow && db.getWave(anyRow.id);\n");
     }
     fs.writeFileSync(f, src + "\nserver.on('listening', () => console.log('ENCLATER_PORT=' + server.address().port));\n");
 
@@ -214,7 +216,7 @@ async function run({ anyCopy = false } = {}) {
       cy: raw('SELECT encrypted e, content FROM pings WHERE id = ?', mine.id)[0],
     });
     const zedSealed = sealed(), cySealed = sealed(), farSealed = sealed();
-    // before it is encrypted, a batch is ignored
+    // before it is encrypted, a batch changes nothing (3C round 3: it waits, 409 NOT_YET, for the notice)
     await inbox('peer.example', 'pings_reencrypted', { originWaveId: 'their-wave', pings: [{ id: 'rp-zed-1', ...zedSealed, keyVersion: 1 }] });
     r.early = state().zed.e;
     // far's word doesn't encrypt it

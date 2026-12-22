@@ -147,7 +147,7 @@ if (lab.isolate(__filename)) {
     const w = await sharedThree(L);
     const id = await post(L, 'b', 'bob', w.copies.b, 'bob before suspension');
     await arrive(L, () => remote(L, 'a', id), 'bob\'s ping on a');
-    const s = await L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', body: { status: 'suspended' } });
+    const s = await L.api('a', 'PUT', '/api/admin/federation/nodes/fed-b', { as: 'admin', stepUp: true, body: { status: 'suspended' } });
     assert.equal(s.status, 200, JSON.stringify(s.body));
     await edit(L, 'b', 'bob', id, 'bob while suspended');
     await passTime(L, [6]);

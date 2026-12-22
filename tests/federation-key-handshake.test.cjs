@@ -373,7 +373,11 @@ async function run({ signNextAlways = false } = {}) {
     assert.equal(now.status, 200);
     assert.deepEqual(now.body.cutOff.sort(), ['b.example', 'c.example']);
     assert.equal(await lookUp('b'), 502, 'B refuses A until it pairs again');
-    const repair = await B.api('POST', '/api/admin/federation/nodes/fed-a/handshake', { token: B.token });
+    // Batch 3C (review): taking a new key for an ally needs step-up
+    const unproven = await B.api('POST', '/api/admin/federation/nodes/fed-a/handshake', { token: B.token });
+    assert.equal(unproven.status, 401, 'an ally re-keyed on a session alone');
+    const fresh = (await B.api('POST', '/api/auth/step-up', { token: B.token, body: { password } })).body?.stepUpToken;
+    const repair = await B.api('POST', '/api/admin/federation/nodes/fed-a/handshake', { token: B.token, stepUp: fresh });
     assert.equal(repair.status, 200, JSON.stringify(repair.body));
     assert.equal(repair.body.keyChanged, true);
     assert.equal(repair.body.keyId, now.body.keyId, "B shows the fingerprint A's admin sees");
