@@ -18,14 +18,17 @@
 # to miss; it is not a barrier against someone who holds a token with write
 # access (they can review too), which is why tokens are kept narrow.
 #
-# pull_request_target, so the guard that runs is always the target branch's
-# copy: on pull_request a pull request runs its own edited workflow, and could
-# rewrite the guard to pass. Nothing from the pull request is checked out or
+# pull_request_target, so the guard that runs is always the default branch's
+# (master's) copy, whatever the pull request's base (GitHub, since
+# 2025-12-08): on pull_request a pull request runs its own edited workflow,
+# and could rewrite the guard to pass. The repository is public, where GitHub
+# blocks pull_request_target unless an Actions policy allows it (since
+# 2026-12-02): repository policy 38411 allows it for this file only. Nothing from the pull request is checked out or
 # run here; the changed files and reviews come from the API, with a read-only
 # token, and are only compared. Keep it that way: never add a checkout of the
 # pull request's code to this workflow. (A pull request that adds or changes
-# this file is guarded by the copy already on its target branch; the first
-# one to add it is reviewed by hand.)
+# this file is guarded by the copy already on master; until the guard is on
+# master, nothing runs it, and such changes are reviewed by hand.)
 
 name: Agent config guard
 
