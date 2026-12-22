@@ -30811,6 +30811,12 @@ app.post('/api/pings', authenticateToken, (req, res) => {
   if (!parentId && rootId) {
     parentId = rootId;
   }
+  // v2.185.1: the parent must be in this wave (or be its root ping), here or
+  // from another server. The foreign key that used to refuse a missing one is
+  // gone, because it also refused a parent from another server.
+  if (parentId && typeof db.pingIsReplyParent === 'function' && !db.pingIsReplyParent(waveId, parentId)) {
+    return res.status(400).json({ error: 'That message is not in this wave', code: 'PARENT_NOT_IN_WAVE' });
+  }
 
   // v2.122.0 — expiring pings: the wave's timer, or a shorter one chosen.
   const expiry = resolvePingExpiry(wave, req.body.expiresIn);
@@ -31417,6 +31423,12 @@ app.post('/api/messages', authenticateToken, deprecatedEndpoint, (req, res) => {
   const rootId = wave.rootPingId || wave.rootDropletId;
   if (!parentId && rootId) {
     parentId = rootId;
+  }
+  // v2.185.1: the parent must be in this wave (or be its root ping), here or
+  // from another server. The foreign key that used to refuse a missing one is
+  // gone, because it also refused a parent from another server.
+  if (parentId && typeof db.pingIsReplyParent === 'function' && !db.pingIsReplyParent(waveId, parentId)) {
+    return res.status(400).json({ error: 'That message is not in this wave', code: 'PARENT_NOT_IN_WAVE' });
   }
 
   const message = db.createMessage({

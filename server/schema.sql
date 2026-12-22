@@ -158,46 +158,6 @@ CREATE INDEX IF NOT EXISTS idx_wave_category_assignments_user ON wave_category_a
 CREATE INDEX IF NOT EXISTS idx_wave_category_assignments_category ON wave_category_assignments(category_id);
 CREATE INDEX IF NOT EXISTS idx_wave_category_assignments_wave ON wave_category_assignments(wave_id);
 
-CREATE TABLE IF NOT EXISTS pings (
-    id TEXT PRIMARY KEY,
-    wave_id TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
-    parent_id TEXT REFERENCES pings(id) ON DELETE SET NULL,
-    author_id TEXT NOT NULL REFERENCES users(id),
-    content TEXT NOT NULL,
-    privacy TEXT DEFAULT 'private',
-    version INTEGER DEFAULT 1,
-    created_at TEXT NOT NULL,
-    edited_at TEXT,
-    deleted INTEGER DEFAULT 0,
-    deleted_at TEXT,
-    -- Reactions stored as JSON: {"emoji": ["userId1", "userId2"]}
-    reactions TEXT DEFAULT '{}',
-    -- Burst (break-out) tracking fields
-    broken_out_to TEXT REFERENCES waves(id) ON DELETE SET NULL,
-    original_wave_id TEXT REFERENCES waves(id) ON DELETE SET NULL,
-    -- E2EE fields (v1.19.0)
-    encrypted INTEGER DEFAULT 0,           -- 1 if content is encrypted
-    nonce TEXT,                            -- Base64 AES-GCM nonce (12 bytes)
-    key_version INTEGER DEFAULT 1,         -- Wave key version used for encryption
-    -- Threading fields (v2.38.0)
-    threaded INTEGER DEFAULT 0,            -- 1 if message has been burst/threaded
-    is_thread_reply INTEGER DEFAULT 0      -- 1 if reply was made within thread panel
-, bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL, media_type TEXT, media_url TEXT, media_duration INTEGER, media_encrypted INTEGER DEFAULT 0, event_id TEXT REFERENCES events(id) ON DELETE SET NULL, pinned_at TEXT, pinned_by TEXT REFERENCES users(id) ON DELETE SET NULL, deleted_by TEXT REFERENCES users(id) ON DELETE SET NULL, expires_at TEXT, format INTEGER NOT NULL DEFAULT 1, roll_id TEXT REFERENCES dice_rolls(id) ON DELETE SET NULL);
-CREATE INDEX IF NOT EXISTS idx_pings_wave ON pings(wave_id);
-CREATE INDEX IF NOT EXISTS idx_pings_author ON pings(author_id);
-CREATE INDEX IF NOT EXISTS idx_pings_parent ON pings(parent_id);
-CREATE INDEX IF NOT EXISTS idx_pings_created ON pings(wave_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_pings_deleted ON pings(deleted);
-CREATE INDEX IF NOT EXISTS idx_pings_broken_out ON pings(broken_out_to);
-CREATE INDEX IF NOT EXISTS idx_pings_original_wave ON pings(original_wave_id);
-CREATE INDEX IF NOT EXISTS idx_pings_bot_id ON pings(bot_id);
-CREATE INDEX IF NOT EXISTS idx_pings_video_feed
-        ON pings(media_type, created_at DESC)
-        WHERE media_type = 'video' AND deleted = 0;
-CREATE INDEX IF NOT EXISTS idx_pings_event_id ON pings(event_id) WHERE event_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_pings_pinned ON pings(wave_id, pinned_at) WHERE pinned_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_pings_expires ON pings(expires_at) WHERE expires_at IS NOT NULL AND deleted = 0;
-
 CREATE TABLE IF NOT EXISTS ping_read_by (
     ping_id TEXT NOT NULL REFERENCES pings(id) ON DELETE CASCADE,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1899,20 +1859,47 @@ CREATE TABLE IF NOT EXISTS relayed_key_request_settlements (
         PRIMARY KEY (wave_id, origin_request_id)
       );
 
+CREATE TABLE IF NOT EXISTS "pings" (
+    id TEXT PRIMARY KEY,
+    wave_id TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+    parent_id TEXT,
+    author_id TEXT NOT NULL REFERENCES users(id),
+    content TEXT NOT NULL,
+    privacy TEXT DEFAULT 'private',
+    version INTEGER DEFAULT 1,
+    created_at TEXT NOT NULL,
+    edited_at TEXT,
+    deleted INTEGER DEFAULT 0,
+    deleted_at TEXT,
+    -- Reactions stored as JSON: {"emoji": ["userId1", "userId2"]}
+    reactions TEXT DEFAULT '{}',
+    -- Burst (break-out) tracking fields
+    broken_out_to TEXT REFERENCES waves(id) ON DELETE SET NULL,
+    original_wave_id TEXT REFERENCES waves(id) ON DELETE SET NULL,
+    -- E2EE fields (v1.19.0)
+    encrypted INTEGER DEFAULT 0,           -- 1 if content is encrypted
+    nonce TEXT,                            -- Base64 AES-GCM nonce (12 bytes)
+    key_version INTEGER DEFAULT 1,         -- Wave key version used for encryption
+    -- Threading fields (v2.38.0)
+    threaded INTEGER DEFAULT 0,            -- 1 if message has been burst/threaded
+    is_thread_reply INTEGER DEFAULT 0      -- 1 if reply was made within thread panel
+, bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL, media_type TEXT, media_url TEXT, media_duration INTEGER, media_encrypted INTEGER DEFAULT 0, event_id TEXT REFERENCES events(id) ON DELETE SET NULL, pinned_at TEXT, pinned_by TEXT REFERENCES users(id) ON DELETE SET NULL, deleted_by TEXT REFERENCES users(id) ON DELETE SET NULL, expires_at TEXT, format INTEGER NOT NULL DEFAULT 1, roll_id TEXT REFERENCES dice_rolls(id) ON DELETE SET NULL);
+CREATE INDEX IF NOT EXISTS idx_pings_wave ON pings(wave_id);
+CREATE INDEX IF NOT EXISTS idx_pings_author ON pings(author_id);
+CREATE INDEX IF NOT EXISTS idx_pings_parent ON pings(parent_id);
+CREATE INDEX IF NOT EXISTS idx_pings_created ON pings(wave_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_pings_deleted ON pings(deleted);
+CREATE INDEX IF NOT EXISTS idx_pings_broken_out ON pings(broken_out_to);
+CREATE INDEX IF NOT EXISTS idx_pings_original_wave ON pings(original_wave_id);
+CREATE INDEX IF NOT EXISTS idx_pings_bot_id ON pings(bot_id);
+CREATE INDEX IF NOT EXISTS idx_pings_video_feed
+        ON pings(media_type, created_at DESC)
+        WHERE media_type = 'video' AND deleted = 0;
+CREATE INDEX IF NOT EXISTS idx_pings_event_id ON pings(event_id) WHERE event_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pings_pinned ON pings(wave_id, pinned_at) WHERE pinned_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pings_expires ON pings(expires_at) WHERE expires_at IS NOT NULL AND deleted = 0;
+
 -- ============ Full-text search triggers ============
-CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN
-    INSERT INTO pings_fts(rowid, id, content) VALUES (NEW.rowid, NEW.id, NEW.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS pings_fts_delete AFTER DELETE ON pings BEGIN
-    INSERT INTO pings_fts(pings_fts, rowid, id, content) VALUES ('delete', OLD.rowid, OLD.id, OLD.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS pings_fts_update AFTER UPDATE ON pings BEGIN
-    INSERT INTO pings_fts(pings_fts, rowid, id, content) VALUES ('delete', OLD.rowid, OLD.id, OLD.content);
-    INSERT INTO pings_fts(rowid, id, content) VALUES (NEW.rowid, NEW.id, NEW.content);
-END;
-
 CREATE TRIGGER IF NOT EXISTS trg_broadcasts_recording_cleanup
         AFTER DELETE ON broadcasts
         WHEN OLD.recording_key IS NOT NULL
@@ -1926,3 +1913,20 @@ CREATE TRIGGER IF NOT EXISTS trg_attachments_tombstone
         BEGIN
           INSERT OR IGNORE INTO attachment_tombstones (path, queued_at) VALUES (OLD.path, datetime('now'));
         END;
+
+CREATE TRIGGER IF NOT EXISTS pings_fts_insert AFTER INSERT ON pings BEGIN
+    INSERT INTO pings_fts(rowid, id, content) VALUES (NEW.rowid, NEW.id, NEW.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS pings_fts_delete AFTER DELETE ON pings BEGIN
+    INSERT INTO pings_fts(pings_fts, rowid, id, content) VALUES ('delete', OLD.rowid, OLD.id, OLD.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS pings_fts_update AFTER UPDATE ON pings BEGIN
+    INSERT INTO pings_fts(pings_fts, rowid, id, content) VALUES ('delete', OLD.rowid, OLD.id, OLD.content);
+    INSERT INTO pings_fts(rowid, id, content) VALUES (NEW.rowid, NEW.id, NEW.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS pings_parent_set_null AFTER DELETE ON pings BEGIN
+        UPDATE pings SET parent_id = NULL WHERE parent_id = OLD.id;
+      END;

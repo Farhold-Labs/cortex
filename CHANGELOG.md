@@ -5,13 +5,26 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.185.1] - 2026-12-22
+
+### Fixed
+- **Replying to a ping from another server works again** (broken since v2.183.0; found in the owner's phone check of 3C). Every such reply failed with `FOREIGN KEY constraint failed`, on the wave's own server and on a copy, in both directions.
+  - **Why:** `pings.parent_id` referenced `pings(id)`, but the parent of such a reply is held in `remote_pings`. A 2025 workaround switched foreign keys off around that insert. SQLite ignores that inside a transaction, and since Batch 3A every send commits in one, together with its outgoing federation messages (`commitWithOutbox`). No test covered a reply across servers.
+  - **Now:** `pings` is rebuilt at boot without that reference, by SQLite's procedure for removing a constraint. Foreign keys are off outside any transaction, so dropping the old table removes no read receipts, history or notifications. Every row is copied with its rowid, which the search index uses. Indexes and triggers are made again, and the copy is checked (rows, rowids, the search index's integrity check) before it commits. If anything is unexpected, the table is left as it was and the server logs why.
+  - **A trigger keeps `ON DELETE SET NULL`:** deleting a parent still clears its replies' `parent_id`.
+  - **The parent is now checked by the server:** it must be a ping in the same wave (here or from another server) or the wave's root ping, else 400 `PARENT_NOT_IN_WAVE`. The reference used to refuse only a parent that didn't exist; one in another wave was taken.
+  - Tested in `tests/federation-remote-reply.test.cjs` (a reply on the wave's server and on a copy, stored and sent; the parent check; the migration on a v2.185.0 database), with a counterfactual that keeps the reference and shows both replies fail again.
 
 ### Security
 - **Supply-chain hardening, after the AI-Hulud campaign** (AIR Research Lab, 2026-12-10; stolen GitHub tokens used to plant agent hooks and CI steps). A check of this machine, every local checkout, Cortex's history and the GitHub accounts found none of its indicators; both Claude and Codex checked.
   - **CI's Actions are pinned to commit hashes** (`actions/checkout` and `actions/setup-node` v4.4.0, each the tag's signed commit), and checkout keeps no token on the runner (`persist-credentials: false`).
   - **A pull request that changes agent settings, editor tasks, CI, npm or git configuration, or agent instruction files** (`.claude/`, `.gemini/`, `.cursor/`, `.codex/`, `.vscode/`, `.github/`, `.mcp.json`, `.npmrc`, `.gitmodules`, `.gitattributes`, `*.code-workspace`, `CLAUDE.md`, `AGENTS.md` and the like) fails the new **Agent config guard** until someone who read it submits a pull-request review on its **latest commit** whose first line is `agent-config-reviewed`, then re-runs the check. GitHub records the commit each review was made on, so a later push needs a new review (independent review: a label, the first design, outlived the pushes after it). The guard fails closed when GitHub's file list can't show the whole diff (it stops at 3,000 files), and when the pull request's head is no longer the commit its run was started for, checked before reading the diff and again before passing (independent review, round 2: a re-run keeps its original event, so a re-run of an older push could have judged the later diff by a review of the older commit). It runs on `pull_request_target`, so master's copy runs, whatever the pull request's base (a pull request can't edit it to pass; GitHub has taken it from the default branch since 2025-12-08). The repository is public, where GitHub has blocked `pull_request_target` by default since 2026-12-02, so repository Actions policy 38411 allows it for this workflow only, and reads files and reviews from the API without checking out or running the pull request's code. Such a change can't slip through review unseen; it does not stop someone holding a write token.
   - **npm install scripts are off** (`.npmrc` at the root, in `server/` and in `client/`). `better-sqlite3` is rebuilt by name, in CI and in every install instruction (`README.md`, `CLAUDE.md`, `docs/DEPLOYMENT.md`, including the optional SQLCipher binding). Measured: a clean `npm ci` of the server with scripts off leaves no SQLite binding; the named rebuild restores it, and `firebase-admin` and `protobufjs` load without theirs.
+
+### Upgrading
+- **This release migrates:** `pings` is rebuilt once at boot (same columns, rows, indexes and search index; one foreign key fewer and one trigger more). **Back up the database first.** Later starts skip it.
+- **Rolling back to v2.185.0 keeps the rebuilt table,** which v2.185.0 reads and writes normally; it only brings back the failing replies.
+- **A server installing its dependencies afresh** (`npm ci` in `server/`) must then run `npm rebuild better-sqlite3 --ignore-scripts=false`, because install scripts are now off. Updating the code without reinstalling needs nothing.
 
 ## [2.185.0] - 2026-12-21
 
