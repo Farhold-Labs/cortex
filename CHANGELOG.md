@@ -5,6 +5,14 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **Supply-chain hardening, after the AI-Hulud campaign** (AIR Research Lab, 2026-12-10; stolen GitHub tokens used to plant agent hooks and CI steps). A check of this machine, every local checkout, Cortex's history and the GitHub accounts found none of its indicators; both Claude and Codex checked.
+  - **CI's Actions are pinned to commit hashes** (`actions/checkout` and `actions/setup-node` v4.4.0, each the tag's signed commit), and checkout keeps no token on the runner (`persist-credentials: false`).
+  - **A pull request that changes agent settings, editor tasks, CI, npm or git configuration, or agent instruction files** (`.claude/`, `.gemini/`, `.cursor/`, `.codex/`, `.vscode/`, `.github/`, `.mcp.json`, `.npmrc`, `.gitmodules`, `.gitattributes`, `*.code-workspace`, `CLAUDE.md`, `AGENTS.md` and the like) fails the new **Agent config guard** until someone who read it submits a pull-request review on its **latest commit** whose first line is `agent-config-reviewed`, then re-runs the check. GitHub records the commit each review was made on, so a later push needs a new review (independent review: a label, the first design, outlived the pushes after it). The guard fails closed when GitHub's file list can't show the whole diff (it stops at 3,000 files), and when the pull request's head is no longer the commit its run was started for, checked before reading the diff and again before passing (independent review, round 2: a re-run keeps its original event, so a re-run of an older push could have judged the later diff by a review of the older commit). It runs on `pull_request_target`, so the target branch's copy runs (a pull request can't edit it to pass), and reads files and reviews from the API without checking out or running the pull request's code. Such a change can't slip through review unseen; it does not stop someone holding a write token.
+  - **npm install scripts are off** (`.npmrc` at the root, in `server/` and in `client/`). `better-sqlite3` is rebuilt by name, in CI and in every install instruction (`README.md`, `CLAUDE.md`, `docs/DEPLOYMENT.md`, including the optional SQLCipher binding). Measured: a clean `npm ci` of the server with scripts off leaves no SQLite binding; the named rebuild restores it, and `firebase-admin` and `protobufjs` load without theirs.
+
 ## [2.185.0] - 2026-12-21
 
 ### Security

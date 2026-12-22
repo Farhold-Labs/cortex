@@ -1,0 +1,115 @@
+# Agent and pipeline configuration guard (supply-chain hardening, 2026-12)
+#
+# The AI-Hulud campaign (AIR Research Lab, 2026-12-10) used stolen GitHub
+# tokens to commit files that coding agents and editors run on their own when a
+# folder is opened (.claude/settings.json and .gemini/settings.json
+# SessionStart hooks, .cursor/rules with alwaysApply, .vscode/tasks.json
+# folder-open tasks) and a step injected into CI workflows. Each commit reused
+# the previous commit's message and date, so the log looked unchanged.
+#
+# This fails a pull request that adds, changes, renames or removes any such
+# file until someone who read the change approves it ON THE PULL REQUEST'S
+# LATEST COMMIT: a pull-request review (an approval or a plain comment review
+# does) whose first line is `agent-config-reviewed`, by the repository's
+# owner, an organisation member or a collaborator. GitHub records which commit
+# every review was made on, so any later push needs a new review; a label
+# could not say what it approved (independent review, 2026-12-18). After
+# submitting the review, re-run this check. It makes such a change impossible
+# to miss; it is not a barrier against someone who holds a token with write
+# access (they can review too), which is why tokens are kept narrow.
+#
+# pull_request_target, so the guard that runs is always the target branch's
+# copy: on pull_request a pull request runs its own edited workflow, and could
+# rewrite the guard to pass. Nothing from the pull request is checked out or
+# run here; the changed files and reviews come from the API, with a read-only
+# token, and are only compared. Keep it that way: never add a checkout of the
+# pull request's code to this workflow. (A pull request that adds or changes
+# this file is guarded by the copy already on its target branch; the first
+# one to add it is reviewed by hand.)
+
+name: Agent config guard
+
+on:
+  pull_request_target:
+    branches: [develop, qa, master]
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: agent-config-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  guard:
+    name: Agent and workflow config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Look for changes to files agents, editors, git or CI act on
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eo pipefail
+          # Paths that run code or steer an agent, editor or git without anyone
+          # typing a command: agent settings, hooks and rules (Claude, Gemini,
+          # Cursor, Codex, Continue, Windsurf, Cline, Roo, Aider), editor tasks
+          # and workspaces, MCP servers, CI, npm configuration, git hook
+          # managers, git attributes, submodules and LFS, and agent instruction
+          # files.
+          pattern='(^|/)(\.claude|\.gemini|\.cursor|\.codex|\.continue|\.windsurf|\.roo|\.vscode|\.github|\.husky|\.devcontainer)/|(^|/)(\.mcp\.json|\.npmrc|\.npm-extension\.(mjs|cjs|js)|\.yarnrc(\.yml)?|\.gitmodules|\.gitattributes|\.lfsconfig|CLAUDE\.md|AGENTS\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|\.clinerules|\.roorules|\.aider\.conf\.yml)$|\.code-workspace$'
+
+          # Everything below is read from the pull request as it is now, but
+          # HEAD_SHA is the commit this run's event named; a re-run keeps its
+          # original event. Go on only while they are the same commit, checked
+          # before reading the diff and again before passing, so a re-run of an
+          # older event can't judge a later diff by a review of an earlier
+          # commit (independent review, 2026-12-18). A newer push starts its
+          # own run.
+          same_head() {
+            live=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
+            if [ "$live" != "$HEAD_SHA" ]; then
+              echo "::error::This run is for $HEAD_SHA, but the pull request is now at $live. Its own run decides; this one fails."
+              exit 1
+            fi
+          }
+          same_head
+
+          # The file list API returns at most 3,000 files. Fail closed unless
+          # what came back is the whole diff.
+          total=$(gh api "repos/$REPO/pulls/$PR" --jq '.changed_files')
+          listing=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | [.filename, (.previous_filename // "")] | @tsv')
+          listed=$(printf '%s\n' "$listing" | grep -c . || true)
+          if [ "$total" -ge 3000 ] || [ "$listed" -ne "$total" ]; then
+            echo "::error::Could not see the whole diff ($listed of $total files listed; the API stops at 3,000). Split the pull request."
+            exit 1
+          fi
+          # Both sides of a rename count: moving a hook file in or out is a change.
+          changed=$(printf '%s\n' "$listing" | tr '\t' '\n' | grep -E "$pattern" | sort -u || true)
+          if [ -z "$changed" ]; then
+            same_head
+            echo "No agent, editor, git, CI or npm configuration changed."
+            exit 0
+          fi
+          echo "This pull request changes files that agents, editors, git or CI act on:"
+          printf '%s\n' "$changed" | sed 's/^/  /'
+
+          # A review of THIS commit whose first line is agent-config-reviewed.
+          reviewers=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]
+            | select(.commit_id == env.HEAD_SHA)
+            | select(.state == "APPROVED" or .state == "COMMENTED")
+            | select(.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")
+            | select(((.body // "") | split("\n")[0] | gsub("\\s"; "") | ascii_downcase) == "agent-config-reviewed")
+            | .user.login' | sort -u)
+          if [ -n "$reviewers" ]; then
+            same_head
+            echo "Reviewed on $HEAD_SHA by: $reviewers"
+            exit 0
+          fi
+          echo "::error::Read these changes, then submit a review on the latest commit ($HEAD_SHA) whose first line is agent-config-reviewed, and re-run this check."
+          exit 1

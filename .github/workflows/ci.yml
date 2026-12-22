@@ -10,6 +10,12 @@
 # firebase-admin 14 requires >= 22. Testing on an older line would prove the
 # wrong thing.
 
+# Supply-chain hardening (2026-12, after the AI-Hulud campaign): every
+# third-party Action is pinned to a full commit hash (the tag it was taken
+# from is in the comment; check a new hash is that tag's signed commit before
+# changing it), and checkout keeps no token on the runner
+# (persist-credentials: false): nothing here pushes.
+
 name: CI
 
 on:
@@ -32,9 +38,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # the federation labs alone take about 14 minutes on hosted runners (v2.184.0)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -48,8 +56,15 @@ jobs:
       # DOMPurify and jsdom out of the CLIENT tree. The root manifest is not
       # installed: it carries only pm2, which nothing in the repo requires, and
       # `npm test` is plain `node --test`.
+      # Install scripts are off (server/.npmrc, supply-chain hardening
+      # 2026-12): a compromised package's install script is how the
+      # Shai-Hulud worms spread. better-sqlite3 is the one package here whose
+      # script the server needs (it fetches or builds the native binding), so
+      # it alone is rebuilt with its script, by name.
       - name: Install server dependencies
-        run: npm ci
+        run: |
+          npm ci
+          npm rebuild better-sqlite3 --ignore-scripts=false
         working-directory: server
 
       # --ignore-scripts: nothing here needs a client install script. canvas (a
@@ -87,9 +102,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -126,9 +143,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
 
@@ -155,9 +174,10 @@ jobs:
       # The scan reads history, so it needs all of it. The default shallow
       # checkout would look clean simply by not fetching the commits where a
       # leak would live — a green tick meaning "I did not look".
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Scan history for committed credentials
         run: python3 tools/secret-scan.py

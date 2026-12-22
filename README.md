@@ -20,6 +20,7 @@
 ```bash
 cd server
 npm install
+npm rebuild better-sqlite3 --ignore-scripts=false  # install scripts are off (.npmrc); this one is needed
 cp .env.example .env  # Edit with your settings
 npm start
 ```
