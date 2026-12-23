@@ -212,14 +212,18 @@ cd /opt/cortex
 git clone https://github.com/Farhold-Labs/cortex.git app
 cd app
 
-# Install server dependencies
+# Install server dependencies. server/.npmrc turns install scripts off, so
+# better-sqlite3's native binding is built (or fetched) by name afterwards.
 cd server
-npm install
+npm ci
+npm rebuild better-sqlite3 --ignore-scripts=false
 
 # Install client dependencies
 cd ../client
-npm install
+npm ci
 ```
+
+**Install scripts are off** (`ignore-scripts=true` in `.npmrc`, `server/.npmrc` and `client/.npmrc`, since 2026-12). A compromised package's install script is how the Shai-Hulud worms spread, and nothing but `better-sqlite3` needs one: `@firebase/util` and `protobufjs` only run optional checks. A package that needs its script is rebuilt by name, after reading what it runs: `npm rebuild <name> --ignore-scripts=false`. On the client that is `canvas`, only for regenerating icons. If the server stops at start with `Could not locate the bindings file`, the rebuild was skipped.
 
 ---
 
@@ -237,8 +241,11 @@ cd /opt/cortex/app/server
 # Remove standard sqlite binding
 npm uninstall better-sqlite3
 
-# Install SQLCipher binding (compiles against system libsqlcipher)
-npm install @journeyapps/sqlcipher --build-from-source
+# Install SQLCipher binding (compiles against system libsqlcipher). Install
+# scripts are off (server/.npmrc), so the install fetches the package and the
+# named rebuild compiles it.
+npm install @journeyapps/sqlcipher
+npm rebuild @journeyapps/sqlcipher --ignore-scripts=false --build-from-source
 ```
 
 The `@journeyapps/sqlcipher` package is a drop-in replacement — same API as `better-sqlite3` but compiled against SQLCipher.
