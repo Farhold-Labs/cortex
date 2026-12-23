@@ -4829,7 +4829,10 @@ export class DatabaseSQLite {
     const refuse = (why) => { console.error(`❌ pings not rebuilt (v2.185.1): ${why}. Replies to pings from other servers will keep failing.`); return false; };
     if (this.db.inTransaction) return refuse('called inside a transaction');
     const table = this.db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pings'`).get()?.sql || '';
-    const reference = /(\bparent_id\s+TEXT)\s+REFERENCES\s+pings\s*\(\s*id\s*\)\s+ON\s+DELETE\s+SET\s+NULL/gi;
+    // A table that was ever renamed (droplets became pings) has its references
+    // written by SQLite with the name quoted: REFERENCES "pings"(id). Farhold's
+    // and QA's are; v2.185.1 matched only the bare name and refused them (v2.185.2).
+    const reference = /(\bparent_id\s+TEXT)\s+REFERENCES\s+(?:pings|"pings")\s*\(\s*id\s*\)\s+ON\s+DELETE\s+SET\s+NULL/gi;
     if ((table.match(reference) || []).length !== 1) return refuse('its definition is not the expected one');
     const head = /^CREATE TABLE\s+"?pings"?\s*\(/i;
     if (!head.test(table)) return refuse('its definition is not the expected one');
