@@ -4838,6 +4838,19 @@ export class DatabaseSQLite {
     const columns = this.db.prepare('PRAGMA table_info(pings)').all().map(c => `"${c.name.replace(/"/g, '""')}"`).join(', ');
     const hasSearch = !!this.db.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'pings_fts'`).get();
     const shape = () => this.db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(rowid), 0) AS s, COALESCE(MAX(rowid), 0) AS m FROM pings').get();
+    // SQLite's procedure ends with foreign_key_check. An older database may
+    // already hold violations (rows written while enforcement was off), so
+    // the rebuild must add none: every one after was there before. Keyed by
+    // table, row and referenced table, since the rebuild renumbers pings'
+    // foreign keys (Codex r1).
+    const violations = () => new Set(this.db.prepare('PRAGMA foreign_key_check').all().map(v => `${v.table}|${v.rowid}|${v.parent}`));
+    // The search index compared with the rebuilt rows themselves (rank 1),
+    // not only its own structure (Codex r1). An index already out of step
+    // with its rows is not this migration's to fix, so then only the
+    // structure is checked, and it is said.
+    const searchMatches = () => {
+      try { this.db.exec(`INSERT INTO pings_fts(pings_fts, rank) VALUES ('integrity-check', 1)`); return true; } catch { return false; }
+    };
 
     this.db.pragma('foreign_keys = OFF');
     try {
@@ -4845,6 +4858,9 @@ export class DatabaseSQLite {
       console.log('📝 Rebuilding pings without the foreign key on parent_id (v2.185.1)...');
       this.db.transaction(() => {
         const before = shape();
+        const violationsBefore = violations();
+        const searchMatchedBefore = hasSearch && searchMatches();
+        if (hasSearch && !searchMatchedBefore) console.warn('   ⚠️  the search index did not match pings before the rebuild; only its structure is checked');
         this.db.exec('DROP TABLE IF EXISTS pings_rebuilt');
         this.db.exec(created);
         this.db.exec(`INSERT INTO pings_rebuilt (rowid, ${columns}) SELECT rowid, ${columns} FROM pings`);
@@ -4854,7 +4870,13 @@ export class DatabaseSQLite {
         const after = shape();
         if (after.n !== before.n || after.s !== before.s || after.m !== before.m) throw new Error('the copy does not have the same rows');
         if (this.db.prepare(`SELECT 1 FROM pragma_foreign_key_list('pings') WHERE "from" = 'parent_id'`).get()) throw new Error('the reference is still there');
-        if (hasSearch) this.db.exec(`INSERT INTO pings_fts(pings_fts) VALUES ('integrity-check')`);
+        const added = [...violations()].filter(v => !violationsBefore.has(v));
+        if (added.length) throw new Error(`the copy broke ${added.length} reference(s), first ${added[0]}`);
+        if (searchMatchedBefore) {
+          if (!searchMatches()) throw new Error('the search index no longer matches pings');
+        } else if (hasSearch) {
+          this.db.exec(`INSERT INTO pings_fts(pings_fts) VALUES ('integrity-check')`);
+        }
       })();
       console.log('✅ pings rebuilt');
       return true;

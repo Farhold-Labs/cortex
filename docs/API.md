@@ -2250,7 +2250,7 @@ Create a new ping in a wave (alias for `/api/messages`).
 
 **WebSocket Event:** `new_ping` (and `new_message` for backward compatibility)
 
-**`parent_id` (v2.185.1):** the ping this one replies to. It must be a ping in the same wave, held here or from another server, or the wave's root ping (a burst wave starts from a ping in the wave it came from). Anything else, including a ping that doesn't exist, is 400 `PARENT_NOT_IN_WAVE`. The same applies to `POST /api/pings` and the deprecated `POST /api/messages`. Before v2.185.1 a reply to a ping from another server failed with 500 (since v2.183.0), and a parent in another wave was accepted.
+**`parent_id` (v2.185.1):** the ping this one replies to. It must be a ping in the same wave, held here or from another server, or the wave's root ping (a burst wave starts from a ping in the wave it came from). Anything else, including a ping that doesn't exist, is 400 `PARENT_NOT_IN_WAVE`. The same applies to `POST /api/pings`, the deprecated `POST /api/messages`, a bot's `POST /api/bot/ping` and its webhook (`POST /api/webhooks/:botId/:secret`), which take it as `parentId`. Before v2.185.1 a reply to a ping from another server failed with 500 (since v2.183.0), and a parent in another wave was accepted.
 
 ---
 
