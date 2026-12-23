@@ -42,7 +42,7 @@ Three permanent branches with GitHub branch protection enforced:
 | `qa` | Testing/QA — merge from develop | Yes | 1 |
 | `master` | Production — merge from qa after QA approval | Yes | 1 (stale reviews dismissed) |
 
-Protection applies to admins too.
+The four CI checks (below) are required on all three, for admins too: a repository ruleset with no bypass (2026-12-18). The pull-request and approval rules are not enforced on admins, because with one account the owner can't approve their own PRs; `--admin` merges skip only those.
 
 **Workflow:**
 1. Branch off `develop` (e.g. `feat/file-attachments`, `fix/…`)
@@ -100,7 +100,9 @@ Restart **`cortex-web` as well** after every client build. `serve.mjs` holds `in
 - `npm audit` at moderate for server and client, through `tools/audit-gate.mjs`, which excuses only listed advisories, each with a reason and a review date on which it fails again (v2.135.0);
 - `tools/secret-scan.py` over the whole history.
 
-It runs on PRs, but merges use `--admin`, so run the tests yourself before merging.
+It runs on PRs and on pushes to the three branches. Its four checks must pass before anything merges or is pushed there, `--admin` included, so a back-merge push waits until CI has passed on that commit. Run the tests yourself before opening the PR anyway.
+
+**Supply chain (2026-12, after AI-Hulud).** Actions are pinned to commit hashes (check a new hash is the tag's signed commit) and checkout keeps no token. npm install scripts are off (`.npmrc`); the server rebuilds `better-sqlite3` by name (`docs/DEPLOYMENT.md`). A PR touching agent settings, editor tasks, CI, `.npmrc`, git configuration or agent instruction files fails the **Agent config guard** until someone who read it submits a pull-request review whose first line is `agent-config-reviewed` **on the PR's latest commit**, then re-runs the check; a new push needs a new review. Never open a repo from outside in an agent before reading its `.claude/`, `.gemini/`, `.cursor/`, `.vscode/` and `.mcp.json`.
 
 Then test the affected functionality manually. For UI work, drive the real running app headlessly (Chrome DevTools Protocol) at a phone size; it catches what a build cannot. Real-device behaviour (rotation, camera, downloads in the Android app) needs a person with a phone, so say when something is only verified headlessly.
 
@@ -223,6 +225,7 @@ npm test                 # node --test tests/*.test.cjs
 ```bash
 cd server
 npm install
+npm rebuild better-sqlite3 --ignore-scripts=false   # install scripts are off (.npmrc); the SQLite binding needs its script
 npm start                # production server (port 3001)
 npm run dev              # node --watch
 ```

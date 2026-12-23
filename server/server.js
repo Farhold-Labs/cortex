@@ -15697,6 +15697,18 @@ app.delete('/api/admin/bots/:id/permissions/:waveId', authenticateToken, (req, r
 // ============ Bot API Endpoints (v2.1.0) ============
 // These endpoints use authenticateBotToken middleware
 
+// v2.185.1: a reply's parent must be in its wave (or be the wave's root
+// ping), here or from another server. pings.parent_id no longer has a
+// foreign key, because that refused a parent from another server, so every
+// route that takes a parent from the caller checks it here: /api/pings, the
+// deprecated /api/messages, /api/bot/ping and the bot webhook (Codex, r1).
+const PARENT_NOT_IN_WAVE = Object.freeze({ error: 'That message is not in this wave', code: 'PARENT_NOT_IN_WAVE' });
+function replyParentRefused(waveId, parentId) {
+  if (!parentId) return false;
+  if (typeof db.pingIsReplyParent !== 'function') return false; // JSON store: no replies across servers
+  return !db.pingIsReplyParent(waveId, parentId);
+}
+
 /**
  * Bot: Create ping in wave
  */
@@ -15731,13 +15743,16 @@ app.post('/api/bot/ping', authenticateBotToken, botLimiter, (req, res) => {
       return res.status(400).json({ error: 'Encrypted pings require nonce and keyVersion' });
     }
 
+    const parentId = req.body.parentId ? sanitizeInput(req.body.parentId) : null;
+    if (replyParentRefused(waveId, parentId)) return res.status(400).json(PARENT_NOT_IN_WAVE);
+
     // The ping and its outbox rows commit together (CORTEX-FED-002); its
     // live updates and pushes wait for the commit.
     const ping = commitWithOutbox(() => {
       // Create ping as bot (botId is stored in pings table)
       const ping = db.createMessage({
         waveId,
-        parentId: req.body.parentId ? sanitizeInput(req.body.parentId) : null,
+        parentId,
         authorId: req.bot.owner_user_id, // Use bot owner to satisfy FK constraint
         content,
         privacy: wave.privacy,
@@ -15971,13 +15986,16 @@ app.post('/api/webhooks/:botId/:webhookSecret', express.json({ limit: '50kb' }),
       return res.status(404).json({ error: 'Wave not found' });
     }
 
+    const replyTo = parentId ? sanitizeInput(parentId) : null;
+    if (replyParentRefused(waveId, replyTo)) return res.status(400).json(PARENT_NOT_IN_WAVE);
+
     // Sanitize content (webhooks cannot send encrypted content)
     const sanitizedContent = sanitizeMessage(content);
 
     // Create ping as bot (botId is stored in pings table)
     const ping = db.createMessage({
       waveId,
-      parentId: parentId ? sanitizeInput(parentId) : null,
+      parentId: replyTo,
       authorId: bot.owner_user_id, // Use bot owner to satisfy FK constraint
       content: sanitizedContent,
       privacy: wave.privacy,
@@ -30811,6 +30829,7 @@ app.post('/api/pings', authenticateToken, (req, res) => {
   if (!parentId && rootId) {
     parentId = rootId;
   }
+  if (replyParentRefused(waveId, parentId)) return res.status(400).json(PARENT_NOT_IN_WAVE);
 
   // v2.122.0 — expiring pings: the wave's timer, or a shorter one chosen.
   const expiry = resolvePingExpiry(wave, req.body.expiresIn);
@@ -31418,6 +31437,7 @@ app.post('/api/messages', authenticateToken, deprecatedEndpoint, (req, res) => {
   if (!parentId && rootId) {
     parentId = rootId;
   }
+  if (replyParentRefused(waveId, parentId)) return res.status(400).json(PARENT_NOT_IN_WAVE);
 
   const message = db.createMessage({
     waveId,

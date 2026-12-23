@@ -4775,6 +4775,22 @@ export class DatabaseSQLite {
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_dice_rolls_ref ON dice_rolls(wave_id, ref);`);
     }
 
+    // v2.185.1: replies to pings from other servers. pings.parent_id referenced
+    // pings(id), but a reply's parent may be a ping held in remote_pings. The
+    // insert switched foreign keys off around such a reply, which SQLite
+    // ignores inside a transaction; since v2.183.0 every send commits in one
+    // (commitWithOutbox), so every such reply failed. The table is rebuilt
+    // without that reference. The route checks the parent instead
+    // (pingIsReplyParent), and a trigger keeps ON DELETE SET NULL.
+    if (this.db.prepare(`SELECT 1 FROM pragma_foreign_key_list('pings') WHERE "from" = 'parent_id'`).get()) {
+      this.rebuildPingsWithoutParentReference();
+    }
+    this.db.exec(`
+      CREATE TRIGGER IF NOT EXISTS pings_parent_set_null AFTER DELETE ON pings BEGIN
+        UPDATE pings SET parent_id = NULL WHERE parent_id = OLD.id;
+      END;
+    `);
+
     // v2.105.1 — clear residue from deletions that ran without foreign-key
     // enforcement. Runs every boot and is silent when there is nothing to do,
     // because "nothing to do" is the expected state from here on: the deletion
@@ -4796,6 +4812,94 @@ export class DatabaseSQLite {
       console.error('Could not clear orphaned user references:', err.message);
     }
 
+  }
+
+  /**
+   * v2.185.1: pings without the foreign key on parent_id, by SQLite's
+   * procedure for removing a constraint: foreign keys off, outside any
+   * transaction (inside one the pragma does nothing, and dropping the old
+   * table would then delete every read receipt, edit and notification row
+   * that references it); in one transaction, a new table from the old one's
+   * own definition minus that reference, every row copied with its rowid
+   * (the search index finds pings by rowid), the old table dropped, the new
+   * one renamed, its indexes and triggers made again, and the copy checked
+   * before it commits. Anything unexpected leaves the table as it was.
+   */
+  rebuildPingsWithoutParentReference() {
+    const refuse = (why) => { console.error(`❌ pings not rebuilt (v2.185.1): ${why}. Replies to pings from other servers will keep failing.`); return false; };
+    if (this.db.inTransaction) return refuse('called inside a transaction');
+    const table = this.db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pings'`).get()?.sql || '';
+    const reference = /(\bparent_id\s+TEXT)\s+REFERENCES\s+pings\s*\(\s*id\s*\)\s+ON\s+DELETE\s+SET\s+NULL/gi;
+    if ((table.match(reference) || []).length !== 1) return refuse('its definition is not the expected one');
+    const head = /^CREATE TABLE\s+"?pings"?\s*\(/i;
+    if (!head.test(table)) return refuse('its definition is not the expected one');
+    const created = table.replace(reference, '$1').replace(head, 'CREATE TABLE pings_rebuilt (');
+    const others = this.db.prepare(`SELECT sql FROM sqlite_master WHERE tbl_name = 'pings' AND type IN ('index', 'trigger') AND sql IS NOT NULL`).all().map(r => r.sql);
+    const columns = this.db.prepare('PRAGMA table_info(pings)').all().map(c => `"${c.name.replace(/"/g, '""')}"`).join(', ');
+    const hasSearch = !!this.db.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'pings_fts'`).get();
+    const shape = () => this.db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(rowid), 0) AS s, COALESCE(MAX(rowid), 0) AS m FROM pings').get();
+    // SQLite's procedure ends with foreign_key_check. An older database may
+    // already hold violations (rows written while enforcement was off), so
+    // the rebuild must add none: every one after was there before. Keyed by
+    // table, row and referenced table, since the rebuild renumbers pings'
+    // foreign keys (Codex r1).
+    const violations = () => new Set(this.db.prepare('PRAGMA foreign_key_check').all().map(v => `${v.table}|${v.rowid}|${v.parent}`));
+    // The search index compared with the rebuilt rows themselves (rank 1),
+    // not only its own structure (Codex r1). An index already out of step
+    // with its rows is not this migration's to fix, so then only the
+    // structure is checked, and it is said.
+    const searchMatches = () => {
+      try { this.db.exec(`INSERT INTO pings_fts(pings_fts, rank) VALUES ('integrity-check', 1)`); return true; } catch { return false; }
+    };
+
+    this.db.pragma('foreign_keys = OFF');
+    try {
+      if (this.db.pragma('foreign_keys', { simple: true }) !== 0) return refuse('foreign keys could not be switched off');
+      console.log('📝 Rebuilding pings without the foreign key on parent_id (v2.185.1)...');
+      this.db.transaction(() => {
+        const before = shape();
+        const violationsBefore = violations();
+        const searchMatchedBefore = hasSearch && searchMatches();
+        if (hasSearch && !searchMatchedBefore) console.warn('   ⚠️  the search index did not match pings before the rebuild; only its structure is checked');
+        this.db.exec('DROP TABLE IF EXISTS pings_rebuilt');
+        this.db.exec(created);
+        this.db.exec(`INSERT INTO pings_rebuilt (rowid, ${columns}) SELECT rowid, ${columns} FROM pings`);
+        this.db.exec('DROP TABLE pings');
+        this.db.exec('ALTER TABLE pings_rebuilt RENAME TO pings');
+        for (const sql of others) this.db.exec(sql);
+        const after = shape();
+        if (after.n !== before.n || after.s !== before.s || after.m !== before.m) throw new Error('the copy does not have the same rows');
+        if (this.db.prepare(`SELECT 1 FROM pragma_foreign_key_list('pings') WHERE "from" = 'parent_id'`).get()) throw new Error('the reference is still there');
+        const added = [...violations()].filter(v => !violationsBefore.has(v));
+        if (added.length) throw new Error(`the copy broke ${added.length} reference(s), first ${added[0]}`);
+        if (searchMatchedBefore) {
+          if (!searchMatches()) throw new Error('the search index no longer matches pings');
+        } else if (hasSearch) {
+          this.db.exec(`INSERT INTO pings_fts(pings_fts) VALUES ('integrity-check')`);
+        }
+      })();
+      console.log('✅ pings rebuilt');
+      return true;
+    } catch (err) {
+      return refuse(err.message);
+    } finally {
+      this.db.pragma('foreign_keys = ON');
+    }
+  }
+
+  // v2.185.1: what a new reply may answer: the wave's root ping (a burst wave
+  // starts from a ping in the wave it came from), or a ping in this wave,
+  // here or from another server. The foreign key used to refuse a missing
+  // parent, but not one in another wave.
+  pingIsReplyParent(waveId, parentId) {
+    const wave = this.db.prepare('SELECT root_ping_id FROM waves WHERE id = ?').get(waveId);
+    if (!wave) return false;
+    if (wave.root_ping_id && wave.root_ping_id === parentId) return true;
+    return !!this.db.prepare(`
+      SELECT 1 FROM pings WHERE id = ? AND wave_id = ?
+      UNION ALL SELECT 1 FROM remote_pings WHERE id = ? AND wave_id = ?
+      LIMIT 1
+    `).get(parentId, waveId, parentId, waveId);
   }
 
   prepareStatements() {
@@ -9713,34 +9817,12 @@ export class DatabaseSQLite {
       expiresAt: data.expiresAt !== undefined ? (data.expiresAt || null) : this.waveExpiryFrom(data.waveId, now),
     };
 
-    // Check if parent is a remote ping (exists in remote_pings but not in pings table)
-    // If so, we need to temporarily disable FK checks since remote pings aren't in the pings table
-    let isRemoteParent = false;
-    if (ping.parentId) {
-      const localParent = this.db.prepare('SELECT id FROM pings WHERE id = ?').get(ping.parentId);
-      if (!localParent) {
-        const remoteParent = this.db.prepare('SELECT id FROM remote_pings WHERE id = ?').get(ping.parentId);
-        isRemoteParent = !!remoteParent;
-      }
-    }
-
-    if (isRemoteParent) {
-      // Temporarily disable FK checks for inserting a reply to a remote ping
-      this.db.exec('PRAGMA foreign_keys = OFF');
-      try {
-        this.db.prepare(`
-          INSERT INTO pings (id, wave_id, parent_id, author_id, content, privacy, version, created_at, reactions, encrypted, nonce, key_version, format, bot_id, media_type, media_url, media_duration, media_encrypted, is_thread_reply, event_id, expires_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(ping.id, ping.waveId, ping.parentId, ping.authorId, ping.content, ping.privacy, ping.version, ping.createdAt, ping.encrypted, ping.nonce, ping.keyVersion, ping.format, data.botId || null, ping.mediaType, ping.mediaUrl, ping.mediaDuration, ping.mediaEncrypted, ping.is_thread_reply, ping.eventId, ping.expiresAt);
-      } finally {
-        this.db.exec('PRAGMA foreign_keys = ON');
-      }
-    } else {
-      this.db.prepare(`
-        INSERT INTO pings (id, wave_id, parent_id, author_id, content, privacy, version, created_at, reactions, encrypted, nonce, key_version, format, bot_id, media_type, media_url, media_duration, media_encrypted, is_thread_reply, event_id, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(ping.id, ping.waveId, ping.parentId, ping.authorId, ping.content, ping.privacy, ping.version, ping.createdAt, ping.encrypted, ping.nonce, ping.keyVersion, ping.format, data.botId || null, ping.mediaType, ping.mediaUrl, ping.mediaDuration, ping.mediaEncrypted, ping.is_thread_reply, ping.eventId, ping.expiresAt);
-    }
+    // A reply's parent may be a ping from another server, held in remote_pings
+    // (v2.185.1: pings.parent_id has no foreign key).
+    this.db.prepare(`
+      INSERT INTO pings (id, wave_id, parent_id, author_id, content, privacy, version, created_at, reactions, encrypted, nonce, key_version, format, bot_id, media_type, media_url, media_duration, media_encrypted, is_thread_reply, event_id, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(ping.id, ping.waveId, ping.parentId, ping.authorId, ping.content, ping.privacy, ping.version, ping.createdAt, ping.encrypted, ping.nonce, ping.keyVersion, ping.format, data.botId || null, ping.mediaType, ping.mediaUrl, ping.mediaDuration, ping.mediaEncrypted, ping.is_thread_reply, ping.eventId, ping.expiresAt);
 
     // Author has read their own ping (skip for bot pings)
     if (!data.botId) {
