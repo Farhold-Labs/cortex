@@ -9,7 +9,8 @@
 //   002  /uploads knows a file by one spelling of its path
 //   003  shared links: a channel's or particular people's wave is not everyone's,
 //        and nothing is said about a ping that isn't
-//   004  pairing keeps the key read from the other server's own address
+//   004  pairing keeps the key read from the other server's own address, however
+//        a request in its name arrives or is accepted
 //   005  message previews are parsed without loading or running anything
 //   006  an active authenticator can't be set up again; turning two-factor on
 //        asks for the password; email two-factor can be turned off
@@ -305,27 +306,36 @@ function signedPost(host, pathname, nodeName, privateKey, body) {
   } });
 }
 
-async function pairing(t, patch = []) {
+async function pairing(t, patch = [], dbPatch = []) {
   const theirs = rsa(), other = rsa(), ours = rsa();
   const got = [];
-  const peer = http.createServer((req, res) => {
-    req.resume(); got.push(req.url);
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify(req.url === '/api/federation/identity' ? { nodeName: 'peer.example', publicKey: theirs.publicKey } : { success: true }));
-  });
-  await new Promise(r => peer.listen(0, '127.0.0.1', r));
-  t.after(() => peer.close());
-  const peerBase = `http://127.0.0.1:${peer.address().port}`;
-  const s = await startServer(t, { patch, env: { FEDERATION_ENABLED: 'true', FEDERATION_NODE_NAME: 'host.example' }, seed: (db) => {
+  // The other server. It takes an acceptance only if it asked, as a real one does.
+  const they = { asked: false, busy: false };
+  const serve = async (key, log) => {
+    const srv = http.createServer((req, res) => {
+      req.resume(); log.push(req.url);
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/federation/inbox/accept' && !(they.asked && log === got)) res.statusCode = they.busy ? 503 : 403;
+      res.end(JSON.stringify(req.url === '/api/federation/identity' ? { nodeName: 'peer.example', publicKey: key, protocolVersion: 4 } : { success: true }));
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    t.after(() => srv.close());
+    return `http://127.0.0.1:${srv.address().port}`;
+  };
+  const peerBase = await serve(theirs.publicKey, got);
+  const elsewhere = await serve(other.publicKey, []);   // the same name, another key
+  const s = await startServer(t, { patch, dbPatch, env: { FEDERATION_ENABLED: 'true', FEDERATION_NODE_NAME: 'host.example' }, seed: (db) => {
     db.db.prepare("UPDATE users SET role = 'admin', is_admin = 1 WHERE id = 'ann'").run();
     db.setServerIdentity({ nodeName: 'host.example', publicKey: ours.publicKey, privateKey: ours.privateKey });
   } });
   const admin = await s.login('ann');
   return {
-    s, theirs, other, got, peerBase,
+    s, theirs, other, got, they, peerBase, elsewhere,
     node: () => s.sql("SELECT status, public_key AS key, base_url AS base FROM federation_nodes WHERE node_name = 'peer.example'")[0],
-    waiting: (key) => { s.sql('DELETE FROM federation_requests'); s.sql("INSERT INTO federation_requests (id, from_node_name, from_base_url, from_public_key, to_node_name, status, created_at) VALUES ('fr-1', 'peer.example', 'http://127.0.0.1:9', ?, 'host.example', 'pending', ?)", key, new Date().toISOString()); },
+    waiting: (key, base = 'http://127.0.0.1:9') => { s.sql('DELETE FROM federation_requests'); s.sql("INSERT INTO federation_requests (id, from_node_name, from_base_url, from_public_key, to_node_name, status, created_at) VALUES ('fr-1', 'peer.example', ?, ?, 'host.example', 'pending', ?)", base, key, new Date().toISOString()); },
     forget: () => s.sql('DELETE FROM federation_nodes'),
+    request: () => s.sql("SELECT status FROM federation_requests WHERE id = 'fr-1'")[0].status,
+    accept: () => s.api('POST', '/api/admin/federation/requests/fr-1/accept', { token: admin }),
     ask: () => s.api('POST', '/api/admin/federation/request', { token: admin, body: { baseUrl: peerBase } }),
     theyAsk: (pair) => signedPost(s.host(), '/api/federation/inbox/request', 'peer.example', pair.privateKey, { type: 'federation_request', fromNodeName: 'peer.example', fromBaseUrl: 'http://127.0.0.1:9', fromPublicKey: pair.publicKey, message: null }),
     theyAccept: (pair, key) => signedPost(s.host(), '/api/federation/inbox/accept', 'peer.example', pair.privateKey, { type: 'federation_accepted', requestId: 'x', acceptorNodeName: 'peer.example', acceptorPublicKey: key }),
@@ -352,23 +362,90 @@ test('[004] pairing goes by the key at the other server\'s own address', T, asyn
   assert.equal((await p.ask()).status, 200);
   assert.equal((await p.theyAccept(p.theirs, p.theirs.publicKey)).status, 200);
   assert.equal(p.node().status, 'active');
-  // And a waiting request with their key is accepted, at the address the admin gave.
-  p.forget(); p.waiting(p.theirs.publicKey);
+  // And a waiting request with their key, that they confirm, is accepted at the
+  // address the admin gave.
+  p.forget(); p.waiting(p.theirs.publicKey); p.they.asked = true;
   assert.equal((await p.ask()).status, 200);
+  assert.deepEqual(p.node(), { status: 'active', key: p.theirs.publicKey, base: p.peerBase });
+  assert.equal(p.request(), 'accepted');
+  assert.equal(p.s.sql('SELECT protocol_version v FROM federation_nodes')[0].v, 4);
+});
+
+test('[004] a request in their name that they did not make does not pair us', T, async (t) => {
+  const p = await pairing(t);
+  // It carries their key, which is public. They can't say just now: nothing changes.
+  p.waiting(p.theirs.publicKey, p.elsewhere); p.they.busy = true;
+  assert.equal((await p.ask()).status, 502);
+  assert.equal(p.node(), undefined);
+  assert.equal(p.request(), 'pending');
+  // They say they didn't: declined, and ours is sent as usual.
+  p.they.busy = false; p.got.length = 0;
+  assert.equal((await p.ask()).status, 200);
+  assert.equal(p.node().status, 'outbound_pending');
+  assert.equal(p.request(), 'declined');
+  assert.ok(p.got.includes('/api/federation/inbox/request'));
+  // Nor does one keep theirs from arriving.
+  p.forget(); p.waiting(p.other.publicKey, p.elsewhere);
+  const theirs = await (await p.theyAsk(p.theirs)).json();
+  assert.ok(theirs.requestId, JSON.stringify(theirs));
+  assert.equal((await (await p.theyAsk(p.theirs)).json()).duplicate, true);
+  // The unsigned form is gone.
+  const form = await p.s.api('POST', '/api/server/federation-request', { body: { serverUrl: p.elsewhere } });
+  assert.equal(form.body.code, 'ENDPOINT_RETIRED');
+  assert.equal(p.s.sql("SELECT COUNT(*) c FROM federation_requests WHERE status = 'pending'")[0].c, 2);
+});
+
+test('[004] accepting a request by hand never replaces the key or address we hold', T, async (t) => {
+  const p = await pairing(t);
+  // We asked them; a request in their name waits, with another key and address.
+  assert.equal((await p.ask()).status, 200);
+  const held = p.node();
+  assert.deepEqual(held, { status: 'outbound_pending', key: p.theirs.publicKey, base: p.peerBase });
+  p.waiting(p.other.publicKey, p.elsewhere);
+  assert.equal((await p.accept()).status, 400);
+  assert.deepEqual(p.node(), held);
+  assert.equal(p.request(), 'pending');
+  // Even if their address answers with that key: that takes a handshake.
+  p.s.sql('UPDATE federation_nodes SET base_url = ?', p.elsewhere);
+  assert.equal((await p.accept()).body.code, 'KEY_MISMATCH');
+  assert.equal(p.node().key, p.theirs.publicKey);
+  assert.equal(p.node().status, 'outbound_pending');
+  p.s.sql('UPDATE federation_nodes SET base_url = ?', p.peerBase);
+  // With their key it is accepted, at the address on record.
+  p.waiting(p.theirs.publicKey, p.elsewhere);
+  assert.equal((await p.accept()).status, 200);
+  assert.deepEqual(p.node(), { ...held, status: 'active' });
+  // A server we don't know yet: as it asked.
+  p.forget(); p.waiting(p.theirs.publicKey, p.peerBase);
+  assert.equal((await p.accept()).status, 200);
   assert.deepEqual(p.node(), { status: 'active', key: p.theirs.publicKey, base: p.peerBase });
 });
 
-test('[004] counterfactual: by name alone, another key is taken', T, async (t) => {
+const UNCHECKED = (src) => [
+  swap('const checkedAt = (nodeBefore?.baseUrl || request.fromBaseUrl)', 'const checkedAt = (request.fromBaseUrl)'),
+  swap('    if (nodeBefore?.publicKey && nodeBefore.publicKey !== request.fromPublicKey) {', '    if (false) {'),
+  swap('      theyAsked = told.ok;\n', '      theyAsked = true;\n'),
+].reduce((s, f) => f(s), src);
+
+test('[004] counterfactual: unchecked, a request in their name replaces the key, or pairs us unasked', T, async (t) => {
+  const p = await pairing(t, [UNCHECKED]);
+  p.waiting(p.theirs.publicKey, p.elsewhere);
+  assert.equal((await p.ask()).status, 200);
+  assert.equal(p.node().status, 'active', 'though they never asked');
+  // The check in the database layer is a second one: taken out below as well.
+  const q = await pairing(t, [UNCHECKED], [swap('      if (existingNode?.publicKey && existingNode.publicKey !== request.fromPublicKey) return null;\n', '')]);
+  assert.equal((await q.ask()).status, 200);
+  q.waiting(q.other.publicKey, q.elsewhere);
+  assert.equal((await q.accept()).status, 200);
+  assert.deepEqual(q.node(), { status: 'active', key: q.other.publicKey, base: q.elsewhere });
+});
+
+test('[004] counterfactual: while we wait, any request in their name replaces the key', T, async (t) => {
   const p = await pairing(t, [
-    swap('const sameKey = !!incomingRequest && incomingRequest.fromPublicKey === remoteIdentity.publicKey;', 'const sameKey = !!incomingRequest;'),
     swap('    if (!existingNode.publicKey || fromPublicKey !== existingNode.publicKey) {', '    if (false) {'),
     swap("    db.updateFederationNode(existingNode.id, { status: 'active' });\n", "    db.updateFederationNode(existingNode.id, { status: 'active', publicKey: fromPublicKey });\n"),
   ]);
-  p.waiting(p.other.publicKey);
-  await p.ask();
-  assert.equal(p.node().key, p.other.publicKey);
-  p.forget(); p.s.sql('DELETE FROM federation_requests');
-  await p.ask();
+  assert.equal((await p.ask()).status, 200);
   assert.equal((await p.theyAsk(p.other)).status, 200);
   assert.equal(p.node().key, p.other.publicKey);
 });
@@ -514,6 +591,15 @@ test('[017] start clears a plaintext copy, only where the encrypted one is the s
   // Removed means removed.
   assert.equal((await s.api('PUT', '/api/profile', { token, body: { email: '' } })).status, 200);
   assert.deepEqual(s.sql("SELECT email, email_hash, email_encrypted, email_iv FROM users WHERE id = 'ann'")[0], { email: null, email_hash: null, email_encrypted: null, email_iv: null });
+});
+
+test('[017] an address left undefined in an update is not removed', async () => {
+  const { DatabaseSQLite } = await import('../server/database-sqlite.js');
+  const db = new DatabaseSQLite({ dbPath: ':memory:' });
+  db.createUser({ id: 'u', handle: 'u', email: 'u@example.test', passwordHash: 'x', displayName: 'u' });
+  assert.equal(db.updateUser('u', { displayName: 'U', email: undefined }).email, 'u@example.test');
+  assert.equal(db.updateUser('u', { email: null }).email, null);
+  db.db.close();
 });
 
 test('[017] without an encryption key an address is kept as it is', T, async (t) => {

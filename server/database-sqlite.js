@@ -5260,7 +5260,7 @@ export class DatabaseSQLite {
     const held = this.db.prepare('SELECT email, email_encrypted, email_iv FROM users WHERE id = ?').get(userId);
     updated.email = plaintextIsCopy(held) ? null : held.email;
 
-    if ('email' in updates && !updates.email) {
+    if (updates.email === null || updates.email === '') {
       // Removed: every copy goes. The encrypted one used to stay and come back.
       updated.email = null;
       this.db.prepare('UPDATE users SET email_hash = NULL, email_encrypted = NULL, email_iv = NULL WHERE id = ?').run(userId);
@@ -11471,53 +11471,40 @@ export class DatabaseSQLite {
     }));
   }
 
-  getPendingRequestFromNode(fromNodeName) {
-    const row = this.db.prepare(`
-      SELECT * FROM federation_requests WHERE from_node_name = ? AND status = 'pending'
-    `).get(fromNodeName);
-    if (!row) return null;
-    return {
-      id: row.id,
-      fromNodeName: row.from_node_name,
-      fromBaseUrl: row.from_base_url,
-      fromPublicKey: row.from_public_key,
-      toNodeName: row.to_node_name,
-      message: row.message,
-      status: row.status,
-      createdAt: row.created_at,
-      respondedAt: row.responded_at
-    };
+  /** Every open request in a server's name: there can be more than one (v2.185.3). */
+  getPendingRequestsFromNode(fromNodeName) {
+    return this.getPendingFederationRequests().filter(r => r.fromNodeName === fromNodeName);
   }
 
-  acceptFederationRequest(requestId) {
-    const request = this.getFederationRequest(requestId);
-    if (!request) return null;
-    if (request.status !== 'pending') return null;
+  /**
+   * Accept a pairing request: the server it names becomes active, at the address
+   * the caller checked (`baseUrl`). For one we hold a key for, only with that
+   * key: a request never replaces it (v2.185.3 [SECURITY]).
+   * @returns the request, or null if it isn't open or its key isn't the one held
+   */
+  acceptFederationRequest(requestId, { baseUrl, protocolVersion = 1 } = {}) {
+    return this.db.transaction(() => {
+      const request = this.getFederationRequest(requestId);
+      if (!request || request.status !== 'pending' || !baseUrl) return null;
+      const existingNode = this.getFederationNodeByName(request.fromNodeName);
+      if (existingNode?.publicKey && existingNode.publicKey !== request.fromPublicKey) return null;
 
-    const now = new Date().toISOString();
-
-    // Update request status
-    this.db.prepare(`
-      UPDATE federation_requests SET status = 'accepted', responded_at = ? WHERE id = ?
-    `).run(now, requestId);
-
-    // Create federation node entry (or update if exists)
-    const existingNode = this.getFederationNodeByName(request.fromNodeName);
-    if (existingNode) {
-      this.updateFederationNode(existingNode.id, {
-        publicKey: request.fromPublicKey,
-        status: 'active',
-        baseUrl: request.fromBaseUrl
-      });
-    } else {
-      const nodeId = `node-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      const now = new Date().toISOString();
       this.db.prepare(`
-        INSERT INTO federation_nodes (id, node_name, base_url, public_key, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'active', ?, ?)
-      `).run(nodeId, request.fromNodeName, request.fromBaseUrl, request.fromPublicKey, now, now);
-    }
+        UPDATE federation_requests SET status = 'accepted', responded_at = ? WHERE id = ?
+      `).run(now, requestId);
 
-    return this.getFederationRequest(requestId);
+      let nodeId = existingNode?.id;
+      if (!existingNode) {
+        nodeId = `node-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+        this.db.prepare(`
+          INSERT INTO federation_nodes (id, node_name, base_url, public_key, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'active', ?, ?)
+        `).run(nodeId, request.fromNodeName, baseUrl, request.fromPublicKey, now, now);
+      }
+      this.updateFederationNode(nodeId, { publicKey: request.fromPublicKey, status: 'active', baseUrl, protocolVersion });
+      return this.getFederationRequest(requestId);
+    })();
   }
 
   declineFederationRequest(requestId) {

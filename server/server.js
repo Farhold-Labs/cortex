@@ -18300,7 +18300,7 @@ function signedInViewer(req) {
   const token = (req.headers['authorization'] || '').split(' ')[1];
   if (!token) return null;
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     if (!decoded?.userId || decoded.purpose) return null;
     return authorisationAtIssuance({ token, userId: decoded.userId, familyId: decoded.fam || null }) ? null : decoded.userId;
   } catch {
@@ -21624,41 +21624,50 @@ app.post('/api/admin/federation/request', authenticateToken, async (req, res) =>
     // v2.185.3 [SECURITY]: a waiting request says which server it is from and
     // carries a key, and anyone can send one, so the name proves nothing.
     // It is accepted here only if it carries the key the server at the address
-    // the admin gave just answered with. One that carries another key is not
-    // from that server: it is declined, and ours is sent as if it weren't there.
-    const incomingRequest = db.getPendingRequestFromNode(remoteIdentity.nodeName);
-    const sameKey = !!incomingRequest && incomingRequest.fromPublicKey === remoteIdentity.publicKey;
-    if (incomingRequest && !sameKey) {
-      console.warn(`⚠️ Declined a federation request naming ${remoteIdentity.nodeName}: its key is not that server's`);
-      db.declineFederationRequest(incomingRequest.id);
-    }
-    if (sameKey) {
-      if (!federationTrustStillHolds(req, res, trustBefore, db.getFederationNodeByName(remoteIdentity.nodeName))) return;
-      // They already requested us - auto-accept their request instead
-      const accepted = db.acceptFederationRequest(incomingRequest.id);
-      if (accepted) {
-        // The address the admin gave and we just checked, not the request's.
-        const acceptedNode = db.getFederationNodeByName(remoteIdentity.nodeName);
-        if (acceptedNode) db.updateFederationNode(acceptedNode.id, { baseUrl: normalizedBaseUrl });
-        // Send acceptance notification back to them
-        try {
-          const acceptBody = {
-            type: 'federation_accepted',
-            requestId: incomingRequest.id,
-            acceptorNodeName: ourIdentity.nodeName,
-            acceptorPublicKey: ourIdentity.publicKey
-          };
-          const targetNode = { baseUrl: normalizedBaseUrl, nodeName: incomingRequest.fromNodeName };
-          await sendSignedFederationRequest(targetNode, 'POST', '/api/federation/inbox/accept', acceptBody);
-        } catch (notifyErr) {
-          console.error('Failed to notify acceptance:', notifyErr.message);
-        }
-        return res.json({
-          success: true,
-          message: 'They had a pending request to us - auto-accepted and federation is now active',
-          node: db.getFederationNodeByName(remoteIdentity.nodeName)
-        });
+    // the admin gave just answered with, AND that server, told so there,
+    // confirms that it asked (it refuses an acceptance it isn't waiting for).
+    // The key alone isn't enough: it's public. Any other request in its name is
+    // declined, and ours is sent as if it weren't there.
+    const waiting = db.getPendingRequestsFromNode(remoteIdentity.nodeName);
+    const incomingRequest = waiting.find(r => r.fromPublicKey === remoteIdentity.publicKey);
+    let theyAsked = false;
+    if (incomingRequest) {
+      if (existingNode?.publicKey && existingNode.publicKey !== remoteIdentity.publicKey) {
+        return res.status(409).json({ error: 'That key is not the one this server has for it. Use HANDSHAKE on its entry if it changed its key.', code: 'KEY_MISMATCH' });
       }
+      const told = await sendSignedFederationRequest({ baseUrl: normalizedBaseUrl, nodeName: remoteIdentity.nodeName }, 'POST', '/api/federation/inbox/accept', {
+        type: 'federation_accepted',
+        requestId: incomingRequest.id,
+        acceptorNodeName: ourIdentity.nodeName,
+        acceptorPublicKey: ourIdentity.publicKey
+      });
+      theyAsked = told.ok;
+      // Refused means it isn't waiting for us. Anything else (busy, failing)
+      // says nothing either way: change nothing, and the admin tries again.
+      if (!theyAsked && ![401, 403, 404, 409].includes(told.status)) {
+        return res.status(502).json({ error: 'The remote server could not confirm its request just now. Try again.', details: `HTTP ${told.status}` });
+      }
+      // As it was, after the wait: here, and the request too.
+      if (!federationTrustStillHolds(req, res, trustBefore, db.getFederationNodeByName(remoteIdentity.nodeName))) return;
+      if (theyAsked && db.getFederationRequest(incomingRequest.id)?.status !== 'pending') {
+        return res.status(409).json({ error: 'This request was answered meanwhile', code: 'REQUEST_CHANGED' });
+      }
+    }
+    for (const r of waiting) {
+      if (theyAsked && r.id === incomingRequest.id) continue;
+      console.warn(`⚠️ Declined a federation request naming ${remoteIdentity.nodeName}: that server did not make it`);
+      db.declineFederationRequest(r.id);
+    }
+    if (theyAsked) {
+      // At the address the admin gave, which just answered with this key.
+      if (!db.acceptFederationRequest(incomingRequest.id, { baseUrl: normalizedBaseUrl, protocolVersion: remoteIdentity.protocolVersion || 1 })) {
+        return res.status(500).json({ error: 'Failed to accept request' });
+      }
+      return res.json({
+        success: true,
+        message: 'They had a pending request to us - auto-accepted and federation is now active',
+        node: db.getFederationNodeByName(remoteIdentity.nodeName)
+      });
     }
 
     // Step 2: Send signed federation request to remote server
@@ -21846,7 +21855,10 @@ app.post('/api/federation/inbox/request', federationRequestLimiter, async (req, 
   }
 
   // Check for existing pending request from this node
-  const existingRequest = db.getPendingRequestFromNode(fromNodeName);
+  // The same one: one in this name with another key or address is someone
+  // else's until an admin looks, and must not keep this one out (v2.185.3).
+  const existingRequest = db.getPendingRequestsFromNode(fromNodeName)
+    .find(r => r.fromPublicKey === fromPublicKey && r.fromBaseUrl === fromBaseUrl);
   if (existingRequest) {
     return res.json({ success: true, message: 'Request already pending', duplicate: true });
   }
@@ -22117,7 +22129,10 @@ app.post('/api/admin/federation/requests/:id/accept', authenticateToken, async (
 
   try {
     // Verify the requesting server's identity by fetching their current public key
-    const identityUrl = `${request.fromBaseUrl}/api/federation/identity`;
+    // v2.185.3 [SECURITY]: at the address on record for a server we know. The
+    // request's own address only shows that it has the key it sent.
+    const checkedAt = (nodeBefore?.baseUrl || request.fromBaseUrl).replace(/\/+$/, '');
+    const identityUrl = `${checkedAt}/api/federation/identity`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
 
@@ -22140,7 +22155,7 @@ app.post('/api/admin/federation/requests/:id/accept', authenticateToken, async (
     if (remoteIdentity.publicKey !== request.fromPublicKey) {
       return res.status(400).json({
         error: 'Public key mismatch',
-        details: 'The remote server\'s public key has changed since the request was made. Please decline and have them re-request.'
+        details: 'The remote server\'s public key is not the one in this request: it changed since, or the request is not from it. Please decline it, and have them request again if they did ask.'
       });
     }
 
@@ -22150,19 +22165,17 @@ app.post('/api/admin/federation/requests/:id/accept', authenticateToken, async (
       return res.status(409).json({ error: 'This request was answered meanwhile', code: 'REQUEST_CHANGED' });
     }
     if (!federationTrustStillHolds(req, res, trustBefore, db.getFederationNodeByName(request.fromNodeName))) return;
-
-    // Accept the request (creates federation_nodes entry)
-    const accepted = db.acceptFederationRequest(requestId);
-    if (!accepted) {
-      return res.status(500).json({ error: 'Failed to accept request' });
+    // v2.185.3 [SECURITY]: a request never replaces the key we hold for a
+    // server; a handshake, at its address on record, does.
+    if (nodeBefore?.publicKey && nodeBefore.publicKey !== request.fromPublicKey) {
+      return res.status(409).json({ error: 'That key is not the one this server has for it. Use HANDSHAKE on its entry if it changed its key.', code: 'KEY_MISMATCH' });
     }
 
-    // Store protocol version from remote identity (v2.28.0)
-    const acceptedNode = db.getFederationNodeByName(request.fromNodeName);
-    if (acceptedNode) {
-      db.updateFederationNode(acceptedNode.id, {
-        protocolVersion: remoteIdentity.protocolVersion || 1
-      });
+    // Accept the request (creates federation_nodes entry), with its protocol
+    // version from its identity (v2.28.0)
+    const accepted = db.acceptFederationRequest(requestId, { baseUrl: checkedAt, protocolVersion: remoteIdentity.protocolVersion || 1 });
+    if (!accepted) {
+      return res.status(500).json({ error: 'Failed to accept request' });
     }
 
     // Send acceptance notification to the requesting server
@@ -22173,7 +22186,7 @@ app.post('/api/admin/federation/requests/:id/accept', authenticateToken, async (
       acceptorPublicKey: ourIdentity.publicKey
     };
 
-    const targetNode = { baseUrl: request.fromBaseUrl, nodeName: request.fromNodeName };
+    const targetNode = { baseUrl: checkedAt, nodeName: request.fromNodeName };
 
     try {
       await sendSignedFederationRequest(targetNode, 'POST', '/api/federation/inbox/accept', acceptBody);
@@ -34305,93 +34318,12 @@ app.get('/api/server/info', (req, res) => {
   });
 });
 
-// Rate limiter for public federation requests
-const publicFederationRequestLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000, // 1 hour
-  max: 5, // 5 requests per hour per IP
-  message: { error: 'Too many federation requests. Try again later.' }
-});
-
-// Public endpoint to request federation from this server
-app.post('/api/server/federation-request', publicFederationRequestLimiter, async (req, res) => {
-  if (!FEDERATION_ENABLED) {
-    return res.status(400).json({ error: 'Federation is not enabled on this server' });
-  }
-
-  const ourIdentity = db.getServerIdentity();
-  if (!ourIdentity) {
-    return res.status(400).json({ error: 'This server has not configured federation yet' });
-  }
-
-  const { serverUrl, message } = req.body;
-  if (!serverUrl) {
-    return res.status(400).json({ error: 'serverUrl is required' });
-  }
-
-  // Normalize URL
-  const normalizedUrl = serverUrl.replace(/\/+$/, '');
-
-  try {
-    // Fetch the requesting server's identity
-    const identityUrl = `${normalizedUrl}/api/federation/identity`;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10000);
-
-    const response = await fetch(identityUrl, {
-      signal: controller.signal,
-      headers: {
-        'Accept': 'application/json',
-        'User-Agent': `Cortex/${ourIdentity.nodeName}`
-      }
-    });
-    clearTimeout(timeout);
-
-    if (!response.ok) {
-      return res.status(400).json({
-        error: 'Could not reach the specified server',
-        details: `HTTP ${response.status}`
-      });
-    }
-
-    const remoteIdentity = await response.json();
-    if (!remoteIdentity.nodeName || !remoteIdentity.publicKey) {
-      return res.status(400).json({ error: 'Invalid response from remote server - is it a Cortex server?' });
-    }
-
-    // Check if already federated
-    const existingNode = db.getFederationNodeByName(remoteIdentity.nodeName);
-    if (existingNode && existingNode.status === 'active') {
-      return res.json({ success: true, message: 'Already federated with this server', alreadyFederated: true });
-    }
-
-    // Check for existing pending request
-    const existingRequest = db.getPendingRequestFromNode(remoteIdentity.nodeName);
-    if (existingRequest) {
-      return res.json({ success: true, message: 'Request already pending', duplicate: true });
-    }
-
-    // Create the federation request (as if they sent it to us)
-    const request = db.createFederationRequest(
-      remoteIdentity.nodeName,
-      normalizedUrl,
-      remoteIdentity.publicKey,
-      ourIdentity.nodeName,
-      message || null
-    );
-
-    console.log(`📨 Public federation request from ${remoteIdentity.nodeName} via web form`);
-    res.json({
-      success: true,
-      message: 'Federation request submitted. The server admin will need to accept your request.',
-      requestId: request.id
-    });
-  } catch (error) {
-    if (error.name === 'AbortError') {
-      return res.status(400).json({ error: 'Connection timed out - is the server URL correct?' });
-    }
-    console.error('Public federation request error:', error.message);
-    res.status(400).json({ error: 'Could not connect to the specified server', details: error.message });
-  }
+// v2.185.3 [SECURITY]: retired. This filed a pairing request for whatever
+// server a caller named, unsigned, so anyone could file one in another server's
+// name or with a copy of its key. The app stopped using it when the form left
+// the About page. A server asks for itself, signed: /api/federation/inbox/request.
+app.post('/api/server/federation-request', (req, res) => {
+  res.status(410).json({ error: 'Ask from your own server instead: Settings → Administration → Federation', code: 'ENDPOINT_RETIRED' });
 });
 
 // ============ Cortex v2.0.0 API Aliases ============

@@ -1267,8 +1267,14 @@ test('counterfactual [3C R2-3]: refusing a relay to a copy not yet encrypted, an
   assert.notEqual(r.unmade.rotation, '409:NOT_YET');
 });
 
+// v2.185.3: an acceptance also refuses a key other than the one held, which
+// stops these two by itself; it is taken out with them, here and in the
+// database layer, to show the check each is about.
+const CF_KEY_HELD = [["    if (nodeBefore?.publicKey && nodeBefore.publicKey !== request.fromPublicKey) {", '    if (false) {']];
+const CF_KEY_HELD_DB = [['      if (existingNode?.publicKey && existingNode.publicKey !== request.fromPublicKey) return null;\n', '']];
+
 test('counterfactual [3C R2-4]: without the check after the wait, a block made meanwhile is overwritten', { timeout: 180000 }, async () => {
-  const r = await withHost({ patches: [[CF_R2_TRUST, CF_R2_TRUST + '  return true;\n']] }, r2Race);
+  const r = await withHost({ patches: [[CF_R2_TRUST, CF_R2_TRUST + '  return true;\n'], ...CF_KEY_HELD], dbPatches: CF_KEY_HELD_DB }, r2Race);
   assert.equal(r.handshake.status, 'active', 'handshake: the bug did not reappear');
   // The pairing request is not asserted: without the check its write fails
   // on the existing record anyway (see r2Race).
@@ -1297,7 +1303,7 @@ test('counterfactual [3C R3-1]: dropping an encryption notice or re-encrypted pi
 });
 
 test('counterfactual [3C R3-2]: without the address in the check, the old endpoint\'s key is applied and an acceptance writes the old address back', { timeout: 180000 }, async () => {
-  const r = await withHost({ patches: [[CF_R3_ADDRESS, '  return node ? JSON.stringify([node.id, node.status, node.publicKey || null]) : null;\n']] }, r3Address);
+  const r = await withHost({ patches: [[CF_R3_ADDRESS, '  return node ? JSON.stringify([node.id, node.status, node.publicKey || null]) : null;\n'], ...CF_KEY_HELD], dbPatches: CF_KEY_HELD_DB }, r3Address);
   assert.deepEqual(r.handshake, { move: 200, answer: '200:', movedKept: true, keyKept: false }, 'handshake: the bug did not reappear');
   assert.deepEqual(r.accept, { move: 200, answer: '200:', movedKept: false, keyKept: false }, 'accept: the bug did not reappear');
   // The pairing request is not asserted: without the check its write fails
