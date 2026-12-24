@@ -288,7 +288,7 @@ test('[v2.185.1 CF] with the reference left on pings.parent_id, replies to pings
 // A database as v2.185.0 made it, with a gap in the rowids, replies, read
 // receipts, and rows written while foreign keys were off: a reply to a
 // parent that no longer exists, and a receipt for a ping that doesn't.
-function olderDatabase(dbPath) {
+function olderDatabase(dbPath, { renamed = false } = {}) {
     const old = new Database(dbPath);
     old.pragma('journal_mode = WAL');
     old.pragma('foreign_keys = ON');
@@ -308,6 +308,12 @@ function olderDatabase(dbPath) {
     ping.run('p-orphan', 'w-1', 'p-missing', 'a reply to nothing', at);
     old.prepare(`INSERT INTO ping_read_by (ping_id, user_id, read_at) VALUES ('p-missing', 'u-a', ?)`).run(at);
     old.pragma('foreign_keys = ON');
+    if (renamed) {
+      // As farhold's and QA's: the table was once renamed, so SQLite writes
+      // every reference to it with the name quoted.
+      old.exec('ALTER TABLE pings RENAME TO droplets; ALTER TABLE droplets RENAME TO pings;');
+      assert.match(old.prepare(`SELECT sql FROM sqlite_master WHERE name = 'pings'`).get().sql, /parent_id TEXT REFERENCES "pings"\(id\) ON DELETE SET NULL/, 'fixture: the reference is quoted');
+    }
     assert.ok(old.prepare(`SELECT 1 FROM pragma_foreign_key_list('pings') WHERE "from" = 'parent_id'`).get(), 'fixture: the older database has the reference');
     assert.equal(old.prepare('PRAGMA foreign_key_check').all().length, 2, 'fixture: two violations already there');
     const rows = old.prepare('SELECT rowid, * FROM pings ORDER BY rowid').all();
@@ -360,7 +366,7 @@ test('[v2.185.1 M1] an older database is rebuilt without the reference, keeping 
 
 // The rebuild run from a copy of the server with one step broken on purpose,
 // to show its checks catch it and leave the table as it was.
-async function rebuildWith(temp, broken) {
+async function rebuildWith(temp, broken, older = {}) {
   const serverDir = path.join(temp, 'server');
   fs.mkdirSync(serverDir);
   for (const name of fs.readdirSync(path.join(root, 'server'))) {
@@ -376,7 +382,7 @@ async function rebuildWith(temp, broken) {
   }
   fs.writeFileSync(dbFile, src);
   const dbPath = path.join(temp, 'farhold.db');
-  const older = olderDatabase(dbPath);
+  const before = olderDatabase(dbPath, older);
   const said = [];
   const error = console.error;
   console.error = (...a) => { said.push(a.join(' ')); };
@@ -385,7 +391,7 @@ async function rebuildWith(temp, broken) {
     const { DatabaseSQLite } = await import(dbFile);
     d = new DatabaseSQLite({ dbPath }).db;
   } finally { console.error = error; }
-  return { d, older, said: said.join('\n') };
+  return { d, older: before, said: said.join('\n') };
 }
 const COPY = 'this.db.exec(`INSERT INTO pings_rebuilt (rowid, ${columns}) SELECT rowid, ${columns} FROM pings`);';
 const SAME_ROWS = "if (after.n !== before.n || after.s !== before.s || after.m !== before.m) throw new Error('the copy does not have the same rows');";
@@ -436,6 +442,40 @@ test('[v2.185.1 M2] a search index already out of step does not stop the rebuild
     } finally { console.warn = warn; }
     assert.equal(hasParentReference(d), false, 'rebuilt');
     assert.match(said.join('\n'), /search index did not match pings before the rebuild/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('[v2.185.2 M3] a table that was once renamed (its reference written "pings", quoted) is rebuilt too', async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-remote-reply-m3-'));
+  try {
+    const dbPath = path.join(temp, 'farhold.db');
+    const before = olderDatabase(dbPath, { renamed: true }).rows.map(({ rowid, id, parent_id }) => ({ rowid, id, parent_id }));
+    const { DatabaseSQLite } = await import('../server/database-sqlite.js');
+    const d = new DatabaseSQLite({ dbPath }).db;
+    assert.equal(hasParentReference(d), false, 'the quoted reference is gone');
+    assert.equal(d.pragma('foreign_keys', { simple: true }), 1);
+    assert.deepEqual(d.prepare('SELECT rowid, id, parent_id FROM pings ORDER BY rowid').all(), before, 'every ping kept');
+    assert.equal(d.prepare('SELECT COUNT(*) AS n FROM ping_read_by').get().n, 3, 'receipts kept');
+    assert.deepEqual(d.prepare('PRAGMA foreign_key_check').all().map(v => `${v.table}|${v.rowid}|${v.parent}`), ['ping_read_by|3|pings'], 'only the violation that was there before');
+    d.exec("INSERT INTO pings_fts(pings_fts, rank) VALUES ('integrity-check', 1)");
+    assert.deepEqual(d.prepare("SELECT id FROM pings_fts WHERE pings_fts MATCH 'serenity'").all().map(x => x.id), ['p-3']);
+    d.prepare("DELETE FROM pings WHERE id = 'p-1'").run();
+    assert.equal(d.prepare("SELECT parent_id FROM pings WHERE id = 'p-2'").get().parent_id, null, 'a deleted parent still clears its replies');
+    assert.equal(d.prepare("SELECT COUNT(*) AS n FROM ping_read_by WHERE ping_id = 'p-1'").get().n, 0, 'and its receipts go with it');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('[v2.185.2 CF-M3] with v2.185.1\'s pattern (bare name only), a renamed table is refused and keeps the reference', async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-remote-reply-m3cf-'));
+  try {
+    const { d, older, said } = await rebuildWith(temp, [['REFERENCES\\s+(?:pings|"pings")\\s*', 'REFERENCES\\s+pings\\s*']], { renamed: true });
+    assert.match(said, /pings not rebuilt \(v2\.185\.1\): its definition is not the expected one/, 'refused, as on farhold and QA');
+    assert.equal(hasParentReference(d), true, 'the reference stays');
+    assert.equal(d.prepare(`SELECT sql FROM sqlite_master WHERE name = 'pings'`).get().sql, older.definition);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
