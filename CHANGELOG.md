@@ -5,6 +5,18 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.2] - 2026-12-23
+
+### Fixed
+- **v2.185.1's migration now also rebuilds a `pings` table that was once renamed,** as farhold's and QA's were (from `droplets`). Without this, replies to pings from other servers stayed broken there.
+  - **Why:** when a table is renamed, SQLite rewrites every reference to it with the name quoted: `parent_id TEXT REFERENCES "pings"(id)`. v2.185.1's migration matched only the bare `REFERENCES pings(id)`. Finding something it didn't expect, it refused, safely: on QA it logged `❌ pings not rebuilt (v2.185.1): its definition is not the expected one`, left the table as it was, and kept the reference.
+  - Caught on QA during v2.185.1's deployment, before it reached production. Read-only checks of each server's table definition found farhold and QA in the quoted form, PMP and port1 in the bare one. The new pattern matches exactly once on all four.
+  - **Tested:** `tests/federation-remote-reply.test.cjs` M3 builds a v2.185.0 database whose table was renamed, as SQLite leaves it, and shows it rebuilt, with its rows, receipts, search index and parent clearing kept. CF-M3 shows v2.185.1's pattern refusing it.
+  - A copy of QA's database (test accounts) migrated: 418 pings, 1,212 read receipts and 472 notifications unchanged, the same rowid sum, and no broken references. QA's search index was already out of step with its rows before the upgrade; the migration said so and checked its structure only, as designed.
+
+### Upgrading
+- **Everything in v2.185.1's Upgrading section applies** (it migrates, so back up first; dependencies change). A server that ran v2.185.1 and refused gets the rebuild at its next start; one that was rebuilt is skipped.
+
 ## [2.185.1] - 2026-12-22
 
 ### Fixed
