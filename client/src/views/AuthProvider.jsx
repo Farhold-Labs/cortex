@@ -558,14 +558,15 @@ function AuthProvider({ children }) {
     });
     const data = await res.json();
     if (!res.ok) {
-      if (data.code === 'GRACE_EXPIRED') {
-        // Grace window closed — hard logout
+      if (data.code === 'GRACE_EXPIRED' || data.code === 'MFA_REQUIRED') {
+        // Grace window closed, or the account has two-factor authentication,
+        // which only signing in can ask for (v2.185.3) — hard logout
         pendingPasswordRef.current = null;
         storage.removeToken(); storage.removeUser(); clearAllCache(); storage.removeSessionStart(); storage.removeRefreshToken(); storage.removeSessionExpiresAt();
         setSessionExpired(false);
         setSessionExpiresAt(null);
         setToken(null); setUser(null);
-        throw new Error('Session expired. Please log in again.');
+        throw new Error(data.code === 'MFA_REQUIRED' ? data.error : 'Session expired. Please log in again.');
       }
       throw new Error(data.error || 'Re-authentication failed');
     }

@@ -20,6 +20,7 @@ import { createPlexUrl } from '../media/PlexEmbed.jsx';
 import WatchPartyBanner from '../media/WatchPartyBanner.jsx';
 import WaveContextBar from './WaveContextBar.jsx';
 import { plainText } from '../../utils/plainText.js';
+import { messageText } from '../../utils/html.js';
 import EventDetailModal from '../calendar/EventDetailModal.jsx';
 import EventCreateModal from '../calendar/EventCreateModal.jsx';
 import { uploadFile, deliverUpload, registerUploadTarget } from '../../utils/uploads.js';
@@ -1583,9 +1584,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
   const handleStartEdit = (message) => {
     setEditingMessageId(message.id);
     // Strip HTML tags to get plain text for editing
-    const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = message.content;
-    setEditContent(tempDiv.textContent || tempDiv.innerText || '');
+    setEditContent(messageText(message.content));
   };
 
   const handleSaveEdit = async (messageId) => {

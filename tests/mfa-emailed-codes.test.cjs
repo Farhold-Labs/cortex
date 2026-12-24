@@ -59,8 +59,8 @@ server.on('listening', () => { Math.random = () => ${FIXED}; console.log('MFA_PO
   const until = Date.now() + 25000;
   while (!/MFA_PORT=(\d+)/.test(output)) { if (child.exitCode !== null || Date.now() > until) throw new Error('startup failed: ' + output.slice(-3000)); await new Promise(r => setTimeout(r, 50)); }
   const port = output.match(/MFA_PORT=(\d+)/)[1];
-  const api = async (p, body, token) => {
-    const res = await fetch(`http://127.0.0.1:${port}/api/auth${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
+  const api = async (p, body, token, stepUp) => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/auth${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(stepUp ? { 'X-Step-Up-Token': stepUp } : {}) }, body: JSON.stringify(body) });
     return { status: res.status, body: await res.json().catch(() => null) };
   };
   const sent = () => (fs.existsSync(outbox) ? fs.readFileSync(outbox, 'utf8').trim().split('\n') : []);
@@ -74,7 +74,8 @@ async function everyCode(t, patch) {
   const me = (await s.api('/login', { handle: 'ann', password: PASSWORD })).body;
   const minutes = () => { const c = s.challenge(); return Math.round((new Date(c.expires_at) - new Date(c.created_at)) / 60000); };
   const lifetimes = [];
-  const on = await s.api('/mfa/email/enable', {}, me.token);
+  const { stepUpToken } = (await s.api('/step-up', { password: PASSWORD }, me.token)).body; // v2.185.3
+  const on = await s.api('/mfa/email/enable', {}, me.token, stepUpToken);
   assert.equal(on.status, 200, JSON.stringify(on.body)); lifetimes.push(minutes());
   assert.equal((await s.api('/mfa/email/verify-setup', { challengeId: on.body.challengeId, code: s.sent().at(-1) }, me.token)).status, 200);
   assert.equal((await s.api('/mfa/email/disable/request', { password: PASSWORD }, me.token)).status, 200); lifetimes.push(minutes());

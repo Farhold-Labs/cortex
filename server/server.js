@@ -5605,6 +5605,16 @@ function attachmentViewer(req) {
  * conversations to close a gap on files that have already travelled.
  */
 function attachmentRefusal(relative, getViewer) {
+  // v2.185.3 [SECURITY]: rows and tombstones are found by the exact path, and
+  // a path with neither is public. What serves the file (express.static, S3)
+  // tidies a path first, so a second spelling of a private file's path found
+  // no row here and was served. Only the one spelling uploads are stored under
+  // is accepted.
+  if (typeof relative !== 'string' || /[\\\0]/.test(relative)
+      || relative.split('/').some(part => part === '' || part === '.' || part === '..')) {
+    return [404, { error: 'Not found' }];
+  }
+
   const attachment = db.getAttachmentByPath ? db.getAttachmentByPath(relative) : null;
 
   // v2.113.3 — the file of a deleted wave. Its row is gone, which would
@@ -7117,8 +7127,18 @@ app.post('/api/auth/reauth', loginLimiter, async (req, res) => {
       return res.status(400).json({ error: 'Token and password are required' });
     }
 
-    const decoded = jwt.decode(expiredToken);
-    if (!decoded?.userId) {
+    // v2.185.3 [SECURITY]: the token is checked, not just read. It says which
+    // account this is, so it must be one this server signed for a session;
+    // only its expiry is forgiven, for the grace period. The other tokens
+    // signed with this key (step-up proofs, attachment cookies) name a purpose
+    // and are not sessions.
+    let decoded;
+    try {
+      decoded = jwt.verify(expiredToken, JWT_SECRET, { algorithms: ['HS256'], ignoreExpiration: true });
+    } catch {
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+    if (!decoded?.userId || decoded.purpose || !Number.isFinite(decoded.exp)) {
       return res.status(401).json({ error: 'Invalid token' });
     }
 
@@ -7129,13 +7149,50 @@ app.post('/api/auth/reauth', loginLimiter, async (req, res) => {
       return res.status(401).json({ error: 'Grace period has elapsed. Please log in again.', code: 'GRACE_EXPIRED' });
     }
 
+    // A session that was ended (signed out, revoked, its login ended) or that
+    // this server no longer holds can't be picked up again here; signing in
+    // can. Expired is what this route is for.
+    const sessionRefusal = () => {
+      const session = validateSession(expiredToken);
+      if (!session.valid && session.unavailable) {
+        return [503, { error: 'Your session could not be checked just now. Please try again.', code: 'SESSION_CHECK_UNAVAILABLE' }];
+      }
+      if ((!session.valid && session.ended !== 'expired') || (decoded.fam && deadRefreshFamilies.has(decoded.fam))) {
+        return [401, { error: 'Session ended. Please log in again.', code: 'GRACE_EXPIRED' }];
+      }
+      return null;
+    };
+    let refused = sessionRefusal();
+    if (refused) return res.status(refused[0]).json(refused[1]);
+
     const user = db.findUserById(decoded.userId);
     if (!user) return res.status(401).json({ error: 'User not found' });
 
-    const validPassword = await bcrypt.compare(password, user.passwordHash);
-    if (!validPassword) return res.status(401).json({ error: 'Invalid password' });
+    // The same count of wrong passwords as signing in.
+    const lockout = checkAccountLockout(user.handle);
+    if (lockout.locked) {
+      return res.status(429).json({ error: `Account temporarily locked. Try again in ${lockout.remainingMin} minutes.` });
+    }
 
-    revokeSessionByToken(expiredToken);
+    const validPassword = await bcrypt.compare(password, user.passwordHash);
+    if (!validPassword) {
+      recordFailedAttempt(user.handle);
+      return res.status(401).json({ error: 'Invalid password' });
+    }
+    // Again: it may have been ended while the password was compared.
+    refused = sessionRefusal();
+    if (refused) return res.status(refused[0]).json(refused[1]);
+
+    // A password alone doesn't sign in an account with two-factor
+    // authentication, so it doesn't renew its session either.
+    if (db.hasMfaEnabled?.(user.id)) {
+      return res.status(401).json({ error: 'Please log in again with your two-factor code.', code: 'MFA_REQUIRED' });
+    }
+    clearFailedAttempts(user.handle);
+
+    // One still live is replaced. An expired one opens nothing and is left, so
+    // that someone whose answer was lost can try again within the grace period.
+    if (expiredAgo < 0) revokeSessionByToken(expiredToken);
 
     // Grace-period re-auth re-establishes a session from a password, so it
     // hands back the same credentials a fresh login would (v2.81.2). Otherwise
@@ -7581,14 +7638,20 @@ app.get('/api/auth/mfa/status', authenticateToken, (req, res) => {
 });
 
 // Begin TOTP setup - generate secret and QR code
-app.post('/api/auth/mfa/totp/setup', authenticateToken, async (req, res) => {
+//
+// v2.185.3 [SECURITY]: turning two-factor on asks for the password (step-up),
+// as turning it off always did: with only a session, someone else could lock
+// the account to a device of their own. The "already on" checks here and in
+// /email/enable read names getMfaSettings doesn't return, so they never held,
+// and a new setup replaced the secret in use.
+app.post('/api/auth/mfa/totp/setup', authenticateToken, requireStepUp, async (req, res) => {
   try {
     const user = db.findUserById(req.user.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
 
     // Check if TOTP is already enabled
     const settings = db.getMfaSettings(req.user.userId);
-    if (settings?.totp_enabled === 1) {
+    if (settings?.totpEnabled) {
       return res.status(400).json({ error: 'TOTP is already enabled' });
     }
 
@@ -7627,6 +7690,10 @@ app.post('/api/auth/mfa/totp/verify', authenticateToken, mfaLimiter, (req, res) 
 
     const user = db.findUserById(req.user.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
+
+    if (db.getMfaSettings(req.user.userId)?.totpEnabled) {
+      return res.status(400).json({ error: 'TOTP is already enabled' });
+    }
 
     // Get pending secret
     const secret = db.getTotpSecret(req.user.userId);
@@ -7713,7 +7780,7 @@ app.post('/api/auth/mfa/totp/disable', authenticateToken, mfaLimiter, async (req
 });
 
 // Enable email MFA
-app.post('/api/auth/mfa/email/enable', authenticateToken, async (req, res) => {
+app.post('/api/auth/mfa/email/enable', authenticateToken, requireStepUp, async (req, res) => {
   try {
     const user = db.findUserById(req.user.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
@@ -7724,7 +7791,7 @@ app.post('/api/auth/mfa/email/enable', authenticateToken, async (req, res) => {
 
     // Check if email MFA is already enabled
     const settings = db.getMfaSettings(req.user.userId);
-    if (settings?.email_mfa_enabled === 1) {
+    if (settings?.emailMfaEnabled) {
       return res.status(400).json({ error: 'Email MFA is already enabled' });
     }
 
@@ -7796,9 +7863,8 @@ app.post('/api/auth/mfa/email/verify-setup', authenticateToken, mfaLimiter, (req
     if (db.logActivity) db.logActivity(req.user.userId, 'mfa_enable', 'user', req.user.userId, { ...getRequestMeta(req), method: 'email' });
 
     // Generate recovery codes if not already present
-    const settings = db.getMfaSettings(req.user.userId);
     let recoveryCodes = null;
-    if (!settings?.recovery_codes || JSON.parse(settings.recovery_codes).length === 0) {
+    if (!db.getRecoveryCodes(req.user.userId)?.length) {
       recoveryCodes = [];
       const hashedCodes = [];
       for (let i = 0; i < 10; i++) {
@@ -7886,7 +7952,7 @@ app.post('/api/auth/mfa/email/disable', authenticateToken, mfaLimiter, async (re
       return res.status(400).json({ error: 'Invalid or expired verification' });
     }
 
-    if (challenge.method !== 'email_disable') {
+    if (challenge.challengeType !== 'email_disable') {
       return res.status(400).json({ error: 'Invalid challenge type' });
     }
 
@@ -9057,6 +9123,11 @@ app.put('/api/profile', authenticateToken, (req, res) => {
       if (existingUser && existingUser.id !== req.user.userId) {
         return res.status(400).json({ error: 'Email already in use' });
       }
+    }
+    // v2.185.3: removing an address now removes it, so not while sign-in
+    // codes go to it.
+    if (!email && db.getMfaSettings?.(req.user.userId)?.emailMfaEnabled) {
+      return res.status(400).json({ error: 'Turn off email two-factor authentication before removing your email address' });
     }
     updates.email = email;
   }
@@ -18193,18 +18264,60 @@ app.delete('/api/admin/portal/:waveId', authenticateToken, (req, res) => {
 
 // ============ Share Routes (v1.17.0) ============
 
+// v2.185.3 [SECURITY]: these two routes answer anyone, so both go through
+// sharedPing(), which decides what may be said. Before, they went by the wave's
+// `privacy` alone: a public wave in a Community channel (the channel's, not the
+// server's, since v2.128.0) and a Verse-Wide wave of particular people
+// (v2.136.1) were shown to anyone holding a link, and any wave's title and
+// author were given out whatever its privacy. The page also put the id from
+// its address into a script as it came.
+
+/** A ping id as this server makes them; nothing else reaches a page or a query. */
+const SHARE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * @returns null for no such ping, else { ping, wave, author, isPublic }.
+ * isPublic: anyone at all may read this ping, signed in or not.
+ */
+function sharedPing(pingId) {
+  if (!SHARE_ID.test(pingId)) return null;
+  const ping = db.getPing(pingId);
+  const wave = ping ? db.getWave(ping.wave_id) : null;
+  if (!wave) return null;
+  const everyones = (wave.privacy === 'public' && !wave.channelId)
+    || (['crossServer', 'cross-server'].includes(wave.privacy) && wave.federationAudience === 'everyone');
+  // Never E2EE content, which the server can't read or vouch for.
+  const sealed = !!(ping.encrypted || ping.nonce || wave.encrypted);
+  return {
+    ping, wave,
+    author: db.findUserById(ping.author_id),
+    isPublic: everyones && !sealed && !ping.deleted && !ping.expired,
+  };
+}
+
+/** Who is asking, for a route that also answers people who aren't signed in. */
+function signedInViewer(req) {
+  const token = (req.headers['authorization'] || '').split(' ')[1];
+  if (!token) return null;
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    if (!decoded?.userId || decoded.purpose) return null;
+    return authorisationAtIssuance({ token, userId: decoded.userId, familyId: decoded.fam || null }) ? null : decoded.userId;
+  } catch {
+    return null;
+  }
+}
+
 // GET /share/:pingId - HTML page with Open Graph meta tags for social sharing
 // This is a PUBLIC endpoint (no auth required) to allow social media crawlers to fetch previews
 app.get('/share/:pingId', async (req, res) => {
-  const pingId = sanitizeInput(req.params.pingId);
+  const pingId = req.params.pingId;
+  if (!SHARE_ID.test(pingId)) return res.status(404).type('text').send('Not found');
 
-  const ping = db.getPing(pingId);
-  const wave = ping ? db.getWave(ping.wave_id) : null;
-  const author = ping ? db.findUserById(ping.author_id) : null;
-  // Verse-wide (crossServer) waves are federation-public, so share them like
-  // public waves — but never expose E2EE content the server can't read/vouch for.
-  const isEncrypted = !!(ping?.encrypted || ping?.nonce);
-  const isPublic = ['public', 'crossServer', 'cross-server'].includes(wave?.privacy) && !isEncrypted;
+  const shared = sharedPing(pingId);
+  const isPublic = !!shared?.isPublic;
+  // Nothing about a ping that isn't everyone's, not even its wave's title.
+  const { ping, wave, author } = isPublic ? shared : {};
 
   // Strip HTML tags from content for meta description
   const plainContent = (ping?.content || '')
@@ -18218,11 +18331,10 @@ app.get('/share/:pingId', async (req, res) => {
     : 'Join Cortex to view this message';
 
   // Server base URL for absolute paths
-  const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  const host = req.headers['x-forwarded-host'] || req.get('host');
-  const baseUrl = process.env.BASE_URL || `${protocol}://${host}`;
-  const shareUrl = `${baseUrl}/share/${pingId}`;
-  const logoUrl = `${baseUrl}/icons/icon-512.png`;
+  // This server's own address where it is configured, never a forwarded header's.
+  const baseUrl = (process.env.BASE_URL || trustedLinkOrigin(req) || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+  const shareUrl = escapeHtml(`${baseUrl}/share/${pingId}`);
+  const logoUrl = escapeHtml(`${baseUrl}/icons/icon-512.png`);
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -18247,7 +18359,7 @@ app.get('/share/:pingId', async (req, res) => {
 
   <!-- Redirect to app -->
   <script>
-    window.location.href = '/?share=${pingId}';
+    window.location.href = ${JSON.stringify(`/?share=${pingId}`)};
   </script>
   <style>
     body {
@@ -18281,42 +18393,28 @@ app.get('/share/:pingId', async (req, res) => {
 });
 
 // GET /api/share/:pingId - JSON endpoint for shared ping data
-// This is a PUBLIC endpoint (no auth required for public waves)
+// Answers anyone. What isn't everyone's is described only to someone signed in
+// who can read the wave: the app uses it to open a link they followed.
 app.get('/api/share/:pingId', async (req, res) => {
-  const pingId = sanitizeInput(req.params.pingId);
+  const shared = sharedPing(req.params.pingId);
+  if (!shared) return res.status(404).json({ error: 'Message not found' });
+  const { ping, wave, author, isPublic } = shared;
 
-  // Get ping
-  const ping = db.getPing(pingId);
-  if (!ping) {
-    return res.status(404).json({ error: 'Message not found' });
+  if (!isPublic) {
+    const viewerId = signedInViewer(req);
+    if (!viewerId || !canAccessWaveFromCache(wave.id, viewerId)) {
+      return res.json({ isPublic: false, requiresLogin: true });
+    }
   }
 
-  // Get wave info (use wave_id from database)
-  const wave = db.getWave(ping.wave_id);
-  if (!wave) {
-    return res.status(404).json({ error: 'Wave not found' });
-  }
-
-  // Verse-wide (crossServer) waves are federation-public, so share them like
-  // public waves — but never expose E2EE content the server can't read/vouch for.
-  const isEncrypted = !!(ping.encrypted || ping.nonce);
-  const isPublic = ['public', 'crossServer', 'cross-server'].includes(wave.privacy) && !isEncrypted;
-
-  // Get author info (use author_id from database)
-  const author = db.findUserById(ping.author_id);
-
-  // Return share data (limited info for privacy)
+  const shown = {
+    id: ping.id,
+    content: isPublic ? ping.content : null,
+    createdAt: ping.created_at,
+  };
   res.json({
-    ping: {
-      id: ping.id,
-      content: isPublic ? ping.content : null,
-      createdAt: ping.created_at,
-    },
-    droplet: { // Legacy alias
-      id: ping.id,
-      content: isPublic ? ping.content : null,
-      createdAt: ping.created_at,
-    },
+    ping: shown,
+    droplet: shown, // Legacy alias
     wave: {
       id: wave.id,
       title: wave.title,
@@ -21522,11 +21620,26 @@ app.post('/api/admin/federation/request', authenticateToken, async (req, res) =>
     const trustBefore = federationTrustOf(existingNode);
 
     // Check if they have a pending request to us (auto-accept scenario)
+    //
+    // v2.185.3 [SECURITY]: a waiting request says which server it is from and
+    // carries a key, and anyone can send one, so the name proves nothing.
+    // It is accepted here only if it carries the key the server at the address
+    // the admin gave just answered with. One that carries another key is not
+    // from that server: it is declined, and ours is sent as if it weren't there.
     const incomingRequest = db.getPendingRequestFromNode(remoteIdentity.nodeName);
-    if (incomingRequest) {
+    const sameKey = !!incomingRequest && incomingRequest.fromPublicKey === remoteIdentity.publicKey;
+    if (incomingRequest && !sameKey) {
+      console.warn(`⚠️ Declined a federation request naming ${remoteIdentity.nodeName}: its key is not that server's`);
+      db.declineFederationRequest(incomingRequest.id);
+    }
+    if (sameKey) {
+      if (!federationTrustStillHolds(req, res, trustBefore, db.getFederationNodeByName(remoteIdentity.nodeName))) return;
       // They already requested us - auto-accept their request instead
       const accepted = db.acceptFederationRequest(incomingRequest.id);
       if (accepted) {
+        // The address the admin gave and we just checked, not the request's.
+        const acceptedNode = db.getFederationNodeByName(remoteIdentity.nodeName);
+        if (acceptedNode) db.updateFederationNode(acceptedNode.id, { baseUrl: normalizedBaseUrl });
         // Send acceptance notification back to them
         try {
           const acceptBody = {
@@ -21535,7 +21648,7 @@ app.post('/api/admin/federation/request', authenticateToken, async (req, res) =>
             acceptorNodeName: ourIdentity.nodeName,
             acceptorPublicKey: ourIdentity.publicKey
           };
-          const targetNode = { baseUrl: incomingRequest.fromBaseUrl, nodeName: incomingRequest.fromNodeName };
+          const targetNode = { baseUrl: normalizedBaseUrl, nodeName: incomingRequest.fromNodeName };
           await sendSignedFederationRequest(targetNode, 'POST', '/api/federation/inbox/accept', acceptBody);
         } catch (notifyErr) {
           console.error('Failed to notify acceptance:', notifyErr.message);
@@ -21705,10 +21818,15 @@ app.post('/api/federation/inbox/request', federationRequestLimiter, async (req, 
   // Check if we have an outbound_pending request to them (mutual request scenario)
   if (existingNode && existingNode.status === 'outbound_pending') {
     // They're requesting us while we're waiting for them - auto-accept!
-    db.updateFederationNode(existingNode.id, {
-      status: 'active',
-      publicKey: fromPublicKey
-    });
+    //
+    // v2.185.3 [SECURITY]: only with the key we recorded from their own
+    // address when we asked. The signature above proves the sender holds the
+    // key in this request, not that it is their key; it used to replace ours.
+    if (!existingNode.publicKey || fromPublicKey !== existingNode.publicKey) {
+      console.warn(`⚠️ Refused a federation request naming ${fromNodeName}: its key is not the one that server gave`);
+      return res.status(409).json({ error: 'That key is not the one this server has for you', code: 'KEY_MISMATCH' });
+    }
+    db.updateFederationNode(existingNode.id, { status: 'active' });
 
     // Send acceptance notification back
     try {
@@ -21717,7 +21835,8 @@ app.post('/api/federation/inbox/request', federationRequestLimiter, async (req, 
         acceptorNodeName: ourIdentity.nodeName,
         acceptorPublicKey: ourIdentity.publicKey
       };
-      const targetNode = { baseUrl: fromBaseUrl, nodeName: fromNodeName };
+      // To the address we asked at, not one this request names.
+      const targetNode = { baseUrl: existingNode.baseUrl, nodeName: fromNodeName };
       await sendSignedFederationRequest(targetNode, 'POST', '/api/federation/inbox/accept', acceptBody);
     } catch (notifyErr) {
       console.error('Failed to send acceptance notification:', notifyErr.message);
@@ -22149,11 +22268,14 @@ app.post('/api/federation/inbox/accept', federationRequestLimiter, authenticateF
     return res.json({ success: true, message: 'Already processed' });
   }
 
+  // v2.185.3 [SECURITY]: the signature was checked with the key we recorded
+  // from their own address; an answer carrying another key doesn't replace it.
+  if (acceptorPublicKey && acceptorPublicKey !== node.publicKey) {
+    return res.status(409).json({ error: 'That key is not the one this server has for you', code: 'KEY_MISMATCH' });
+  }
+
   // Update to active status
-  db.updateFederationNode(node.id, {
-    status: 'active',
-    publicKey: acceptorPublicKey || node.publicKey
-  });
+  db.updateFederationNode(node.id, { status: 'active' });
   db.recordFederationContact(node.id, true);
 
   // Federation catch-up/backfill (v2.63.0): implemented as an admin-triggered
