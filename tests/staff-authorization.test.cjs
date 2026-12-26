@@ -51,6 +51,8 @@ const STRIP = {
   },
   'rank re-check': (s) => swap(s, ' || !outranks(actorNow, targetNow)', '', 'rank re-check'),
   'password at issuance': (s) => swap(s, '  if (provenHash !== null && !passwordStillCurrent(user.id, provenHash)) {', '  if (false) {', 'issuance'),
+  // v2.185.3: reauth also looks at the session again, which a reset ends.
+  'reauth session re-check': (s) => swap(s, '    refused = sessionRefusal();\n', '', 'reauth session'),
   'password at challenge': (s) => swap(s, "      if (!passwordStillCurrent(user.id, user.passwordHash)) return res.status(401).json({ error: 'Invalid credentials' });\n", '', 'challenge'),
 };
 Object.assign(STRIP, {
@@ -320,7 +322,7 @@ for (const route of ['login', 'reauth']) {
     assert.equal(s.sql('SELECT COUNT(*) c FROM refresh_tokens WHERE user_id = ? AND revoked_at IS NULL', 'user')[0].c, 0);
   });
   test(`counterfactual, ${route}: without the check at issue, the old password signs in after the reset`, T, async (t) => {
-    const { s, r } = await signInDuringReset(t, ['password at issuance'], route);
+    const { s, r } = await signInDuringReset(t, route === 'reauth' ? ['password at issuance', 'reauth session re-check'] : ['password at issuance'], route);
     assert.equal(r.status, 200);
     assert.equal((await s.api('GET', '/api/waves', { token: r.body.token })).status, 200);
   });

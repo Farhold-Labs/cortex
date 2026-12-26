@@ -553,7 +553,9 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
 
   const handleSaveProfile = async () => {
     try {
-      const updated = await fetchAPI('/profile', { method: 'PUT', body: { displayName, email, avatar, bio, birthday: birthday || null, birthdayVisibility } });
+      // The address only when it was changed here: an empty one removes it (v2.185.3).
+      const emailChange = email !== (user?.email || '') ? { email } : {};
+      const updated = await fetchAPI('/profile', { method: 'PUT', body: { displayName, ...emailChange, avatar, bio, birthday: birthday || null, birthdayVisibility } });
       showToast(SUCCESS.profileUpdated, 'success');
       onUserUpdate?.(updated);
     } catch (err) {
