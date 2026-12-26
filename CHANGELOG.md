@@ -21,12 +21,17 @@ Two more high findings of the independent audit of 2026-12-24, both about people
 - **A public wave that leaves its Community lets nobody back in (016, high).** Moving it out, deleting its channel or closing the Community makes it private to the people who have been in it, going by the same leftover rows: someone banned from the Community, or shut out of a restricted channel, could read and write in it again. Its maker was even added back. It now keeps only those who can read it at that moment.
   - If its maker can't, the wave has no owner from then on. The people in it keep it.
 - **An admin broadcasts only a wave they can read** (`403 NOT_IN_WAVE`), and sends only such a wave again. Broadcasting opens a wave to everyone here and on allied servers, so an admin could open, and read, a private conversation they weren't in.
+- **Only someone who can read a wave can file it in a Community, or take it out.** The routes asked for authority over the wave, which every server moderator and admin has over all of them. One could file a private wave they weren't in into a Community of their own, and settle who sees it with themselves in and its people out. Found by the review of this release.
+  - **Putting a wave in a Community is its owner's to do** (`403 OWNER_ONLY`), as choosing who can see it has been since v2.185.4: from then on the Community's owners and admins decide that. Server moderators and admins can still file a wave that is open to everyone, and staff still move waves between channels of the same Community.
+- **The crawl bar's birthdays are only of people who show theirs to everyone.** It announced those shown to contacts only, which is what an account starts with, and those of disabled and banned accounts. Found by the review.
+- **Email followers hear only of what is public.** They have no account, and go on following a wave that is taken off the portal, so its new events were still emailed to them. An event is now queued only if it is on a public page, and the digest asks again as it sends: what is no longer public, or was deleted or has expired, is dropped. Their page of what they follow lists only waves on the portal. Found by the review.
 
 ### Tested
 - `tests/security-2-185-5.test.cjs` and `tests/federation-audience.test.cjs` run each against a real server, and again with the fix taken out, where the same checks come out the other way.
 
 ### Upgrading
 - No migration and no dependency changes.
+- **Fewer birthdays on the crawl bar.** To have yours announced, set it to be shown to everyone.
 - Waves that left a Community before this release keep the people they have. If a public wave was moved out after someone was banned, look at who is in it.
 
 ## [2.185.4] - 2026-12-26

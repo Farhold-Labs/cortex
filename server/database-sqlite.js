@@ -16189,10 +16189,13 @@ export class DatabaseSQLite {
     `).run(followerId, waveId, new Date().toISOString());
   }
 
+  // Only waves still on the portal: a follower has no account, and a wave taken
+  // off it may have been given another title since (v2.185.5).
   getFollowerSubscriptions(followerId) {
     return this.db.prepare(`
       SELECT s.wave_id, w.title FROM follower_subscriptions s
-      JOIN waves w ON w.id = s.wave_id WHERE s.follower_id = ?
+      JOIN waves w ON w.id = s.wave_id
+      JOIN portal_waves pw ON pw.wave_id = s.wave_id WHERE s.follower_id = ?
     `).all(followerId);
   }
 
@@ -16241,6 +16244,11 @@ export class DatabaseSQLite {
       WHERE follower_id = ? AND sent_at IS NULL
       ORDER BY occurred_at ASC
     `).all(followerId);
+  }
+
+  dropDigestItems(ids) {
+    const stmt = this.db.prepare('DELETE FROM follower_digest_queue WHERE id = ?');
+    this.db.transaction(() => { for (const id of ids) stmt.run(id); })();
   }
 
   markDigestItemsSent(ids) {
@@ -17137,10 +17145,14 @@ export class DatabaseSQLite {
 
   // ============ Birthday Methods (v2.40.0) ============
 
+  // For the crawl bar, which everyone on the server sees: only people who show
+  // their birthday to everyone, on accounts in use (v2.185.5 [SECURITY]). It
+  // took in 'contacts' too, which is what an account starts with.
   getTodaysBirthdays(todayMMDD) {
-    return this.db.prepare(
-      'SELECT id, handle, display_name, birthday, birthday_visibility FROM users WHERE birthday = ? AND birthday_visibility != ?'
-    ).all(todayMMDD, 'hidden');
+    return this.db.prepare(`
+      SELECT id, handle, display_name, birthday, birthday_visibility FROM users
+      WHERE birthday = ? AND birthday_visibility = 'everyone' AND COALESCE(account_status, 'active') = 'active'
+    `).all(todayMMDD);
   }
 
   getUserBirthday(userId, requestingUserId) {

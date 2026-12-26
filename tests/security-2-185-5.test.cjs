@@ -8,7 +8,13 @@
 //        crawl bar announces only events that are everyone's
 //   016  a public wave leaving its Community lets nobody back in
 //
+// And three from the review of the batch (round 1): filing a wave you
+// can't read, birthdays on the crawl bar, and followers of a wave taken off
+// the public pages.
+//
 // Broadcasting only a wave you are in: tests/federation-audience.test.cjs.
+
+process.env.EMAIL_ENCRYPTION_KEY = 'b'.repeat(64); // followers' addresses are only kept encrypted
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -64,7 +70,7 @@ server.on('listening', () => console.log('T21855_PORT=' + server.address().port)
     env: {
       PATH: process.env.PATH, HOME: temp, NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', USE_SQLITE: 'true', SEED_DEMO_DATA: 'false',
       JWT_SECRET: 'isolated-2-185-5-signing-key-000000000000', FEDERATION_ENABLED: 'false', RATE_LIMIT_LOGIN_MAX: '1000', RATE_LIMIT_API_MAX: '10000',
-      WAVE_PARTICIPATION_KEY: 'a'.repeat(64),
+      WAVE_PARTICIPATION_KEY: 'a'.repeat(64), EMAIL_ENCRYPTION_KEY: 'b'.repeat(64),
     },
   });
   child.stdout.on('data', b => { output += b; }); child.stderr.on('data', b => { output += b; });
@@ -364,4 +370,149 @@ async function staffLeftBehind(s) {
 }
 test('[016] staff a wave leaves behind stop being its staff', T, async (t) => {
   assert.deepEqual(await staffLeftBehind(await startServer(t)), ['ann', 'bob']);
+});
+
+// ------------------------------------- r1 F-01 putting a wave in a Community
+
+const READS_IT = swap('return canAccessWaveFromCache(wave.id, userId) && canManageWave(wave, userId);', 'return canManageWave(wave, userId);');
+const OWNERS = swap('if (fromCommunity !== req.params.id && !isWaveOwner(wave, req.user.userId)', 'if (false');
+
+/** Three waves of bob's with cat in them: staff is in the second, and the third is everyone's. */
+const bobsWaves = (db) => ({
+  private: db.createWave({ title: 'Ours', createdBy: 'bob', participants: ['cat'] }).id,
+  withStaff: db.createWave({ title: 'Ours and staff', createdBy: 'bob', participants: ['cat', 'staff'] }).id,
+  public: db.createWave({ title: 'Everyone', privacy: 'public', createdBy: 'bob', participants: ['cat'] }).id,
+});
+/** What `who` is told on filing one of them into a Community of their own. */
+async function fileBobsWave(s, who, which = 'private') {
+  const token = await s.login(who);
+  const wave = s.seeded[which];
+  assert.equal((await s.api('GET', `/api/waves/${wave}`, { token })).status, who !== 'bob' && which === 'private' ? 403 : 200, 'whether they can read it');
+  const community = ok(await s.api('POST', '/api/communities', { token, body: { name: `Of ${who}` } })).community.id;
+  const channel = ok(await s.api('POST', `/api/communities/${community}/channels`, { token, body: { name: 'general' } })).channel.id;
+  const res = await s.api('PUT', `/api/communities/${community}/channels/${channel}/waves/${wave}`, { token, body: { inviteOutsiders: true } });
+  return { status: res.status, code: res.body.code, filed: s.sql('SELECT channel_id FROM waves WHERE id = ?', wave)[0].channel_id === channel };
+}
+const FILED = { status: 200, code: undefined, filed: true };
+
+for (const who of ['staff', 'chief']) {
+  test(`[r1 F-01] ${who === 'staff' ? 'a server moderator' : 'a server admin'} can't file a wave they can't read`, T, async (t) => {
+    assert.deepEqual(await fileBobsWave(await startServer(t, { seed: bobsWaves }), who), { status: 403, code: undefined, filed: false });
+  });
+}
+test('[r1 F-01] nor a private one they are in but didn\'t start', T, async (t) => {
+  const s = await startServer(t, { seed: bobsWaves });
+  assert.deepEqual(await fileBobsWave(s, 'staff', 'withStaff'), { status: 403, code: 'OWNER_ONLY', filed: false });
+});
+test('[r1 F-01] its owner can, and server staff can file a wave that is open to everyone', T, async (t) => {
+  const s = await startServer(t, { seed: bobsWaves });
+  assert.deepEqual(await fileBobsWave(s, 'bob'), FILED);
+  assert.deepEqual(await fileBobsWave(s, 'staff', 'public'), FILED);
+});
+test('[r1 F-01] counterfactual: server rank alone files it', T, async (t) => {
+  assert.deepEqual(await fileBobsWave(await startServer(t, { seed: bobsWaves, patch: [READS_IT, OWNERS] }), 'staff'), FILED);
+});
+test('[r1 F-01] counterfactual: without the owner\'s say, someone in it files it', T, async (t) => {
+  assert.deepEqual(await fileBobsWave(await startServer(t, { seed: bobsWaves, patch: [OWNERS] }), 'staff', 'withStaff'), FILED);
+});
+
+/** staff moderates the server and ann's Community. Moving a wave between its channels, and taking out one narrowed to bob. */
+async function moveInCommunity(s) {
+  const tk = await signIn(s, 'ann', 'bob', 'cat', 'dan', 'staff');
+  const g = await guild(s, tk);
+  ok(await s.api('POST', `/api/communities/${g.community}/members`, { token: tk.ann, body: { userId: 'staff', handle: 'staff' } }));
+  const moderator = s.sql("SELECT id FROM community_roles WHERE community_id = ? AND lower(name) = 'moderator'", g.community)[0].id;
+  ok(await s.api('PUT', `/api/communities/${g.community}/members/staff/roles/${moderator}`, { token: tk.ann }));
+  const second = ok(await s.api('POST', `/api/communities/${g.community}/channels`, { token: tk.ann, body: { name: 'second' } })).channel.id;
+  const url = (channel) => `/api/communities/${g.community}/channels/${channel}/waves/${g.wave}`;
+  const moved = (await s.api('PUT', url(second), { token: tk.staff })).status;
+  ok(await s.api('PUT', `/api/waves/${g.wave}/audience`, { token: tk.ann, body: { mode: 'only', userIds: ['bob'], roleIds: [] } }));
+  assert.equal((await s.api('GET', `/api/waves/${g.wave}`, { token: tk.staff })).status, 403);
+  return { moved, takenOut: (await s.api('DELETE', url(second), { token: tk.staff })).status };
+}
+test('[r1 F-01] staff move waves about in their Community, but don\'t take out one they can\'t read', T, async (t) => {
+  assert.deepEqual(await moveInCommunity(await startServer(t)), { moved: 200, takenOut: 403 });
+});
+test('[r1 F-01] counterfactual: by rank alone they take it out', T, async (t) => {
+  assert.deepEqual(await moveInCommunity(await startServer(t, { patch: [READS_IT] })), { moved: 200, takenOut: 200 });
+});
+
+// ------------------------------------------- r1 F-02 birthdays on the crawl bar
+
+const birthdays = (db) => {
+  const set = (id, shown, status = 'active') => db.db.prepare('UPDATE users SET birthday = ?, birthday_visibility = ?, account_status = ? WHERE id = ?').run(day().slice(5), shown, status, id);
+  set('ann', 'contacts'); set('bob', 'everyone'); set('dan', 'everyone', 'banned'); set('staff', 'everyone', 'disabled'); set('chief', 'hidden');
+};
+const wished = async (s) => ok(await s.api('GET', '/api/alerts/active', { token: await s.login('cat') })).alerts
+  .map(a => /^Happy Birthday @(\w+)!$/.exec(a.title)?.[1]).filter(Boolean).sort();
+test('[r1 F-02] the crawl bar wishes a happy birthday only to people who show theirs to everyone', T, async (t) => {
+  assert.deepEqual(await wished(await startServer(t, { seed: birthdays })), ['bob']);
+});
+test('[r1 F-02] counterfactual: anyone not hiding it, banned or not', T, async (t) => {
+  const s = await startServer(t, { seed: birthdays, patchDb: [swap("birthday_visibility = 'everyone' AND COALESCE(account_status, 'active') = 'active'", "birthday_visibility != 'hidden'")] });
+  assert.deepEqual(await wished(s), ['ann', 'bob', 'dan', 'staff']);
+});
+
+// ------------------------------ r1 F-03 followers of a wave taken off the portal
+
+const WAVES = ['Open', 'Taken off', 'Events off'];
+/** One confirmed follower of three waves: on the public pages, taken off them, and on them without events. */
+const followed = (db) => {
+  const { follower } = db.createOrGetFollower({ name: 'Fan', email: 'fan@example.test', frequency: 'immediate' });
+  db.db.prepare('UPDATE followers SET verified_at = ?').run(now());
+  const waves = Object.fromEntries(WAVES.map((title, i) => {
+    const { id } = db.createWave({ title, privacy: 'public', createdBy: 'bob' });
+    if (title !== 'Taken off') { db.addWaveToPortal(id, title, 'chief'); db.updatePortalWave(id, { slug: `w${i}`, eventsEnabled: title === 'Open' }); }
+    db.subscribeFollowerToWave(follower.id, id);
+    return [title, id];
+  }));
+  db.updateInstanceConfig({ features: { publicPortal: true, calendar: true } });
+  return { waves, follower: follower.id };
+};
+const waiting = (s) => s.sql('SELECT title FROM follower_digest_queue WHERE sent_at IS NULL').map(r => r.title).sort();
+async function eventInEach(s) {
+  const token = await s.login('bob');
+  for (const title of WAVES) ok(await addEvent(s, token, { title: `In ${title}`, scope: 'wave', waveId: s.seeded.waves[title] }));
+  return waiting(s);
+}
+const PUBLISHED = swap('if (isEventPubliclyPublished(event)) db.enqueueForWaveFollowers({', 'db.enqueueForWaveFollowers({');
+test('[r1 F-03] followers without an account hear only of events on a public page', T, async (t) => {
+  assert.deepEqual(await eventInEach(await startServer(t, { seed: followed })), ['In Open']);
+});
+test('[r1 F-03] counterfactual: unasked, they hear of a wave\'s events after it is taken off', T, async (t) => {
+  assert.deepEqual(await eventInEach(await startServer(t, { seed: followed, patch: [PUBLISHED] })), ['In Events off', 'In Open', 'In Taken off']);
+});
+
+/** What the digest sends, out of what was queued while everything was public. */
+async function digest(t, patch = []) {
+  const seed = (db) => {
+    const made = followed(db);
+    for (const title of WAVES) {
+      const waveId = made.waves[title];
+      const event = db.createEvent({ title: `Event: ${title}`, eventDate: day(3), scope: 'wave', waveId, createdBy: 'bob' });
+      const [kept, removed] = ['kept', 'removed'].map(n => db.createPing({ waveId, authorId: 'bob', content: `${n}: ${title}`, privacy: 'private' }));
+      db.enqueueForWaveFollowers({ waveId, kind: 'event', refId: event.id, title: event.title });
+      for (const p of [kept, removed]) db.enqueueForWaveFollowers({ waveId, kind: 'announcement', refId: p.id, title, summary: p.content });
+      db.deletePing(removed.id, 'bob');
+    }
+    return made;
+  };
+  const s = await startServer(t, { seed, patch: [
+    // The mail is written to the log instead of sent, and the sweep doesn't wait five minutes.
+    swap('async function processFollowerDigests() {\n    try {\n      const emailService = getEmailService();', "async function processFollowerDigests() {\n    try {\n      const emailService = { isConfigured: () => true, sendEmail: async (m) => console.log('MAIL=' + JSON.stringify(m)) };"),
+    swap('const DIGEST_SWEEP_INTERVAL = 5 * 60 * 1000;', 'const DIGEST_SWEEP_INTERVAL = 200;'),
+    ...patch,
+  ] });
+  for (const until = Date.now() + 10000; !/MAIL=.*\n/.test(s.output()) || waiting(s).length;) {
+    assert.ok(Date.now() < until, 'no digest was sent');
+    await new Promise(r => setTimeout(r, 50));
+  }
+  const { text } = JSON.parse(/MAIL=(.*)\n/.exec(s.output())[1]);
+  return text.split('\n').filter(l => l.startsWith('  • ')).map(l => l.slice(4)).sort();
+}
+test('[r1 F-03] nor does a digest send what stopped being public while it waited', T, async (t) => {
+  assert.deepEqual(await digest(t), ['Event: Open', 'kept: Events off', 'kept: Open']);
+});
+test('[r1 F-03] counterfactual: unasked, all of it goes out', T, async (t) => {
+  assert.equal((await digest(t, [swap('waiting.filter(digestItemStillPublic)', 'waiting')])).length, 9);
 });

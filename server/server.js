@@ -14964,8 +14964,10 @@ app.post('/api/events', authenticateToken, (req, res) => {
       broadcastToWave(waveId, { type: 'wave_event_created', event });
 
       // v2.92.0 — followers hear about a new event in their next digest.
+      // v2.185.5 [SECURITY]: only of one on a public page. They have no
+      // account, and go on following a wave taken off the portal.
       try {
-        db.enqueueForWaveFollowers({
+        if (isEventPubliclyPublished(event)) db.enqueueForWaveFollowers({
           waveId, kind: 'event', refId: event.id, title: event.title,
           summary: [event.eventDate, event.eventTime, event.location].filter(Boolean).join(' · '),
         });
@@ -33215,6 +33217,18 @@ app.delete('/api/communities/:id/channels/:channelId/roles/:roleId', authenticat
   res.json({ success: true });
 });
 
+/**
+ * May this person file a wave, or take it out of its channel? Its staff, or
+ * the server's, and only while they can read it (v2.185.5 [SECURITY]). Server
+ * rank alone passes canManageWave(), so a moderator could file a private wave
+ * they weren't in into a Community of their own, and settle its review with
+ * themselves in it and its people out.
+ */
+function canMoveWave(wave, userId) {
+  return canAccessWaveFromCache(wave.id, userId) && canManageWave(wave, userId);
+}
+const CANNOT_MOVE_WAVE = { error: 'You cannot move that wave' };
+
 // ----- Filing a wave into a channel -----
 //
 // The operation the whole container model exists to make safe. It changes where
@@ -33230,8 +33244,17 @@ app.put('/api/communities/:id/channels/:channelId/waves/:waveId', authenticateTo
 
   // Authority over the wave itself, from the wave's own rules. Without this a
   // Community moderator could file anyone's private wave into their Community.
-  if (!canManageWave(wave, req.user.userId)) {
-    return res.status(403).json({ error: 'You cannot move that wave' });
+  if (!canMoveWave(wave, req.user.userId)) {
+    return res.status(403).json(CANNOT_MOVE_WAVE);
+  }
+  // v2.185.5 [SECURITY]: a Community's owners and admins see its narrowed waves
+  // and choose who else does, so putting a wave in their hands is choosing who
+  // can see it: its owner's to do, as in PUT /api/waves/:id. Server staff may
+  // still file a public one. Moving it within its Community changes nobody's hands.
+  const fromCommunity = wave.channelId ? db.getChannelById(wave.channelId)?.community_id : null;
+  if (fromCommunity !== req.params.id && !isWaveOwner(wave, req.user.userId)
+      && !(wave.privacy === 'public' && canOpenToServer(req.user.userId))) {
+    return res.status(403).json({ error: `Only the ${T_WAVE()}'s owner can put it in a community`, code: 'OWNER_ONLY' });
   }
 
   // And over the channel it is going into (CORTEX-COMM-011).
@@ -33797,8 +33820,8 @@ app.delete('/api/communities/:id/channels/:channelId/waves/:waveId', authenticat
     return res.status(404).json({ error: 'That wave is not in this channel' });
   }
 
-  if (!canManageWave(wave, req.user.userId)) {
-    return res.status(403).json({ error: 'You cannot move that wave' });
+  if (!canMoveWave(wave, req.user.userId)) {
+    return res.status(403).json(CANNOT_MOVE_WAVE);
   }
   const { updated, lost } = inCommunityTransaction(() => {
     const result = unfileWave(wave);
@@ -35728,6 +35751,18 @@ function queueForFollowers(ping, wave, preview) {
   }
 }
 
+/**
+ * Is what waits in a follower's digest still public (v2.185.5 [SECURITY])?
+ * Asked again as it is sent: up to a week passes, and the wave may have left
+ * the portal, or the post been deleted or expired, since it was queued.
+ */
+function digestItemStillPublic(item) {
+  if (item.kind === 'event') return isEventPubliclyPublished(db.getEvent(item.ref_id));
+  if (!isFeatureEnabled('publicPortal') || !db.getPortalWaveByWaveId(item.wave_id)) return false;
+  const ping = db.getPing(item.ref_id);
+  return !!ping && !ping.deleted;
+}
+
 function createPingNotifications(ping, wave, author) {
   const notificationsToSend = [];
   const isEncrypted = !!(ping.encrypted || ping.nonce);
@@ -36717,7 +36752,10 @@ server.listen(PORT, BIND_HOST, () => {
         const since = row.last_digest_at ? Date.parse(row.last_digest_at) : 0;
         if (wait > 0 && since && Date.now() - since < wait) continue;
 
-        const items = db.getPendingDigestItems(row.id);
+        // What is no longer public is dropped, not kept for later.
+        const waiting = db.getPendingDigestItems(row.id);
+        const items = waiting.filter(digestItemStillPublic);
+        db.dropDigestItems(waiting.filter(i => !items.includes(i)).map(i => i.id));
         if (!items.length) continue;
 
         const email = db.getFollowerEmail(row.id);
