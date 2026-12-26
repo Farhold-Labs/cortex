@@ -254,7 +254,8 @@ test('regenerated secrets wait for their receipt', { timeout: 180000 }, async (t
   try {
     await t.test('MFA recovery codes: the old set works until the new one is confirmed or used', async () => {
       const { token } = await s.login('hbeck');
-      const setup = await s.api('POST', '/api/auth/mfa/totp/setup', { token });
+      const { stepUpToken } = (await s.api('POST', '/api/auth/step-up', { token, body: { password } })).body; // v2.185.3
+      const setup = await s.api('POST', '/api/auth/mfa/totp/setup', { token, headers: { 'X-Step-Up-Token': stepUpToken } });
       assert.equal(setup.status, 200);
       const secret = setup.body.secret;
       const enabled = await s.api('POST', '/api/auth/mfa/totp/verify', { token, body: { code: authenticator.generate(secret) } });

@@ -342,11 +342,8 @@ function MainApp({ sharePingId }) {
       shareHandledRef.current = true; // Prevent duplicate handling
       console.log('[Share] Handling shared ping:', sharePingId);
 
-      fetch(`${API_URL}/share/${sharePingId}`)
-        .then(res => {
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          return res.json();
-        })
+      // Signed in: the server names the wave only to someone who can read it (v2.185.3).
+      fetchAPI(`/share/${encodeURIComponent(sharePingId)}`)
         .then(data => {
           console.log('[Share] API response:', data);
           if (data.wave?.id) {

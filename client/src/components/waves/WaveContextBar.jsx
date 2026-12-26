@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { T } from '../../config/terminology.js';
 import { plainText } from '../../utils/plainText.js';
+import { messageText } from '../../utils/html.js';
 
 // Upcoming events + pinned pings for the wave you're reading (v2.74.0).
 //
@@ -41,15 +42,9 @@ const dayLabel = (ymd) => {
 
 const isToday = (ymd) => dayLabel(ymd) === 'Today';
 
-// Message content is sanitized HTML. Each pin is one line here, so tags,
+// Message content is HTML. Each pin is one line here, so tags,
 // entities and newlines all have to come out for the preview to be legible.
-const plainPreview = (html) => {
-  if (!html) return '';
-  const el = document.createElement('div');
-  el.innerHTML = html;
-  el.querySelectorAll('img').forEach(img => { img.replaceWith(document.createTextNode('🖼 ')); });
-  return (el.textContent || '').replace(/\s+/g, ' ').trim();
-};
+const plainPreview = (html) => messageText(html, { imageMark: '🖼 ' }).replace(/\s+/g, ' ').trim();
 
 const shortWhen = (iso) => {
   if (!iso) return '';
