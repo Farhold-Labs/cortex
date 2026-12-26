@@ -540,6 +540,7 @@ const WaveSettingsModal = ({ isOpen, onClose, wave, groups, fetchAPI, showToast,
                   @{member.handle} · {member.role}
                   {member.source === 'crew' && ' · from crew'}
                   {member.source === 'owner' && ' · owner'}
+                  {member.inactive && ` · can't see this ${T.wave}, so has no powers here`}
                 </div>
               </div>
               {canManageStaff && member.source === 'appointed' && (

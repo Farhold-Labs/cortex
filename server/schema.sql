@@ -352,7 +352,7 @@ CREATE TABLE IF NOT EXISTS mfa_challenges (
     verified_at TEXT,
     created_at TEXT NOT NULL,
     session_duration TEXT DEFAULT '24h'  -- Session duration for post-MFA token (v2.0.5)
-);
+, attempts INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_mfa_challenges_user ON mfa_challenges(user_id);
 CREATE INDEX IF NOT EXISTS idx_mfa_challenges_expires ON mfa_challenges(expires_at);
 

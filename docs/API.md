@@ -581,6 +581,19 @@ Re-authenticate after session expiry using a password. Accepts a session token t
 
 ---
 
+### Signing in with a second factor (v2.185.4)
+
+`POST /api/auth/login` answers `{ mfaRequired, mfaChallenge, mfaMethods }` for an account with two-factor on. `mfaMethods` holds what is on: `totp`, `email`, `recovery`.
+
+- **`POST /api/auth/mfa/send-email-code`** `{ challengeId }` → `{ challengeId }`, a new one to use from then on. `400 METHOD_OFF` unless emailed codes are on for the account; `429` while it is locked.
+- **`POST /api/auth/mfa/verify`** `{ challengeId, method, code }`. `code` is a string. The challenge must come from signing in; one made to change a setting is refused. `400 METHOD_OFF` for a method that isn't on, which isn't counted. A wrong code is `400`; the fifth is `400 CODE_SPENT`, and the password starts again. Wrong codes count towards the account lock (`429`), as wrong passwords do. The lock is the account's, whether it signs in by handle or by email address.
+
+New recovery codes (signed in):
+
+- **`POST /api/auth/mfa/recovery/email-code`** `{ password }` → `{ challengeId }`, and a code by email, for an account with emailed codes on (`400 METHOD_OFF` otherwise).
+- **`POST /api/auth/mfa/recovery/regenerate`** `{ password, mfaMethod: 'totp', mfaCode }` or `{ password, mfaMethod: 'email', mfaCode, challengeId }`. A code works once. `400 CODE_SPENT` when it is used up, expired or not made for this. Wrong codes count towards the account lock; new codes clear the count.
+- Both: `403 WRONG_PASSWORD`, counted towards the account lock, then `429`.
+
 ### Account Management (v1.18.0 GDPR)
 
 #### GET /api/account/export
@@ -1887,6 +1900,8 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
 
 - **`POST /api/waves/:id/broadcast`** `{ everyone: true|false }`, instance admins only (403 `BROADCAST_ADMIN_ONLY`). `true` makes the wave a broadcast: Verse-Wide, `federationAudience: 'everyone'`, sent to every allied server, readable by every account here and there. `false` keeps it to its people, and tells the servers that have it. 400 `NOT_ORIGIN` on another server's copy, `ENCRYPTED` for an end-to-end encrypted wave; 409 `IN_COMMUNITY`. → `{ wave, everyone, delivered, attempted }`.
 - **`PUT /api/waves/:id`** with `privacy: 'crossServer'` (making a wave Verse-Wide) is a broadcast, so admins only (403 `BROADCAST_ADMIN_ONLY`).
+- **`PUT /api/waves/:id`** changing `privacy` or `groupId` is for the wave's owner (403 `OWNER_ONLY`, v2.185.4). Server moderators and admins may too, on a wave they can read, but not to `group`. Sending the current values is not a change.
+- **Owner, admin and moderator of a wave** mean someone who can still read it (v2.185.4): its creator, or an appointment, counts for nothing after leaving, a removal or a ban. An appointment ends then, and when a change to the wave's audience shuts the person out. The maker of a wave's event runs it on the same terms. `GET /api/waves/:id/roles` marks staff who can't read the wave `inactive: true`.
 - Waves carry `federationAudience` (`'everyone'`, `'people'` or null for a wave that is not Verse-Wide). Federation `wave_broadcast` payloads carry `audience`; a receiver makes no copy from `'people'`.
 ### Groups and travellers (v2.138.0)
 
