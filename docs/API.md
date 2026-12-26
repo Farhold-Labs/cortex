@@ -71,7 +71,7 @@ Authorization: Bearer <your-jwt-token>
 
 - **Expiration:** Configurable per login — `24h`, `7d` (default), `30d`, or session-only (client uses `24h` TTL, stores token in `sessionStorage` only)
 - **Silent renewal:** `POST /api/auth/renew` — no password required; used automatically by the client when a session is approaching expiry and the user is active. Since batch 2B the session, account and standing are checked again at the moment of issue (after the home-node check for people from other servers), and the new token keeps its predecessor's lineage (`fam`), so signing out or revoking either one reaches both. Since batch 2D the lineage is read from the session row inside the issuing transaction, so two renewals of the same token at once share one lineage and a sign-out ends both replacements
-- **Grace-period re-auth:** `POST /api/auth/reauth` — accepts expired tokens within a 1-hour window; requires password; used for the re-auth overlay instead of a full logout
+- **Grace-period re-auth:** `POST /api/auth/reauth` — accepts a session token this server signed, up to 1 hour after it expired; requires password; refused for accounts with two-factor authentication, which sign in again (v2.185.3); used for the re-auth overlay instead of a full logout
 - **Logout:** `POST /api/auth/logout` — revokes this login server-side (its access session, the other access sessions of its refresh family or renewal lineage, and the family's refresh tokens, in one transaction), closes this login's sockets only, and updates user status to offline. Every answer from the route carries `outcome` (batch 2B):
   - `200 { success: true, revoked: true, outcome: "revoked", access: "revoked", refresh: "revoked" | "none", sessionTracking: true }`: revoked now.
   - `200 { success: true, revoked: true, outcome: "already_revoked", sessionTracking: true }`: the token is genuine and unexpired, its session row is already revoked, and nothing in its family or lineage is still live. A revoked token with no lineage (a legacy or "this session only" token never renewed) can't be checked for successors and gets the ordinary `401`.
@@ -549,7 +549,7 @@ Silently renew a session token without requiring a password. Used for auto-renew
 
 #### POST /api/auth/reauth
 
-Re-authenticate after session expiry using a password. Accepts tokens expired within the last hour (grace period). Issues a new token with the user's chosen session duration.
+Re-authenticate after session expiry using a password. Accepts a session token this server signed, up to an hour after it expired (grace period), while its session has not been ended. Wrong passwords count towards the account lock. An account with two-factor authentication gets `401 MFA_REQUIRED` and signs in again; an ended session gets `401 GRACE_EXPIRED` (v2.185.3). Issues a new token with the user's chosen session duration.
 
 **Authentication:** Required (token may be expired within the last hour)
 

@@ -261,6 +261,18 @@ function encryptEmail(email) {
 }
 
 /**
+ * Whether a users row's plaintext address only repeats its encrypted one, so
+ * that clearing it loses nothing (v2.185.3). Never true when the encrypted one
+ * doesn't open with this server's key.
+ */
+function plaintextIsCopy(row) {
+  if (!row?.email || !row.email_encrypted) return false;
+  const opened = decryptEmail(row.email_encrypted, row.email_iv);
+  // '[protected:…]' is the placeholder shown for an address that didn't open.
+  return !!opened && (opened.toLowerCase().trim() === row.email.toLowerCase().trim() || row.email.startsWith('[protected:'));
+}
+
+/**
  * Decrypt email for password reset
  * @param {string} encrypted - Base64 encrypted email (ciphertext + auth tag)
  * @param {string} iv - Base64 initialization vector
@@ -4791,6 +4803,15 @@ export class DatabaseSQLite {
       END;
     `);
 
+    // v2.185.3 [SECURITY]: plaintext addresses left beside an encrypted copy.
+    try {
+      const emails = this.clearPlaintextEmails();
+      if (emails.cleared) console.log(`🔒 Cleared ${emails.cleared} plaintext email address(es) held beside an encrypted copy (v2.185.3)`);
+      if (emails.kept) console.warn(`⚠️  ${emails.kept} plaintext email address(es) kept: the encrypted copy doesn't open with this key, or differs`);
+    } catch (err) {
+      console.error('❌ plaintext email addresses not cleared (v2.185.3):', err.message);
+    }
+
     // v2.105.1 — clear residue from deletions that ran without foreign-key
     // enforcement. Runs every boot and is silent when there is nothing to do,
     // because "nothing to do" is the expected state from here on: the deletion
@@ -5233,6 +5254,18 @@ export class DatabaseSQLite {
       updated.role = updates.isAdmin ? 'admin' : 'user';
     }
 
+    // v2.185.3 [SECURITY]: `user.email` is the address decrypted, and this used
+    // to write it back to the plaintext column on every profile change. The
+    // column keeps what it holds, and holds nothing beside its encrypted copy.
+    const held = this.db.prepare('SELECT email, email_encrypted, email_iv FROM users WHERE id = ?').get(userId);
+    updated.email = plaintextIsCopy(held) ? null : held.email;
+
+    if (updates.email === null || updates.email === '') {
+      // Removed: every copy goes. The encrypted one used to stay and come back.
+      updated.email = null;
+      this.db.prepare('UPDATE users SET email_hash = NULL, email_encrypted = NULL, email_iv = NULL WHERE id = ?').run(userId);
+    }
+
     // If email changed, update encryption fields too
     if (updates.email && updates.email !== user.email) {
       const newHash = hashEmail(updates.email);
@@ -5532,6 +5565,36 @@ export class DatabaseSQLite {
   }
 
   /**
+   * Clear plaintext addresses left beside an encrypted copy (v2.185.3).
+   * Until then updateUser() wrote the decrypted address back on every profile
+   * change. Runs at each start; after the first there is nothing to do. A row
+   * is cleared only if its encrypted copy opens with this server's key and is
+   * the same address, so a missing or wrong key can't lose one. The freed bytes
+   * are overwritten (secure_delete) and the WAL that held them emptied.
+   * @returns {{cleared: number, kept: number}}
+   */
+  clearPlaintextEmails() {
+    const rows = this.db.prepare(`
+      SELECT id, email, email_encrypted, email_iv FROM users
+      WHERE email IS NOT NULL AND email_encrypted IS NOT NULL
+    `).all();
+    if (!rows.length) return { cleared: 0, kept: 0 };
+    const same = rows.filter(plaintextIsCopy);
+    if (same.length) {
+      const before = this.db.pragma('secure_delete', { simple: true });
+      this.db.pragma('secure_delete = ON');
+      try {
+        const clear = this.db.prepare('UPDATE users SET email = NULL WHERE id = ?');
+        this.db.transaction(() => { for (const r of same) clear.run(r.id); })();
+      } finally {
+        this.db.pragma(`secure_delete = ${Number(before) || 0}`);
+      }
+      try { this.db.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* the next checkpoint does it */ }
+    }
+    return { cleared: same.length, kept: rows.length - same.length };
+  }
+
+  /**
    * Migrate all users' emails to hashed/encrypted format (batch operation)
    * @returns {{migrated: number, errors: number}}
    */
@@ -5800,8 +5863,8 @@ export class DatabaseSQLite {
     if (existing) {
       this.db.prepare(`
         UPDATE user_mfa SET totp_secret = ?, updated_at = ?
-        WHERE user_id = ?
-      `).run(encryptedSecret, now, userId);
+        WHERE user_id = ? AND totp_enabled = 0
+      `).run(encryptedSecret, now, userId); // never the secret in use (v2.185.3)
     } else {
       this.db.prepare(`
         INSERT INTO user_mfa (user_id, totp_secret, created_at, updated_at)
@@ -6343,10 +6406,10 @@ export class DatabaseSQLite {
              m.totp_enabled, m.email_mfa_enabled
       FROM users u
       LEFT JOIN user_mfa m ON u.id = m.user_id
-      WHERE u.handle LIKE ? OR u.email LIKE ? OR u.display_name LIKE ?
+      WHERE u.handle LIKE ? OR u.email LIKE ? OR u.display_name LIKE ? OR u.email_hash = ?
       ORDER BY u.handle
       LIMIT 20
-    `).all(pattern, pattern, pattern);
+    `).all(pattern, pattern, pattern, query.includes('@') ? hashEmail(query) : null);
 
     return rows.map(r => {
       // Determine role: use role column if present, otherwise derive from is_admin for backward compat
@@ -11408,53 +11471,40 @@ export class DatabaseSQLite {
     }));
   }
 
-  getPendingRequestFromNode(fromNodeName) {
-    const row = this.db.prepare(`
-      SELECT * FROM federation_requests WHERE from_node_name = ? AND status = 'pending'
-    `).get(fromNodeName);
-    if (!row) return null;
-    return {
-      id: row.id,
-      fromNodeName: row.from_node_name,
-      fromBaseUrl: row.from_base_url,
-      fromPublicKey: row.from_public_key,
-      toNodeName: row.to_node_name,
-      message: row.message,
-      status: row.status,
-      createdAt: row.created_at,
-      respondedAt: row.responded_at
-    };
+  /** Every open request in a server's name: there can be more than one (v2.185.3). */
+  getPendingRequestsFromNode(fromNodeName) {
+    return this.getPendingFederationRequests().filter(r => r.fromNodeName === fromNodeName);
   }
 
-  acceptFederationRequest(requestId) {
-    const request = this.getFederationRequest(requestId);
-    if (!request) return null;
-    if (request.status !== 'pending') return null;
+  /**
+   * Accept a pairing request: the server it names becomes active, at the address
+   * the caller checked (`baseUrl`). For one we hold a key for, only with that
+   * key: a request never replaces it (v2.185.3 [SECURITY]).
+   * @returns the request, or null if it isn't open or its key isn't the one held
+   */
+  acceptFederationRequest(requestId, { baseUrl, protocolVersion = 1 } = {}) {
+    return this.db.transaction(() => {
+      const request = this.getFederationRequest(requestId);
+      if (!request || request.status !== 'pending' || !baseUrl) return null;
+      const existingNode = this.getFederationNodeByName(request.fromNodeName);
+      if (existingNode?.publicKey && existingNode.publicKey !== request.fromPublicKey) return null;
 
-    const now = new Date().toISOString();
-
-    // Update request status
-    this.db.prepare(`
-      UPDATE federation_requests SET status = 'accepted', responded_at = ? WHERE id = ?
-    `).run(now, requestId);
-
-    // Create federation node entry (or update if exists)
-    const existingNode = this.getFederationNodeByName(request.fromNodeName);
-    if (existingNode) {
-      this.updateFederationNode(existingNode.id, {
-        publicKey: request.fromPublicKey,
-        status: 'active',
-        baseUrl: request.fromBaseUrl
-      });
-    } else {
-      const nodeId = `node-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      const now = new Date().toISOString();
       this.db.prepare(`
-        INSERT INTO federation_nodes (id, node_name, base_url, public_key, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'active', ?, ?)
-      `).run(nodeId, request.fromNodeName, request.fromBaseUrl, request.fromPublicKey, now, now);
-    }
+        UPDATE federation_requests SET status = 'accepted', responded_at = ? WHERE id = ?
+      `).run(now, requestId);
 
-    return this.getFederationRequest(requestId);
+      let nodeId = existingNode?.id;
+      if (!existingNode) {
+        nodeId = `node-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+        this.db.prepare(`
+          INSERT INTO federation_nodes (id, node_name, base_url, public_key, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'active', ?, ?)
+        `).run(nodeId, request.fromNodeName, baseUrl, request.fromPublicKey, now, now);
+      }
+      this.updateFederationNode(nodeId, { publicKey: request.fromPublicKey, status: 'active', baseUrl, protocolVersion });
+      return this.getFederationRequest(requestId);
+    })();
   }
 
   declineFederationRequest(requestId) {
@@ -13388,14 +13438,15 @@ export class DatabaseSQLite {
   // Cleanup expired and old revoked sessions
   cleanupExpiredSessions() {
     // Delete sessions that are either:
-    // 1. Expired (past expires_at)
+    // 1. Expired, more than 2 hours ago: /api/auth/reauth takes one that
+    //    expired within the hour, and needs its row (v2.185.3)
     // 2. Revoked more than 7 days ago
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     const result = this.db.prepare(`
       DELETE FROM user_sessions
-      WHERE expires_at < datetime('now')
+      WHERE expires_at < ?
          OR (revoked = 1 AND revoked_at < ?)
-    `).run(sevenDaysAgo);
+    `).run(new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(), sevenDaysAgo);
     return result.changes;
   }
 

@@ -14,7 +14,7 @@ When you create an account, the server stores:
 
 - **Handle** — your unique username, stored in plaintext (it's public by design)
 - **Display name** — stored in plaintext (also public)
-- **Email** — hashed (SHA-256) for lookup, encrypted (AES-256-GCM) for password reset; the server never stores your email in plaintext
+- **Email** — hashed (SHA-256) for lookup, encrypted (AES-256-GCM) for password reset; a server with an email encryption key set never stores your email in plaintext (before v2.185.3 a profile change left a plaintext copy; it is cleared at the first start of that version)
 - **Password** — bcrypt hashed; the server never stores or sees your actual password
 - **Avatar** — stored with your user ID if you upload one
 - **Bio** — stored in plaintext if you provide one

@@ -5,6 +5,46 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.3] - 2026-12-24
+
+An independent audit of v2.185.1 reported on 2026-12-24. This release fixes its four critical findings and three of the high ones. **Update as soon as you can.** The rest follow in later releases.
+
+### Security
+- **Renewing an expired session checks the token (001, critical).** `POST /api/auth/reauth` read the token without checking its signature, so together with a password it could be used for more than the session it came from. It now takes only a session token this server signed, that has an expiry, and whose session it still holds and hasn't ended. Expiry is all it forgives, for the same hour as before.
+  - Wrong passwords there count towards the same lock as at sign-in; before, they were not counted.
+  - **An account with two-factor authentication signs in again** (`401 MFA_REQUIRED`) instead of renewing with the password alone. Before, this route never asked for the second factor.
+  - The hourly cleanup keeps an expired session's row for 2 hours, since the check needs it.
+- **A file has one path (002, critical).** Files in private waves are found by their exact path, and a path with no record is public, but the file server tidies a path before opening it. Another spelling of a private file's path was therefore served without the check. `/uploads` now refuses every spelling but the stored one, on disk and S3 alike, in the function that `/api/media` also uses.
+- **Shared links (003, critical).**
+  - The page at `/share/:id` put the id from its address into a script unescaped. Ids are now accepted only in the form this server makes them, and what goes into the page is escaped.
+  - **Who may read a shared ping** was judged by the wave's `privacy` alone. A public wave in a Community channel (the channel's since v2.128.0) and a Verse-Wide wave of particular people (v2.136.1) were shown to anyone with the link. One function, `sharedPing()`, now decides for both routes.
+  - A link to anything else said the wave's title, its id and the author's name. It now says only that the ping isn't public. Someone signed in who can read the wave is still taken to it.
+  - Links in the page use this server's configured address, never a forwarded header's.
+- **Pairing servers goes by the key, not the name (004, critical).** While two servers were pairing, a request that only named the other server could be accepted with its own key and address.
+  - **A request never replaces the key or address held for a server,** whether it's accepted automatically or by an admin. An admin's acceptance checks the server at its address on record. If it really changed its key, use HANDSHAKE, which asks for your password for a server that is or was an ally.
+  - **Asking a server whose request is already waiting** accepts it only if it carries the key that server just gave, and that server confirms it asked. Any other request in its name is declined, and ours is sent. If it can't answer just then, nothing changes.
+  - **An answer or request carrying another key is refused** (`409 KEY_MISMATCH`) while we wait for that server.
+  - **Someone else's request no longer keeps the real one out.** Before, the second in the same name was dropped as a duplicate.
+  - **`POST /api/server/federation-request` is retired** (`410 ENDPOINT_RETIRED`). It filed a request for whatever server the caller named, unsigned. The app hasn't used it since the form left the About page, and production's logs show no calls.
+  - The last four came from the independent review of this release, which showed that the first version still let an admin's acceptance replace the key, and still paired with a server that hadn't asked.
+  - Allies already paired are not affected. **If you paired servers before this release, check once** that each ally's `public_key` in `federation_nodes` is the one its own `/api/federation/identity` gives. Farhold's own servers were checked: all match. **Decline any request still waiting that you don't recognise.**
+- **Previews of pinned messages (005, high).** The bar over a wave read a message's text by giving its HTML to an element of the page, which can load and run what's in it. In an encrypted wave the server can't clean that HTML first. Previews and the edit box now use `messageText()`, which parses in a separate, inert document.
+- **Two-factor settings (006, high).** Three checks read names the database layer doesn't return, so they never held:
+  - setting up an authenticator again replaced the secret in use. It's now refused while one is on, in the route and in the database write;
+  - turning on email codes replaced existing recovery codes. They're now kept;
+  - **turning off email codes always failed.** It works again.
+
+  Turning either kind on now asks for your password, as turning it off did.
+- **Email addresses in plaintext (017, high).** Every profile change wrote the decrypted address back beside its encrypted copy. It no longer does, and the copies already there are cleared at the next start, only where the encrypted address opens with this server's key and is the same. The log says how many, never which.
+  - **Removing your address now removes it.** Before, the encrypted copy stayed and came back. It's refused while email two-factor is on.
+  - Admin search finds an encrypted address only when typed in full.
+- **Tested:** `tests/security-2-185-3.test.cjs` runs each against a real server, and the server-side ones again with the fix taken out, where the same checks come out the other way. The app was checked in a browser against a disposable server: opening a shared link signed in and out, pinned previews, the edit box, saving a profile, and setting up an authenticator.
+
+### Upgrading
+- **This release changes stored data:** plaintext email addresses are cleared once at start. **Back up the database first.** Keep `EMAIL_ENCRYPTION_KEY` as it is: without it, encrypted addresses can't be read, as before.
+- **Backups made before this release still hold those addresses.** Delete old ones when you no longer need them.
+- No dependency or schema changes. Going back to v2.185.2 works, and brings the problems back.
+
 ## [2.185.2] - 2026-12-23
 
 ### Fixed
