@@ -103,7 +103,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
   // MFA state
   const [showMfaSetup, setShowMfaSetup] = useState(false);
   const [mfaStatus, setMfaStatus] = useState(null);
-  const [mfaSetupStep, setMfaSetupStep] = useState(null); // 'totp-setup', 'totp-verify', 'email-setup', 'email-verify', 'email-disable'
+  const [mfaSetupStep, setMfaSetupStep] = useState(null); // 'totp-setup', 'totp-verify', 'email-setup', 'email-verify', 'email-disable', 'recovery-email'
   const [totpSetupData, setTotpSetupData] = useState(null);
   const [totpVerifyCode, setTotpVerifyCode] = useState('');
   const [emailVerifyCode, setEmailVerifyCode] = useState('');
@@ -293,6 +293,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
       loadMfaStatus();
       showToast('Email MFA enabled successfully!', 'success');
     } catch (err) {
+      if (err.code === 'CODE_SPENT') closeEmailCodeStep();
       showToast(err.message || 'Invalid code. Please try again.', 'error');
     }
     setMfaLoading(false);
@@ -330,9 +331,18 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
       loadMfaStatus();
       showToast('Email MFA disabled successfully', 'success');
     } catch (err) {
+      if (err.code === 'CODE_SPENT') closeEmailCodeStep();
       showToast(err.message || 'Invalid verification code', 'error');
     }
     setMfaLoading(false);
+  };
+
+  // Done, cancelled, or the emailed code is used up (v2.185.4).
+  const closeEmailCodeStep = () => {
+    setMfaSetupStep(null);
+    setEmailChallengeId(null);
+    setEmailVerifyCode('');
+    setMfaDisablePassword('');
   };
 
   const handleRegenerateRecoveryCodes = async () => {
@@ -342,18 +352,28 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
     }
     setMfaLoading(true);
     try {
-      const body = { password: mfaDisablePassword };
-      if (mfaStatus?.totpEnabled) {
-        body.mfaMethod = 'totp';
-        body.mfaCode = mfaDisableCode;
+      // With emailed codes alone, one is sent first (v2.185.4).
+      if (!mfaStatus?.totpEnabled && mfaSetupStep !== 'recovery-email') {
+        const sent = await fetchAPI('/auth/mfa/recovery/email-code', { method: 'POST', body: { password: mfaDisablePassword } });
+        setEmailChallengeId(sent.challengeId);
+        setEmailVerifyCode('');
+        setMfaSetupStep('recovery-email');
+        showToast('Verification code sent to your email', 'success');
+        setMfaLoading(false);
+        return;
       }
+      const body = mfaStatus?.totpEnabled
+        ? { password: mfaDisablePassword, mfaMethod: 'totp', mfaCode: mfaDisableCode }
+        : { password: mfaDisablePassword, mfaMethod: 'email', mfaCode: emailVerifyCode, challengeId: emailChallengeId };
       const data = await fetchAPI('/auth/mfa/recovery/regenerate', { method: 'POST', body });
       setRecoveryCodes(data.recoveryCodes);
       setRecoveryCodesPending(data.pendingConfirm ? (data.revision || true) : false);
-      setMfaDisablePassword('');
+      closeEmailCodeStep();
       setMfaDisableCode('');
+      loadMfaStatus();
       showToast('Recovery codes regenerated', 'success');
     } catch (err) {
+      if (err.code === 'CODE_SPENT') closeEmailCodeStep();
       showToast(err.message || formatError('Failed to regenerate recovery codes'), 'error');
     }
     setMfaLoading(false);
@@ -1945,6 +1965,46 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
                   </div>
                 )}
 
+                {/* New recovery codes: the emailed code (v2.185.4) */}
+                {mfaSetupStep === 'recovery-email' && (
+                  <div style={{ marginBottom: '20px', padding: '16px', background: 'var(--bg-elevated)', border: '1px solid var(--accent-amber)' }}>
+                    <div style={{ color: 'var(--text-primary)', fontSize: '0.9rem', fontWeight: 'bold', marginBottom: '12px' }}>
+                      New Recovery Codes
+                    </div>
+                    <div style={{ color: 'var(--text-secondary)', fontSize: '0.8rem', marginBottom: '16px' }}>
+                      Enter the 6-digit code we sent to your email address. Your current recovery codes keep working until you save the new ones.
+                    </div>
+                    <div style={{ marginBottom: '16px' }}>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        aria-label="6-digit code from your email"
+                        value={emailVerifyCode}
+                        onChange={(e) => setEmailVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="000000"
+                        style={{ ...inputStyle, fontFamily: 'monospace', textAlign: 'center', letterSpacing: '0.3em' }}
+                        autoFocus
+                      />
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button
+                        onClick={handleRegenerateRecoveryCodes}
+                        disabled={emailVerifyCode.length !== 6 || mfaLoading}
+                        style={{ padding: '10px 20px', background: emailVerifyCode.length === 6 ? 'var(--accent-amber)20' : 'transparent', border: `1px solid ${emailVerifyCode.length === 6 ? 'var(--accent-amber)' : 'var(--border-primary)'}`, color: emailVerifyCode.length === 6 ? 'var(--accent-amber)' : 'var(--text-muted)', cursor: emailVerifyCode.length === 6 ? 'pointer' : 'not-allowed', fontFamily: 'monospace' }}
+                      >
+                        {mfaLoading ? 'GENERATING...' : 'MAKE NEW CODES'}
+                      </button>
+                      <button
+                        onClick={closeEmailCodeStep}
+                        style={{ padding: '10px 20px', background: 'transparent', border: '1px solid var(--border-primary)', color: 'var(--text-muted)', cursor: 'pointer', fontFamily: 'monospace' }}
+                      >
+                        CANCEL
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* MFA Status Display */}
                 {!mfaSetupStep && (
                   <>
@@ -2027,7 +2087,9 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
                             </>
                           )}
                           <button onClick={handleRegenerateRecoveryCodes} disabled={mfaLoading} style={{ padding: '8px 16px', background: 'var(--accent-amber)20', border: '1px solid var(--accent-amber)', color: 'var(--accent-amber)', cursor: 'pointer', fontFamily: 'monospace', fontSize: '0.75rem' }}>
-                            {mfaLoading ? 'GENERATING...' : 'REGENERATE CODES'}
+                            {mfaStatus.totpEnabled
+                              ? (mfaLoading ? 'GENERATING...' : 'REGENERATE CODES')
+                              : (mfaLoading ? 'SENDING CODE...' : 'EMAIL ME A CODE TO REGENERATE')}
                           </button>
                         </div>
                       </div>
