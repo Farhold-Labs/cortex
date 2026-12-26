@@ -14723,6 +14723,36 @@ function buildGoogleCalendarUrl(ev) {
   return `https://calendar.google.com/calendar/render?${params.toString()}`;
 }
 
+/**
+ * Who may read an event (v2.185.5 [SECURITY]): everyone, for the server's; its
+ * maker, for a personal one; and for a wave's, whoever can read the wave. That
+ * used to be asked of the participant rows alone, which outlive a ban from the
+ * Community the wave is in, and a narrowing that left someone out.
+ */
+function canReadEvent(event, userId) {
+  if (event?.scope === 'server') return true;
+  if (event?.scope === 'personal') return event.createdBy === userId;
+  if (event?.scope === 'wave') return canAccessWaveFromCache(event.waveId, userId);
+  return false;
+}
+
+/**
+ * An event in a wave is announced there with a ping, so putting one in takes
+ * what a ping takes. True once a refusal has been sent.
+ */
+function refuseEventInWave(waveId, userId, res) {
+  const wave = typeof waveId === 'string' ? db.getWave(waveId) : null;
+  if (!wave || !canAccessWaveFromCache(wave.id, userId)) {
+    res.status(403).json({ error: 'Access denied' });
+    return true;
+  }
+  if (!canPostToWave(wave, userId)) {
+    res.status(403).json({ error: 'Only the wave owner and moderators can post here', code: 'POSTING_RESTRICTED' });
+    return true;
+  }
+  return false;
+}
+
 // GET /api/events — list events for a date range (authenticated)
 app.get('/api/events', authenticateToken, (req, res) => {
   try {
@@ -14747,11 +14777,11 @@ app.get('/api/events', authenticateToken, (req, res) => {
   }
 });
 
-// GET /api/events/wave/:waveId — wave-scoped events (participant only)
+// GET /api/events/wave/:waveId — a wave's events, for whoever can read the wave
 app.get('/api/events/wave/:waveId', authenticateToken, (req, res) => {
   try {
-    if (!db.isWaveParticipant(req.params.waveId, req.user.userId)) {
-      return res.status(403).json({ error: 'Not a participant in this wave' });
+    if (!canAccessWaveFromCache(req.params.waveId, req.user.userId)) {
+      return res.status(403).json({ error: 'Access denied' });
     }
     // ?upcoming=1 gives the wave's next few events with recurrences expanded —
     // what a banner inside the wave wants. Without it, the full unexpanded list.
@@ -14774,6 +14804,12 @@ app.get('/api/events/feed.ics', (req, res) => {
     if (!token) return res.status(401).send('Token required');
     const user = db.getUserByCalendarFeedToken(token);
     if (!user) return res.status(401).send('Invalid token');
+    // v2.185.5 [SECURITY]: the link is a login of its own, so it stops where
+    // every other one does: a disabled or banned account, or a visitor whose
+    // home server no longer vouches for them. It works again if they are let back.
+    if ((user.accountStatus || 'active') !== 'active' || crossPortStandingWithdrawn(user)) {
+      return res.status(403).send('Account not active');
+    }
 
     const from = new Date(); from.setMonth(from.getMonth() - 1);
     const to   = new Date(); to.setMonth(to.getMonth() + 12);
@@ -14798,12 +14834,7 @@ app.get('/api/events/:id', authenticateToken, (req, res) => {
     const event = db.getEventWithRsvpCounts(req.params.id);
     if (!event) return res.status(404).json({ error: 'Event not found' });
     // Scope access check
-    if (event.scope === 'personal' && event.createdBy !== req.user.userId) {
-      return res.status(403).json({ error: 'Access denied' });
-    }
-    if (event.scope === 'wave' && event.waveId && !db.isWaveParticipant(event.waveId, req.user.userId)) {
-      return res.status(403).json({ error: 'Not a participant in this wave' });
-    }
+    if (!canReadEvent(event, req.user.userId)) return res.status(403).json({ error: 'Access denied' });
     const userRsvp = db.getUserRsvp(req.params.id, req.user.userId);
     event.googleCalendarUrl = buildGoogleCalendarUrl(event);
 
@@ -14840,12 +14871,7 @@ app.get('/api/events/:id/ics', authenticateToken, (req, res) => {
   try {
     const event = db.getEvent(req.params.id);
     if (!event) return res.status(404).json({ error: 'Event not found' });
-    if (event.scope === 'personal' && event.createdBy !== req.user.userId) {
-      return res.status(403).json({ error: 'Access denied' });
-    }
-    if (event.scope === 'wave' && event.waveId && !db.isWaveParticipant(event.waveId, req.user.userId)) {
-      return res.status(403).json({ error: 'Access denied' });
-    }
+    if (!canReadEvent(event, req.user.userId)) return res.status(403).json({ error: 'Access denied' });
     const ics = buildICS([event], event.title);
     const filename = `${event.title.replace(/[^a-zA-Z0-9]/g, '-')}.ics`;
     res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
@@ -14874,7 +14900,7 @@ app.post('/api/events', authenticateToken, (req, res) => {
     }
     if (resolvedScope === 'wave') {
       if (!waveId) return res.status(400).json({ error: 'waveId required for wave events' });
-      if (!db.isWaveParticipant(waveId, user.id)) return res.status(403).json({ error: 'Not a participant in this wave' });
+      if (refuseEventInWave(waveId, user.id, res)) return;
     }
 
     const VALID_RECURRENCE = ['weekly', 'biweekly', 'monthly', 'yearly'];
@@ -14901,13 +14927,16 @@ app.post('/api/events', authenticateToken, (req, res) => {
       timezone: timezone || null, location: location ? sanitizeInput(location.trim()) : null,
       recurrence: recurrence || null, recurrenceEndDate: recurrenceEndDate || null,
       category: category || 'general',
-      scope: resolvedScope, waveId: waveId || null, rsvpEnabled: !!rsvpEnabled,
+      // Only a wave's event belongs to a wave: the check above is for those.
+      scope: resolvedScope, waveId: resolvedScope === 'wave' ? waveId : null, rsvpEnabled: !!rsvpEnabled,
       rsvpDeadline: typeof rsvpDeadline === 'string' && rsvpDeadline.trim() ? rsvpDeadline.trim() : null,
       capacity: Number.isInteger(capacity) && capacity > 0 ? capacity : null,
       createdBy: user.id,
     });
 
     if (resolvedScope === 'wave' && waveId) {
+      // Announcing it is posting, which joins a public wave.
+      if (db.getWave(waveId).privacy === 'public' && !participation.isParticipant(waveId, user.id)) participation.addParticipant(waveId, user.id);
       // Drop a card into the wave so the event is discussable in context and
       // shows up in unread counts, notifications and history. The card stores
       // only the event id — it renders live, so an edit or cancellation is
@@ -14986,9 +15015,7 @@ app.put('/api/events/:id', authenticateToken, (req, res) => {
       if (nextScope === 'wave') {
         const nextWaveId = req.body.waveId !== undefined ? req.body.waveId : event.waveId;
         if (!nextWaveId) return res.status(400).json({ error: 'waveId required for wave events' });
-        if (!db.isWaveParticipant(nextWaveId, user.id)) {
-          return res.status(403).json({ error: 'Not a participant in this wave' });
-        }
+        if (!(event.scope === 'wave' && nextWaveId === event.waveId) && refuseEventInWave(nextWaveId, user.id, res)) return;
         updates.waveId = nextWaveId;
       } else {
         // Leaving wave scope must clear the wave, or the event keeps pointing at
@@ -14999,9 +15026,7 @@ app.put('/api/events/:id', authenticateToken, (req, res) => {
       updates.scope = nextScope;
     } else if (req.body.waveId !== undefined && event.scope === 'wave') {
       // Moving between waves without changing scope.
-      if (!db.isWaveParticipant(req.body.waveId, user.id)) {
-        return res.status(403).json({ error: 'Not a participant in this wave' });
-      }
+      if (req.body.waveId !== event.waveId && refuseEventInWave(req.body.waveId, user.id, res)) return;
       updates.waveId = req.body.waveId;
     }
 
@@ -15135,7 +15160,7 @@ function notifyEventChanged({ event, changes, actorId }) {
   }).join(', ');
 
   const recipients = (db.getEventStakeholders ? db.getEventStakeholders(event.id) : [])
-    .filter(id => id && id !== actorId);
+    .filter(id => id && id !== actorId && hearsAboutEvent(event, id));
 
   let sent = 0;
   for (const userId of recipients) {
@@ -15179,6 +15204,7 @@ function notifyEventChanged({ event, changes, actorId }) {
 /** Tell people the waiting list moved. Routed through shouldCreateNotification so wave mutes still apply. */
 function notifyWaitlistPromotions(event, occurrenceDate, userIds) {
   for (const userId of userIds || []) {
+    if (!hearsAboutEvent(event, userId)) continue;
     if (!shouldCreateNotification(userId, 'event_reminder', event.waveId || null)) continue;
     const notification = db.createNotification({
       userId,
@@ -15259,16 +15285,18 @@ function isEventPubliclyPublished(event) {
   return !!(entry && entry.events_enabled && entry.slug);
 }
 
-// Who may RSVP. Wave events normally need participation, but an event published
+// Who may RSVP. Wave events normally need the wave, but an event published
 // on a public page is open to anyone — that is the whole point of publishing it,
 // and it lets a signed-in member RSVP as themselves rather than as a guest.
 function canRsvpToEvent(event, userId) {
-  if (event.scope === 'server') return true;
-  if (event.scope === 'personal') return event.createdBy === userId;
-  if (event.scope === 'wave') {
-    return db.isWaveParticipant(event.waveId, userId) || isEventPubliclyPublished(event);
-  }
-  return false;
+  return canReadEvent(event, userId) || isEventPubliclyPublished(event);
+}
+
+// Who hears about an event later: that it changed, that it is waiting for an
+// answer, that a place opened up. Being asked, or having answered, is kept
+// after someone leaves; it doesn't go on telling them (v2.185.5 [SECURITY]).
+function hearsAboutEvent(event, userId) {
+  return (db.findUserById(userId)?.accountStatus || 'active') === 'active' && canRsvpToEvent(event, userId);
 }
 
 // Who may see the attendee *list*. Deliberately stricter than canRsvpToEvent:
@@ -15276,10 +15304,7 @@ function canRsvpToEvent(event, userId) {
 // authenticated user could read the attendee list of a private wave's event
 // (or a personal one) just by knowing its id.
 function canSeeEventRsvps(event, userId) {
-  if (event.scope === 'server') return true;
-  if (event.scope === 'personal') return event.createdBy === userId;
-  if (event.scope === 'wave') return db.isWaveParticipant(event.waveId, userId);
-  return false;
+  return canReadEvent(event, userId);
 }
 
 app.get('/api/events/:id/rsvp', authenticateToken, (req, res) => {
@@ -15482,6 +15507,7 @@ app.post('/api/events/:id/remind', authenticateToken, (req, res) => {
       // Deliberately NOT gated on a debounce window: this is a human pressing a
       // button about one specific event, not the automatic sweep. It is also
       // still routed through shouldCreateNotification, so a muted wave stays muted.
+      if (!hearsAboutEvent(event, person.user_id)) continue;
       if (!shouldCreateNotification(person.user_id, 'event_reminder', event.waveId || null)) continue;
       const notification = db.createNotification({
         userId: person.user_id,
@@ -27022,6 +27048,10 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
 // every allied server may read it) or keeps it to its people again. Turning
 // it back tells the servers that have it, which then keep it to the people
 // who are in it there.
+// v2.185.5 [SECURITY]: and only a wave they can read. Broadcasting one they
+// aren't in opened a private conversation to everyone, them included, without
+// anyone in it having a say.
+const BROADCAST_NOT_IN_WAVE = { error: 'You can only broadcast a wave you are in', code: 'NOT_IN_WAVE' };
 app.post('/api/waves/:id/broadcast', authenticateToken, guardAsyncRoute('broadcast', async (req, res) => {
   if (!FEDERATION_ENABLED) return res.status(501).json({ error: 'Federation not enabled on this server' });
   const actor = db.findUserById(req.user.userId);
@@ -27031,6 +27061,7 @@ app.post('/api/waves/:id/broadcast', authenticateToken, guardAsyncRoute('broadca
   const waveId = sanitizeInput(req.params.id);
   const wave = db.getWave(waveId);
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
+  if (!canAccessWaveFromCache(waveId, req.user.userId)) return res.status(403).json(BROADCAST_NOT_IN_WAVE);
   if (wave.federationState === 'participant') {
     return res.status(400).json({ error: 'This wave originates on ' + (wave.originNode || 'another port') + ' — broadcast it there', code: 'NOT_ORIGIN' });
   }
@@ -27073,6 +27104,7 @@ app.post('/api/waves/:id/rebroadcast', authenticateToken, guardAsyncRoute('rebro
   if (!isWaveOwner(wave, req.user.userId) && !hasRole(actor, ROLES.ADMIN)) {
     return res.status(403).json({ error: 'Only the wave creator or an admin can re-broadcast' });
   }
+  if (!canAccessWaveFromCache(waveId, req.user.userId)) return res.status(403).json(BROADCAST_NOT_IN_WAVE);
 
   if (wave.privacy !== 'crossServer' && wave.privacy !== 'cross-server') {
     return res.status(400).json({ error: 'Only Verse-Wide waves can be broadcast', code: 'NOT_VERSE_WIDE' });
@@ -33323,9 +33355,19 @@ function unfileWave(wave) {
   // everyone on the server, which only server staff may choose, and which
   // nobody chose here: it would have widened a members-only conversation to the
   // whole node. It leaves as a conversation of the people who have been in it.
+  // v2.185.5 [SECURITY]: of those, the ones who can still read it. Reading or
+  // posting left a row that a ban, a removal or a restricted channel does not
+  // take away: harmless while the channel decides, and a way back in the
+  // moment it no longer does. Asked before anything changes, so the channel
+  // still answers. They lost the wave then, not now, so they are not in `lost`.
   if (wave.privacy === 'public') {
+    const reads = (uid) => db.channelWaveVisible(wave, uid) !== false;
+    for (const uid of db.db.prepare('SELECT user_id FROM wave_participants WHERE wave_id = ?').all(wave.id).map(r => r.user_id)) {
+      if (!reads(uid)) participation.removeParticipant(wave.id, uid);
+    }
+    const makerStays = wave.createdBy && db.findUserById(wave.createdBy) && reads(wave.createdBy);
     db.updateWavePrivacy(wave.id, 'private', null);
-    if (wave.createdBy && db.findUserById(wave.createdBy) && !participation.isParticipant(wave.id, wave.createdBy)) {
+    if (makerStays && !participation.isParticipant(wave.id, wave.createdBy)) {
       participation.addParticipant(wave.id, wave.createdBy);
     }
   }
@@ -36470,7 +36512,11 @@ server.listen(PORT, BIND_HOST, () => {
       }
 
       // Event alerts
-      const todayEvents = db.getTodaysEvents(todayISO, todayMMDD);
+      // v2.185.5 [SECURITY]: an alert goes to everyone on the server, so only
+      // for an event that is everyone's: the server's, or one published on a
+      // public page. Personal events and private waves' events were included.
+      const todayEvents = db.getTodaysEvents(todayISO, todayMMDD)
+        .filter(evt => evt.scope === 'server' || isEventPubliclyPublished(evt));
       for (const evt of todayEvents) {
         const alreadyExists = activeAlerts.some(a => a.title.includes(evt.title) && a.startTime === todayStart);
         if (!alreadyExists) {

@@ -1898,7 +1898,7 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
 
 ### Verse-Wide audience (v2.136.1)
 
-- **`POST /api/waves/:id/broadcast`** `{ everyone: true|false }`, instance admins only (403 `BROADCAST_ADMIN_ONLY`). `true` makes the wave a broadcast: Verse-Wide, `federationAudience: 'everyone'`, sent to every allied server, readable by every account here and there. `false` keeps it to its people, and tells the servers that have it. 400 `NOT_ORIGIN` on another server's copy, `ENCRYPTED` for an end-to-end encrypted wave; 409 `IN_COMMUNITY`. → `{ wave, everyone, delivered, attempted }`.
+- **`POST /api/waves/:id/broadcast`** `{ everyone: true|false }`, instance admins only (403 `BROADCAST_ADMIN_ONLY`), on a wave they can read (403 `NOT_IN_WAVE`, v2.185.5; `/rebroadcast` too). `true` makes the wave a broadcast: Verse-Wide, `federationAudience: 'everyone'`, sent to every allied server, readable by every account here and there. `false` keeps it to its people, and tells the servers that have it. 400 `NOT_ORIGIN` on another server's copy, `ENCRYPTED` for an end-to-end encrypted wave; 409 `IN_COMMUNITY`. → `{ wave, everyone, delivered, attempted }`.
 - **`PUT /api/waves/:id`** with `privacy: 'crossServer'` (making a wave Verse-Wide) is a broadcast, so admins only (403 `BROADCAST_ADMIN_ONLY`).
 - **`PUT /api/waves/:id`** changing `privacy` or `groupId` is for the wave's owner (403 `OWNER_ONLY`, v2.185.4). Server moderators and admins may too, on a wave they can read, but not to `group`. Sending the current values is not a change.
 - **Owner, admin and moderator of a wave** mean someone who can still read it (v2.185.4): its creator, or an appointment, counts for nothing after leaving, a removal or a ban. An appointment ends then, and when a change to the wave's audience shuts the person out. The maker of a wave's event runs it on the same terms. `GET /api/waves/:id/roles` marks staff who can't read the wave `inactive: true`.
@@ -4548,17 +4548,17 @@ Events in a date range. **Query:** `from`, `to` (max 93 days apart), optional `s
 
 ### GET /api/events/wave/:waveId
 
-A wave's events. Requires participation. `?upcoming=1` expands recurrences and returns only what is still to come (`&limit=` up to 20); without it, every event ever attached to the wave, unexpanded.
+A wave's events, for anyone who can read the wave (v2.185.5; a participant row is not enough). `?upcoming=1` expands recurrences and returns only what is still to come (`&limit=` up to 20); without it, every event ever attached to the wave, unexpanded.
 
 ### POST /api/events
 
-Creates an event. `scope` is `personal`, `wave` (requires `waveId` and participation) or `server` (moderator+). `recurrence` is `weekly`, `biweekly`, `monthly` or `yearly`, and anything but `yearly` requires `recurrenceEndDate`.
+Creates an event. `scope` is `personal`, `wave` (requires `waveId`, a wave you can read and may post in: 403 otherwise, `POSTING_RESTRICTED` where only its staff post) or `server` (moderator+). `recurrence` is `weekly`, `biweekly`, `monthly` or `yearly`, and anything but `yearly` requires `recurrenceEndDate`.
 
 Creating a **wave** event also posts an event card into that wave. The card stores only the event id and renders live, so edits and cancellations are reflected rather than frozen.
 
 ### PUT /api/events/:id
 
-Updates an event, **including moving it between scopes**. Moving carries the same checks as creation: moderator+ for `server`, participation for the target wave, `waveId` required when scope is `wave`. Leaving wave scope clears the wave association.
+Updates an event, **including moving it between scopes**. Moving carries the same checks as creation: moderator+ for `server`, reading and posting in the target wave (not asked again of the wave it is already in), `waveId` required when scope is `wave`. Leaving wave scope clears the wave association.
 
 ### DELETE /api/events/:id
 
@@ -4568,7 +4568,7 @@ Deletes an event. Any event card ping in a wave survives with its `event_id` cle
 
 Read, set, or withdraw your own RSVP.
 
-`GET` returns member RSVPs, guest RSVPs (names only — **never addresses**), combined counts and your own answer. **Reading the attendee list requires participation in the wave** (or ownership, for a personal event). Setting one is deliberately more permissive: a publicly published event accepts an RSVP from any signed-in user.
+`GET` returns member RSVPs, guest RSVPs (names only — **never addresses**), combined counts and your own answer. **Reading the attendee list takes being able to read the wave** (or ownership, for a personal event). Setting one is deliberately more permissive: a publicly published event accepts an RSVP from any signed-in user.
 
 ### GET /api/events/:id/ics
 

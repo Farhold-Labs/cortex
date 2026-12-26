@@ -1150,11 +1150,11 @@ if (lab.isolate(__filename)) {
   // Finding 4: the history a broadcast carries has the version held.
   async function broadcastVersion(t, opts = {}) {
     const L = await two(t, opts);
-    const made = await L.api('a', 'POST', '/api/waves', { as: 'alice', body: { title: 'Versioned broadcast', privacy: 'private' } });
+    const made = await L.api('a', 'POST', '/api/waves', { as: 'admin', body: { title: 'Versioned broadcast', privacy: 'private' } });
     assert.ok(made.body?.id, JSON.stringify(made.body));
-    const id = await post(L, 'a', 'alice', made.body.id, 'draft one');
-    await edit(L, 'a', 'alice', id, 'draft two');
-    await edit(L, 'a', 'alice', id, 'draft three');
+    const id = await post(L, 'a', 'admin', made.body.id, 'draft one');
+    await edit(L, 'a', 'admin', id, 'draft two');
+    await edit(L, 'a', 'admin', id, 'draft three');
     const v = L.sql('a', 'SELECT version FROM pings WHERE id = ?', id)[0].version;
     assert.ok(v >= 3, `version on a: ${v}`);
     const r = await L.api('a', 'POST', `/api/waves/${made.body.id}/broadcast`, { as: 'admin', body: { everyone: true } });

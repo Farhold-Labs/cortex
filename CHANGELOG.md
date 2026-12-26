@@ -5,6 +5,30 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.5] - 2026-12-26
+
+Two more high findings of the independent audit of 2026-12-24, both about people who could once read a wave, and a rule about broadcasting.
+
+### Security
+- **A wave's events are for people who can read the wave now (014, high).** The calendar asked whether someone had a participant row, which a ban from the wave's Community, or a narrowing that leaves them out, doesn't take away. They could go on reading its events and who was coming, answer them, and make new ones, which announced themselves in the wave.
+  - Reading, downloading and answering an event, the list of who was asked, the calendar and the subscribed calendar link all ask whether the person can read the wave (`canReadEvent()`).
+  - **Making an event in a wave, or moving one there, takes what a ping takes:** reading the wave, and being allowed to post in it (`POSTING_RESTRICTED` in a wave where only staff post). Saving an event that is already there doesn't ask again.
+  - **An event belongs to a wave only if it is the wave's.** A personal event could be saved with a wave's id, and showed in that wave's list.
+  - Changes, chasers and "a place opened up" go only to people who can still answer. Being invited, or having answered, stays on the record.
+  - **A subscribed calendar link stops with the account** (`403`) when it is disabled or banned, or its home server no longer vouches for it. It works again if they're let back.
+  - Reminders skip disabled and banned accounts. The check looked at whether they were online.
+- **The crawl bar announced private events to the whole server.** On its day, every event became an alert for everyone, with its title and description, personal events and private waves' events included. Now only the server's events do, and those published on a public page. Found while fixing 014; the audit didn't list it.
+- **A public wave that leaves its Community lets nobody back in (016, high).** Moving it out, deleting its channel or closing the Community makes it private to the people who have been in it, going by the same leftover rows: someone banned from the Community, or shut out of a restricted channel, could read and write in it again. Its maker was even added back. It now keeps only those who can read it at that moment.
+  - If its maker can't, the wave has no owner from then on. The people in it keep it.
+- **An admin broadcasts only a wave they can read** (`403 NOT_IN_WAVE`), and sends only such a wave again. Broadcasting opens a wave to everyone here and on allied servers, so an admin could open, and read, a private conversation they weren't in.
+
+### Tested
+- `tests/security-2-185-5.test.cjs` and `tests/federation-audience.test.cjs` run each against a real server, and again with the fix taken out, where the same checks come out the other way.
+
+### Upgrading
+- No migration and no dependency changes.
+- Waves that left a Community before this release keep the people they have. If a public wave was moved out after someone was banned, look at who is in it.
+
 ## [2.185.4] - 2026-12-26
 
 Two more high findings of the independent audit of 2026-12-24, and a way to replace recovery codes for people who use emailed codes.
