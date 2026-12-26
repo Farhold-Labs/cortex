@@ -65,7 +65,7 @@ server.on('listening', () => console.log('T21854_PORT=' + server.address().port)
   db.db.prepare("UPDATE users SET role = 'user', is_admin = 0").run();
   db.db.prepare("UPDATE users SET role = 'moderator' WHERE id = 'staff'").run();
   db.db.prepare("UPDATE users SET role = 'admin', is_admin = 1 WHERE id = 'chief'").run();
-  db.updateInstanceConfig({ features: { communities: true } });
+  db.updateInstanceConfig({ features: { communities: true, ttrpg: true } });
   const seeded = seed?.(db);
   db.db.close();
 
@@ -94,7 +94,7 @@ server.on('listening', () => console.log('T21854_PORT=' + server.address().port)
   const sql = (q, ...args) => { const d = new Sqlite(dbPath); try { return d.prepare(q)[/^\s*select/i.test(q) ? 'all' : 'run'](...args); } finally { d.close(); } };
   const start = async (h) => (await api('POST', '/api/auth/login', { body: { handle: h, password: PASSWORD } })).body;
   return {
-    api, sql, seeded, output: () => output, start,
+    api, sql, seeded, base, output: () => output, start,
     login: async (h) => (await start(h)).token,
     sent: () => (fs.existsSync(outbox) ? fs.readFileSync(outbox, 'utf8').trim().split('\n').map(l => l.split(' ')[1]) : []),
   };
@@ -223,6 +223,39 @@ test('[007] counterfactual: without the count, wrong codes never run out', T, as
   assert.ok((await verify(s, id, 'totp', authenticator.generate(SECRET))).body.token);
 });
 
+// One account, one count: however it is named, and whichever step was wrong.
+const signIn = (s, handle, password = PASSWORD) => s.api('POST', '/api/auth/login', { body: { handle, password } });
+const lockRows = (s) => s.sql('SELECT handle, failed_attempts n FROM account_lockouts ORDER BY handle');
+
+test('[007] the lock is the account\'s, whether signing in by handle or by email', T, async (t) => {
+  const s = await startServer(t); factors(s);
+  const wrong = otherThan(authenticator.generate(SECRET));
+  const id = (await signIn(s, 'ann@example.test')).body.mfaChallenge;
+  for (let i = 0; i < 5; i++) await verify(s, id, 'totp', wrong);
+  for (const name of ['ann', 'ANN', 'ann@example.test', 'Ann@Example.test']) assert.equal((await signIn(s, name)).status, 429, name);
+
+  // Wrong passwords by email and by handle, then a wrong code: one count.
+  for (const name of ['cat@example.test', 'cat', 'cat@example.test', 'cat']) assert.equal((await signIn(s, name, 'not-the-password')).status, 401);
+  await verify(s, (await signIn(s, 'cat@example.test')).body.mfaChallenge, 'totp', wrong);
+  assert.deepEqual(lockRows(s), [{ handle: 'ann', n: 5 }, { handle: 'cat', n: 5 }]);
+  assert.equal((await signIn(s, 'cat')).status, 429);
+
+  // Signing in by email clears it; a name nobody has is still counted.
+  for (const name of ['dan', 'dan@example.test']) await signIn(s, name, 'not-the-password');
+  assert.ok((await signIn(s, 'dan@example.test')).body.token);
+  for (let i = 0; i < 5; i++) assert.equal((await signIn(s, 'nobody@example.test')).status, 401);
+  assert.equal((await signIn(s, 'nobody@example.test')).status, 429);
+  assert.deepEqual(lockRows(s).map(r => r.handle), ['ann', 'cat', 'nobody@example.test']);
+});
+
+test('[007] counterfactual: counted by what was typed, an email address has a count of its own', T, async (t) => {
+  const s = await startServer(t, { patch: [swap('    const lockName = user ? user.handle : handle;', '    const lockName = handle;')] }); factors(s);
+  const id = (await signIn(s, 'ann')).body.mfaChallenge;
+  for (let i = 0; i < 5; i++) await verify(s, id, 'totp', otherThan(authenticator.generate(SECRET)));
+  assert.equal((await signIn(s, 'ann')).status, 429);
+  assert.equal((await signIn(s, 'ann@example.test')).status, 200);
+});
+
 // --------------------------------------------------- recovery codes by email
 
 const askForCode = (s, token, password = PASSWORD) => s.api('POST', '/api/auth/mfa/recovery/email-code', { token, body: { password } });
@@ -260,15 +293,38 @@ test('[recovery] it takes the password, the right account and a code made for th
   assert.equal((await regenerate(s, bob, { mfaMethod: 'email', challengeId: challenge(s, 'bob', 'email_disable', '424242'), mfaCode: '424242' })).body.code, 'CODE_SPENT', 'made for something else');
   assert.equal((await regenerate(s, bob, { mfaMethod: 'totp', mfaCode: authenticator.generate(SECRET) })).status, 400, 'a method that is off');
   assert.equal((await regenerate(s, bob, {})).status, 400);
-  // Five tries, then a new one is needed.
+  // Five tries, then a new one is needed (the account's own count aside).
+  s.sql('DELETE FROM account_lockouts');
   for (let i = 0; i < 4; i++) assert.equal((await regenerate(s, bob, { mfaMethod: 'email', challengeId: his.body.challengeId, mfaCode: otherThan(code) })).body.code, undefined);
   assert.equal((await regenerate(s, bob, { mfaMethod: 'email', challengeId: his.body.challengeId, mfaCode: otherThan(code) })).body.code, 'CODE_SPENT');
+  assert.equal((await regenerate(s, bob, { mfaMethod: 'email', challengeId: his.body.challengeId, mfaCode: code })).status, 429, 'and those five lock the account');
+  s.sql('DELETE FROM account_lockouts');
   assert.equal((await regenerate(s, bob, { mfaMethod: 'email', challengeId: his.body.challengeId, mfaCode: code })).body.code, 'CODE_SPENT');
   // Wrong passwords count towards the lock.
   let r, tries = 0;
   do { r = await askForCode(s, cat, 'not-the-password'); tries++; } while (r.status === 403 && tries < 10);
   assert.equal(r.status, 429);
   assert.ok(tries <= 6);
+});
+
+test('[recovery] wrong authenticator codes count towards the lock, and a right one clears it', T, async (t) => {
+  const s = await startServer(t);
+  const ann = await s.login('ann');
+  factors(s);
+  const wrong = { mfaMethod: 'totp', mfaCode: otherThan(authenticator.generate(SECRET)) };
+  for (let i = 0; i < 4; i++) assert.equal((await regenerate(s, ann, wrong)).status, 400);
+  assert.equal((await regenerate(s, ann, { mfaMethod: 'totp', mfaCode: authenticator.generate(SECRET) })).status, 200);
+  assert.deepEqual(lockRows(s), []);
+  for (let i = 0; i < 5; i++) assert.equal((await regenerate(s, ann, wrong)).status, 400);
+  assert.equal((await regenerate(s, ann, { mfaMethod: 'totp', mfaCode: authenticator.generate(SECRET) })).status, 429);
+});
+
+test('[recovery] counterfactual: uncounted, wrong authenticator codes never lock', T, async (t) => {
+  const s = await startServer(t, { patch: [swap("          recordFailedAttempt(user.handle); // as at sign-in: the lock answers the next one\n", '')] });
+  const ann = await s.login('ann');
+  factors(s);
+  for (let i = 0; i < 8; i++) assert.equal((await regenerate(s, ann, { mfaMethod: 'totp', mfaCode: otherThan(authenticator.generate(SECRET)) })).status, 400);
+  assert.deepEqual(lockRows(s), []);
 });
 
 test('[recovery] an empty list is no recovery codes', async () => {
@@ -433,4 +489,147 @@ test('[010] leaving a crew ends an appointment in its waves', T, async (t) => {
   assert.equal((await settings(s, bob, { topic: 'after' })).status, 403);
   const staff = (await s.api('GET', `/api/waves/${s.seeded.wave}/roles`, { token: ann })).body.staff;
   assert.deepEqual(staff.map(m => m.userId), ['ann']);
+});
+
+/** bob makes an event in the wave, and cat says they're coming. */
+async function waveEvent(s, tk) {
+  const made = await s.api('POST', '/api/events', { token: tk.bob, body: { title: 'Reading', eventDate: '2030-05-01', scope: 'wave', waveId: s.seeded.wave, rsvpEnabled: true } });
+  assert.equal(made.status, 201, made.text);
+  assert.equal((await s.api('POST', `/api/events/${made.body.event.id}/rsvp`, { token: tk.cat, body: { status: 'going' } })).status, 200);
+  return made.body.event.id;
+}
+/** Everything an organiser does, deleting last. */
+const organise = (s, id, token) => ({
+  editing: () => s.api('PUT', `/api/events/${id}`, { token, body: { title: 'Moved', location: 'Elsewhere' } }),
+  'taking it out of the wave': () => s.api('PUT', `/api/events/${id}`, { token, body: { scope: 'personal' } }),
+  inviting: () => s.api('POST', `/api/events/${id}/invites`, { token, body: { userIds: ['dan'] } }),
+  uninviting: () => s.api('DELETE', `/api/events/${id}/invites/dan`, { token }),
+  reminding: () => s.api('POST', `/api/events/${id}/remind`, { token, body: {} }),
+  attendance: () => s.api('POST', `/api/events/${id}/attendance`, { token, body: { entries: [{ userId: 'cat', attended: true }] } }),
+  roster: () => s.api('GET', `/api/events/${id}/roster`, { token }),
+  deleting: () => s.api('DELETE', `/api/events/${id}`, { token }),
+});
+
+test('[010] an event in a wave is run by people who can read the wave', T, async (t) => {
+  const s = await startServer(t, { seed: seedWaves });
+  const tk = { ann: await s.login('ann'), bob: await s.login('bob'), cat: await s.login('cat') };
+  const id = await waveEvent(s, tk);
+  assert.equal((await s.api('PUT', `/api/events/${id}`, { token: tk.bob, body: { title: 'Read-through' } })).status, 200, 'while in it');
+  assert.equal((await organise(s, id, tk.cat).editing()).status, 403, 'someone else in the wave');
+  const own = await s.api('POST', '/api/events', { token: tk.bob, body: { title: 'Dentist', eventDate: '2030-05-02', scope: 'personal' } });
+  assert.equal((await remove(s, tk.ann, 'bob')).status, 200);
+
+  for (const [what, ask] of Object.entries(organise(s, id, tk.bob))) {
+    const r = await ask();
+    assert.equal(r.status, 403, `${what}: ${r.text}`);
+    assert.equal(r.body.roster, undefined, `${what} names nobody`);
+  }
+  assert.deepEqual(s.sql('SELECT title, location, scope, wave_id FROM events WHERE id = ?', id), [{ title: 'Read-through', location: null, scope: 'wave', wave_id: s.seeded.wave }]);
+  // An event that is in no wave stays its maker's; the wave's owner runs this one.
+  assert.equal((await s.api('DELETE', `/api/events/${own.body.event.id}`, { token: tk.bob })).status, 200);
+  for (const [what, ask] of Object.entries(organise(s, id, tk.ann))) {
+    if (what === 'taking it out of the wave') continue;
+    const r = await ask();
+    assert.ok([200, 201].includes(r.status), `${what}: ${r.text}`);
+  }
+});
+
+test('[010] counterfactual: without the access check, its maker still runs the event', T, async (t) => {
+  const s = await startServer(t, { seed: seedWaves, patch: [
+    swap("if (event.createdBy === userId && (event.scope !== 'wave' || canAccessWaveFromCache(event.waveId, userId))) return true;", 'if (event.createdBy === userId) return true;'),
+  ] });
+  const tk = { ann: await s.login('ann'), bob: await s.login('bob'), cat: await s.login('cat') };
+  const id = await waveEvent(s, tk);
+  assert.equal((await remove(s, tk.ann, 'bob')).status, 200);
+  const ask = organise(s, id, tk.bob);
+  assert.equal((await ask.editing()).status, 200);
+  assert.deepEqual((await ask.inviting()).body.roster.map(r => r.user_id), ['dan']);
+  assert.equal((await ask.deleting()).status, 200);
+});
+
+const staffOf = async (s, token, wave) => (await s.api('GET', `/api/waves/${wave}/roles`, { token })).body.staff.map(m => m.userId);
+/** cat has written in the channel's wave, so has a participant row, and is then banned. */
+async function appointAfterBan(s) {
+  const tk = { ann: await s.login('ann'), bob: await s.login('bob') };
+  const w = await channelWave(s, tk);
+  s.sql('INSERT OR IGNORE INTO wave_participants (wave_id, user_id, joined_at) VALUES (?, ?, ?)', w.id, 'cat', now());
+  assert.equal((await s.api('POST', `/api/communities/${w.community}/bans`, { token: tk.ann, body: { userId: 'cat' } })).status, 201);
+  return { r: await s.api('PUT', `/api/waves/${w.id}/roles/cat`, { token: tk.bob, body: { role: 'moderator' } }), staff: await staffOf(s, tk.bob, w.id) };
+}
+
+test('[010] someone who can\'t read a wave isn\'t appointed in it, even with a row left over', T, async (t) => {
+  const { r, staff } = await appointAfterBan(await startServer(t));
+  assert.equal(r.status, 400, r.text);
+  assert.equal(r.body.code, 'NOT_IN_WAVE');
+  assert.deepEqual(staff, ['bob']);
+});
+
+const SEES = '  if (!canAccessWaveFromCache(waveId, targetId)) {\n';
+test('[010] counterfactual: a leftover row is enough', T, async (t) => {
+  const { r } = await appointAfterBan(await startServer(t, { patch: [swap(SEES, SEES.replace('if (', 'if (!db.db.prepare("SELECT 1 FROM wave_participants WHERE wave_id = ? AND user_id = ?").get(waveId, targetId) && '))] }));
+  assert.equal(r.status, 200, r.text);
+});
+
+/** cat is staff of the channel's wave, which is narrowed and then opened again. */
+async function narrowAndWiden(s) {
+  const tk = { ann: await s.login('ann'), bob: await s.login('bob'), cat: await s.login('cat') };
+  const w = await channelWave(s, tk);
+  for (const id of ['cat', 'ann']) assert.equal((await s.api('PUT', `/api/waves/${w.id}/roles/${id}`, { token: tk.bob, body: { role: 'admin' } })).status, 200);
+  const audience = (body) => s.api('PUT', `/api/waves/${w.id}/audience`, { token: tk.ann, body });
+  const narrowed = await audience({ mode: 'only', userIds: ['ann', 'bob'] });
+  assert.equal(narrowed.status, 200, narrowed.text);
+  assert.equal((await s.api('PUT', `/api/waves/${w.id}`, { token: tk.cat, body: { topic: 'while shut out' } })).status, 403);
+  assert.equal((await audience({ mode: 'channel' })).status, 200);
+  return { staff: await staffOf(s, tk.bob, w.id), again: (await s.api('PUT', `/api/waves/${w.id}`, { token: tk.cat, body: { topic: 'back' } })).status };
+}
+
+test('[010] narrowing a wave ends the appointments of those it shuts out, and only theirs', T, async (t) => {
+  const { staff, again } = await narrowAndWiden(await startServer(t));
+  assert.deepEqual(staff.sort(), ['ann', 'bob']);
+  assert.equal(again, 403);
+});
+
+test('[010] counterfactual: left in place, the appointment comes back with the audience', T, async (t) => {
+  const { staff, again } = await narrowAndWiden(await startServer(t, { patch: [swap('  endLostAppointments(wave.id);\n  const updated = db.getWave(wave.id);\n', '  const updated = db.getWave(wave.id);\n')] }));
+  assert.deepEqual(staff.sort(), ['ann', 'bob', 'cat']);
+  assert.equal(again, 200);
+});
+
+test('[010] a wave given to a crew keeps only the staff who are in the crew', T, async (t) => {
+  const s = await startServer(t, { seed: (db) => {
+    const seeded = seedWaves(db);
+    seeded.annsCrew = db.createGroup({ name: 'Crew of ann', createdBy: 'ann' }).id;
+    db.addGroupMember(seeded.annsCrew, 'cat', 'member');
+    return seeded;
+  } });
+  const ann = await s.login('ann');
+  for (const id of ['bob', 'cat']) assert.equal((await appoint(s, ann, id, 'moderator')).status, 200);
+  assert.equal((await settings(s, ann, { privacy: 'group', groupId: s.seeded.annsCrew })).status, 200);
+  assert.equal((await s.api('GET', `/api/waves/${s.seeded.wave}`, { token: await s.login('bob') })).status, 403);
+  assert.deepEqual((await staffOf(s, ann, s.seeded.wave)).sort(), ['ann', 'cat']);
+});
+
+test('[010] a GM who has left the wave is told nothing about its table', T, async (t) => {
+  const s = await startServer(t, { seed: seedWaves });
+  const [ann, bob] = [await s.login('ann'), await s.login('bob')];
+  assert.equal((await s.api('PUT', `/api/waves/${s.seeded.wave}/table`, { token: ann, body: { system: 'generic', defaultVisibility: 'gm', gms: ['ann', 'bob'] } })).status, 200);
+  const open = async (token) => {
+    const ws = new (serverRequire('ws'))(s.base.replace('http://', 'ws://'));
+    t.after(() => ws.terminate());
+    const got = [];
+    await new Promise((resolve, reject) => {
+      ws.on('open', () => ws.send(JSON.stringify({ type: 'auth', token })));
+      ws.on('message', (raw) => { const m = JSON.parse(raw); got.push(m.type); if (m.type === 'auth_success') resolve(); });
+      ws.on('error', reject);
+    });
+    // What was sent before the answer to a ping has arrived by then.
+    return async () => { await new Promise(r => { ws.once('pong', r); ws.ping(); }); return got.filter(x => x === 'character_sheet_updated').length; };
+  };
+  const [annGot, bobGot] = [await open(ann), await open(bob)];
+  const sheet = () => s.api('POST', `/api/waves/${s.seeded.wave}/sheets`, { token: ann, body: { id: `sheet-${crypto.randomUUID()}`, system: 'generic', visibility: 'gm', data: '{"name":"Secret"}' } });
+  assert.equal((await sheet()).status, 201);
+  assert.deepEqual([await annGot(), await bobGot()], [1, 1]);
+  assert.equal((await remove(s, ann, 'bob')).status, 200);
+  assert.equal((await sheet()).status, 201);
+  assert.deepEqual([await annGot(), await bobGot()], [2, 1]);
 });

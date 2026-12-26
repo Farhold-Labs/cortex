@@ -5367,6 +5367,16 @@ function endWaveAppointments(waveIds, userId) {
   }
 }
 
+/**
+ * The same, after a change to who can see a wave: its staff who no longer can.
+ * Call it once the change is committed.
+ */
+function endLostAppointments(waveId) {
+  for (const userId of Object.keys(waveRoles.getWaveRoles(waveId))) {
+    if (!canAccessWaveFromCache(waveId, userId)) endWaveAppointments([waveId], userId);
+  }
+}
+
 /** The same, for leaving or being removed or banned from a Community. */
 function endCommunityWaveAppointments(communityId, userId) {
   endWaveAppointments(db.db.prepare('SELECT w.id FROM waves w JOIN channels c ON c.id = w.channel_id WHERE c.community_id = ?').all(communityId).map(r => r.id), userId);
@@ -6203,15 +6213,19 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       return res.status(400).json({ error: 'Handle and password are required' });
     }
 
-    const lockout = checkAccountLockout(handle);
+    // v2.185.4 [SECURITY]: the lock is the account's, however it was named. An
+    // email address signs in too, and had a count of its own, apart from the
+    // handle's and from the second factor's.
+    const user = db.findUserByHandle(handle);
+    const lockName = user ? user.handle : handle;
+    const lockout = checkAccountLockout(lockName);
     if (lockout.locked) {
       return res.status(429).json({ error: `Account temporarily locked. Try again in ${lockout.remainingMin} minutes.` });
     }
 
-    const user = db.findUserByHandle(handle);
     const meta = getRequestMeta(req);
     if (!user) {
-      recordFailedAttempt(handle);
+      recordFailedAttempt(lockName);
       // Log failed login attempt (unknown user)
       if (db.logActivity) db.logActivity(null, 'login_failed', 'user', null, { ...meta, reason: 'unknown_user', attemptedHandle: handle });
       return res.status(401).json({ error: 'Invalid credentials' });
@@ -6219,7 +6233,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
 
     const validPassword = await bcrypt.compare(password, user.passwordHash);
     if (!validPassword) {
-      recordFailedAttempt(handle);
+      recordFailedAttempt(lockName);
       // Log failed login attempt (wrong password)
       if (db.logActivity) db.logActivity(user.id, 'login_failed', 'user', user.id, { ...meta, reason: 'invalid_password' });
       return res.status(401).json({ error: 'Invalid credentials' });
@@ -6257,7 +6271,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       });
     }
 
-    clearFailedAttempts(handle);
+    clearFailedAttempts(lockName);
     db.updateUserStatus(user.id, 'online');
 
     // Check if user needs to change password (set by admin reset)
@@ -8129,6 +8143,7 @@ app.post('/api/auth/mfa/recovery/regenerate', authenticateToken, mfaLimiter, asy
         const secret = db.getTotpSecret(req.user.userId);
         const isValid = authenticator.verify({ token: mfaCode, secret });
         if (!isValid) {
+          recordFailedAttempt(user.handle); // as at sign-in: the lock answers the next one
           return res.status(400).json({ error: 'Invalid TOTP code' });
         }
       } else if (mfaMethod === 'email' && settings.emailMfaEnabled) {
@@ -8137,12 +8152,15 @@ app.post('/api/auth/mfa/recovery/regenerate', authenticateToken, mfaLimiter, asy
           return res.status(400).json({ error: 'That code has expired. Please ask for a new one.', code: 'CODE_SPENT' });
         }
         if (challenge.codeHash !== mfaCodeHash(mfaCode)) {
+          recordFailedAttempt(user.handle);
           return refuseMfaCode(res, challenge, 'Please ask for a new one.');
         }
         db.deleteMfaChallenge(challenge.id); // one use
       } else {
         return res.status(400).json({ error: 'Invalid MFA method for this operation' });
       }
+      // The password and the second factor were both right, as at sign-in.
+      clearFailedAttempts(user.handle);
     }
 
     // Generate new recovery codes
@@ -15057,13 +15075,17 @@ function eventOccurrenceDate(event, rawDate, res) {
 
 /**
  * Who may run an event: invite people, chase non-responders, take the register.
- * The creator, staff of the wave it belongs to (v2.88.0 — so delegating a wave
+ * The creator (for a wave's event, while they can read the wave), staff of the
+ * wave it belongs to (v2.88.0 — so delegating a wave
  * delegates its events too, which is the whole point of that feature), or an
  * instance moderator.
  */
 function canManageEvent(event, userId) {
   if (!event) return false;
-  if (event.createdBy === userId) return true;
+  // v2.185.4 [SECURITY]: a wave's event is run by people who can read the
+  // wave. Who made it is no exception: someone removed from the wave could
+  // still change or delete its event, and read who is coming.
+  if (event.createdBy === userId && (event.scope !== 'wave' || canAccessWaveFromCache(event.waveId, userId))) return true;
   if (event.scope === 'wave' && event.waveId) {
     const wave = db.getWave(event.waveId);
     if (wave && canModerateWave(wave, userId)) return true;
@@ -26975,6 +26997,7 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
 
   // Re-fetch wave to get updated state
   wave = db.getWave(waveId);
+  if (audienceChanges) endLostAppointments(waveId);
 
   broadcastToWave(waveId, { type: 'wave_updated', wave });
   res.json(wave);
@@ -28134,7 +28157,9 @@ app.put('/api/waves/:id/roles/:userId', authenticateToken, (req, res) => {
   // v2.130.0: appointing someone is not a way into a wave they were never
   // asked to join. They must be able to see it already: a participant, or a
   // wave open to them (public, their crew, their Community channel).
-  if (!participation.isParticipant(waveId, targetId) && !canAccessWaveFromCache(waveId, targetId)) {
+  // v2.185.4: being able to see it is the test. A participant row outlasts a
+  // ban from the wave's Community.
+  if (!canAccessWaveFromCache(waveId, targetId)) {
     return res.status(400).json({ error: 'Invite them to the wave first', code: 'NOT_IN_WAVE' });
   }
 
@@ -28960,6 +28985,7 @@ app.put('/api/waves/:id/audience', authenticateToken, apiLimiter, (req, res) => 
     });
   });
 
+  endLostAppointments(wave.id);
   const updated = db.getWave(wave.id);
   for (const uid of before) {
     if (!canAccessWaveFromCache(wave.id, uid)) {
@@ -30641,7 +30667,7 @@ function sheetBody(waveId, input, noun = 'sheets') {
 function announceSheet(wave, table, sheetId, ownerId, visibilities) {
   const message = { type: 'character_sheet_updated', waveId: wave.id, sheetId };
   if (visibilities.includes('table')) broadcastToWave(wave.id, message);
-  else broadcast(message, [...new Set([ownerId, ...(table?.gms || [])])]);
+  else broadcast(message, [...new Set([ownerId, ...(table?.gms || [])])].filter(id => canAccessWaveFromCache(wave.id, id)));
 }
 
 // The checks every sheet route shares: a table, on this server only.
@@ -30807,7 +30833,7 @@ function tableDocView(doc, viewerId, table) {
 function announceTableDoc(wave, table, doc, audiences) {
   const message = { type: 'table_doc_updated', waveId: wave.id, docId: doc.id, kind: doc.kind };
   if (audiences.includes('table')) broadcastToWave(wave.id, message);
-  else broadcast(message, table.gms);
+  else broadcast(message, gmsAtTable({ wave, table }));
 }
 function requireGm(t, req, res) {
   if (t.table.gms.includes(req.user.userId)) return true;
@@ -30974,7 +31000,7 @@ app.post('/api/waves/:id/table/gm-keys', authenticateToken, sheetLimiter, (req, 
   if (!db.addGmKeyVersion(t.wave.id, version, keys, req.user.userId, wrapperPublicKey)) {
     return res.status(409).json({ error: 'Another GM changed the GM key first', code: 'GM_KEY_RACE', ...gmKeyStatus(t) });
   }
-  broadcast({ type: 'table_gm_key', waveId: t.wave.id }, t.table.gms);
+  broadcast({ type: 'table_gm_key', waveId: t.wave.id }, gmsAtTable(t));
   res.status(201).json(gmKeyStatus(t));
 });
 
@@ -33248,6 +33274,7 @@ app.put('/api/communities/:id/channels/:channelId/waves/:waveId', authenticateTo
     });
     return { updated, invitedIds };
   });
+  endLostAppointments(wave.id);
   for (const uid of invitedIds) notifyCommunityInvitation(req.params.id, uid, req.user.userId);
   if (inviteOutsiders && wave.privacy === 'public') {
     // Told, without the wave's messages: it now belongs to a Community.
@@ -33627,6 +33654,7 @@ app.post('/api/communities/:id/waves/:waveId/review', authenticateToken, apiLimi
     });
     return { invitedIds };
   });
+  endLostAppointments(wave.id);
 
   for (const uid of result.invitedIds) notifyCommunityInvitation(req.params.id, uid, req.user.userId);
   const community = db.getCommunityById(req.params.id);

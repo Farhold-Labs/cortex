@@ -15,11 +15,17 @@ Two more high findings of the independent audit of 2026-12-24, and a way to repl
   - **Only a method that is on.** An emailed code could be asked for, and used, on an account with only an authenticator; so could an authenticator whose setup was never finished. Both are refused (`METHOD_OFF`), and nothing is emailed.
   - **Five wrong codes** end the challenge (`CODE_SPENT`), and a new emailed code carries the count over. Before, only a limit per address applied.
   - **Wrong codes count towards the account lock,** as wrong passwords do: five in all, then 15 minutes. A right password doesn't start the count again; signing in does.
+  - **The lock is the account's, however it's named.** Signing in with an email address had a count of its own, so it went on while the handle was locked.
+  - Wrong codes when making new recovery codes count too.
   - Someone who asked for an emailed code can still use their authenticator or a recovery code instead.
   - Turning off an authenticator, and new recovery codes, now ask whether the method is on, not only whether a secret is stored.
 - **Powers in a wave are for people who can read it (010, high).** Who made a wave, and an appointment as its admin or moderator, were checked on their own. Someone removed from a wave, or banned from the Community it's in, could still change its settings, delete it, remove other people's pings, appoint staff and make tokens for it.
   - `getWaveRole()` now gives nothing to someone who can't read the wave, and every "only its creator" check goes through `isWaveOwner()`, which asks the same.
   - **An appointment ends** when someone leaves or is removed from the wave, its crew or its Community. Being let back in doesn't bring it back. An older one left over gives nothing, and the staff list marks it.
+  - **The same when a wave is narrowed,** given to a crew or filed in a channel: its staff who can no longer read it stop being its staff. Losing a Community role, or a channel's settings changing, only pauses an appointment.
+  - **Only someone who can read the wave can be appointed.** A participant row left over from before a Community ban was enough.
+  - **An event in a wave is run by people who can read the wave.** Someone removed could still change or delete an event they had made there, invite people to it and read who was invited. The wave's staff still run it. Personal events, and the server's, stay their maker's.
+  - A table's GM who has left the wave is no longer told that something at the table changed. They could not read it.
   - **Who can see a wave is its owner's choice** (`403 OWNER_ONLY`). An appointed admin could hand a private wave to a crew of their own, which shut everyone else out. Server moderators and admins can still open or close a wave they can read themselves, but not one they aren't in, and never give it to a crew.
   - **Editing your own ping needs you to be in the wave still.** Deleting your own doesn't: taking back what you said stays yours.
   - Read-only checks of dev, QA, farhold and PMP found no wave whose creator can't read it, so nobody loses anything today.
