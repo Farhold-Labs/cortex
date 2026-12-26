@@ -1273,7 +1273,8 @@ export class DatabaseSQLite {
           expires_at TEXT NOT NULL,
           verified_at TEXT,
           created_at TEXT NOT NULL,
-          session_duration TEXT DEFAULT '24h'
+          session_duration TEXT DEFAULT '24h',
+          attempts INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_mfa_challenges_user ON mfa_challenges(user_id);
         CREATE INDEX IF NOT EXISTS idx_mfa_challenges_expires ON mfa_challenges(expires_at);
@@ -1341,6 +1342,11 @@ export class DatabaseSQLite {
         ALTER TABLE mfa_challenges ADD COLUMN session_duration TEXT DEFAULT '24h';
       `);
       console.log('✅ session_duration column added to mfa_challenges');
+    }
+    // Wrong codes tried against a challenge (v2.185.4)
+    if (!mfaChallengeColumnsForSession.some(c => c.name === 'attempts')) {
+      console.log('📝 Adding attempts column to mfa_challenges table (v2.185.4)...');
+      this.db.exec('ALTER TABLE mfa_challenges ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
     }
 
     // Auto-create crawl bar tables if they don't exist (v1.15.0)
@@ -5818,7 +5824,7 @@ export class DatabaseSQLite {
       userId: row.user_id,
       totpEnabled: row.totp_enabled === 1,
       emailMfaEnabled: row.email_mfa_enabled === 1,
-      hasRecoveryCodes: !!row.recovery_codes,
+      hasRecoveryCodes: this.getRecoveryCodes(userId).length > 0, // none left, or cleared, is none (v2.185.4)
       recoveryCodesGeneratedAt: row.recovery_codes_generated_at,
       createdAt: row.created_at,
       updatedAt: row.updated_at
@@ -6006,9 +6012,10 @@ export class DatabaseSQLite {
    * @param {string} codeHash - Hashed code for email challenges
    * @param {number} expiresInMinutes - Expiry time in minutes
    * @param {string} sessionDuration - Session duration for post-MFA token (24h, 7d, 30d)
+   * @param {number} attempts - Wrong codes already tried, when this replaces a challenge
    * @returns {{id: string, expiresAt: string}}
    */
-  createMfaChallenge(userId, challengeType, codeHash = null, expiresInMinutes = 10, sessionDuration = '24h') {
+  createMfaChallenge(userId, challengeType, codeHash = null, expiresInMinutes = 10, sessionDuration = '24h', attempts = 0) {
     const id = uuidv4();
     const now = new Date();
     const expiresAt = new Date(now.getTime() + expiresInMinutes * 60 * 1000).toISOString();
@@ -6017,9 +6024,9 @@ export class DatabaseSQLite {
     this.db.prepare('DELETE FROM mfa_challenges WHERE user_id = ?').run(userId);
 
     this.db.prepare(`
-      INSERT INTO mfa_challenges (id, user_id, challenge_type, code_hash, expires_at, created_at, session_duration)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, userId, challengeType, codeHash, expiresAt, now.toISOString(), sessionDuration);
+      INSERT INTO mfa_challenges (id, user_id, challenge_type, code_hash, expires_at, created_at, session_duration, attempts)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, userId, challengeType, codeHash, expiresAt, now.toISOString(), sessionDuration, attempts);
 
     return { id, expiresAt };
   }
@@ -6055,8 +6062,20 @@ export class DatabaseSQLite {
       codeHash: row.code_hash,
       expiresAt: row.expires_at,
       createdAt: row.created_at,
-      sessionDuration: row.session_duration || '24h'
+      sessionDuration: row.session_duration || '24h',
+      attempts: row.attempts || 0
     };
+  }
+
+  /**
+   * Count a wrong code against a challenge, and remove it at the limit (v2.185.4)
+   * @returns {number} Tries left
+   */
+  countWrongMfaCode(challengeId, limit) {
+    this.db.prepare('UPDATE mfa_challenges SET attempts = attempts + 1 WHERE id = ?').run(challengeId);
+    const tried = this.db.prepare('SELECT attempts FROM mfa_challenges WHERE id = ?').get(challengeId)?.attempts ?? limit;
+    if (tried >= limit) this.deleteMfaChallenge(challengeId);
+    return Math.max(0, limit - tried);
   }
 
   /**

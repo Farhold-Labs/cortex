@@ -68,10 +68,16 @@ for (const endpoint of ['/api/pings/:id/read', '/api/messages/:id/read']) {
 for (const endpoint of ['/api/pings/:id', '/api/messages/:id']) {
   for (const content of [undefined, null, {}, 42]) {
     test(`${endpoint} rejects non-string content ${JSON.stringify(content)}`, () => {
-      const handler = route('put', endpoint, { db: { getMessage: () => ({ authorId: 'reader' }) } });
+      const handler = route('put', endpoint, { db: { getMessage: () => ({ authorId: 'reader' }) }, canAccessWaveFromCache: () => true });
       const res = response(); handler(request({ content }), res); assert.equal(res.statusCode, 400);
     });
   }
+}
+for (const endpoint of ['/api/pings/:id', '/api/messages/:id']) {
+  test(`${endpoint} refuses its author's edit once they can't read the wave (v2.185.4)`, () => {
+    const handler = route('put', endpoint, { db: { getMessage: () => ({ authorId: 'reader', waveId: 'private' }) }, canAccessWaveFromCache: () => false });
+    const res = response(); handler(request({ content: 'changed' }), res); assert.equal(res.statusCode, 403);
+  });
 }
 test('watch party lookup uses the real database API and denies outsiders', () => {
   const handler = route('get', '/api/watch-parties/:waveId', {

@@ -718,9 +718,15 @@ function requireRole(user, role, res) {
  * surface. Callers that should honour instance rank say so explicitly, which
  * keeps "I was appointed here" and "I outrank this whole node" distinguishable
  * in the code and in any future audit log.
+ *
+ * v2.185.4 [SECURITY]: standing in a wave is for people who can read it. Who
+ * made a wave, and an appointment in it, outlast being removed from it or from
+ * its Community, so either alone used to keep every power over a wave the
+ * person could no longer open.
  */
 function getWaveRole(wave, userId) {
   if (!wave || !userId) return null;
+  if (!canAccessWaveFromCache(wave.id, userId)) return null;
   if (wave.createdBy === userId) return 'owner';
 
   const appointed = waveRoles.getStoredRole(wave.id, userId);
@@ -734,6 +740,21 @@ function getWaveRole(wave, userId) {
   if (!appointed) return inherited;
   if (!inherited) return appointed;
   return waveRoles.rankOf(appointed) >= waveRoles.rankOf(inherited) ? appointed : inherited;
+}
+
+/**
+ * The wave's owner: who made it, while they can still read it (v2.185.4).
+ * `wave.createdBy === userId` alone is a fact about the past; never use it to
+ * allow something.
+ */
+function isWaveOwner(wave, userId) {
+  return getWaveRole(wave, userId) === 'owner';
+}
+
+/** Owner, or appointed in this wave: without what its crew's staff inherit. */
+function appointedWaveRole(wave, userId) {
+  const role = getWaveRole(wave, userId);
+  return role === 'owner' || !role ? role : waveRoles.getStoredRole(wave.id, userId);
 }
 
 /** Wave staff at `required` or above, OR an instance moderator/admin. */
@@ -5308,6 +5329,7 @@ const participation = {
       : db.removeWaveParticipant(waveId, userId);
     // v2.143.0 — someone who held the key has gone: ask for a new one.
     if (db.waveEncryptionState?.(waveId)) notifyRekeyNeeded([waveId]);
+    endWaveAppointments([waveId], userId);
     return result;
   },
   syncWaveFromDb: (waveId) => {
@@ -5332,6 +5354,23 @@ const participation = {
     ? waveParticipationCrypto.migrateWaveKeyIds()
     : { success: false, error: 'Only available with SQLite storage' }
 };
+
+/**
+ * Someone left, or was taken out of, these waves: being staff there ends with
+ * it (v2.185.4), so it isn't waiting for them if they are let back in.
+ * getWaveRole() already refuses anyone who can't read the wave; a failure here
+ * is logged and must not undo the removal.
+ */
+function endWaveAppointments(waveIds, userId) {
+  for (const waveId of waveIds) {
+    try { waveRoles.removeWaveRole(waveId, userId); } catch (err) { console.error(`Wave ${waveId}: appointment not ended: ${err.message}`); }
+  }
+}
+
+/** The same, for leaving or being removed or banned from a Community. */
+function endCommunityWaveAppointments(communityId, userId) {
+  endWaveAppointments(db.db.prepare('SELECT w.id FROM waves w JOIN channels c ON c.id = w.channel_id WHERE c.community_id = ?').all(communityId).map(r => r.id), userId);
+}
 
 // v2.27.0: Cache-based wave access check (replaces db.canAccessWave)
 function canAccessWaveFromCache(waveId, userId) {
@@ -5396,6 +5435,7 @@ const crewMembership = {
     // v2.143.0 — leaving a crew is leaving its waves.
     const encryptedCrewWaves = db.db?.prepare?.('SELECT id FROM waves WHERE crew_id = ? AND encrypted != 0').all(crewId).map(r => r.id) || [];
     if (encryptedCrewWaves.length) notifyRekeyNeeded(encryptedCrewWaves);
+    endWaveAppointments(db.groupWaveIds?.(crewId) || [], userId);
     return result;
   },
   getCrewMembers: (crewId) => USE_SQLITE
@@ -7620,6 +7660,24 @@ function newEmailedMfaCode() {
   return crypto.randomInt(100000, 1000000).toString();
 }
 
+const mfaCodeHash = (code) => crypto.createHash('sha256').update(code).digest('hex');
+
+// v2.185.4 [SECURITY]: a challenge is for one purpose. Only signing in makes
+// these; the others (email_enable, email_disable, recovery_regenerate) are made
+// by someone signed in and prove nothing about signing in. 'email' is a sign-in
+// challenge that carries an emailed code; the authenticator and recovery codes
+// work with it too, for someone who changes their mind.
+const SIGN_IN_CHALLENGES = ['login', 'email'];
+const MFA_CODE_TRIES = 5;
+
+/** A wrong code: counted on its challenge, which is gone after five. */
+function refuseMfaCode(res, challenge, spent) {
+  const left = db.countWrongMfaCode(challenge.id, MFA_CODE_TRIES);
+  return left > 0
+    ? res.status(400).json({ error: 'Invalid code. Please try again.' })
+    : res.status(400).json({ error: `Too many wrong codes. ${spent}`, code: 'CODE_SPENT' });
+}
+
 // Get MFA status for current user
 app.get('/api/auth/mfa/status', authenticateToken, (req, res) => {
   try {
@@ -7756,7 +7814,7 @@ app.post('/api/auth/mfa/totp/disable', authenticateToken, mfaLimiter, async (req
     }
 
     // Verify TOTP code
-    const secret = db.getTotpSecret(req.user.userId);
+    const secret = db.getMfaSettings(req.user.userId)?.totpEnabled ? db.getTotpSecret(req.user.userId) : null;
     if (!secret) {
       return res.status(400).json({ error: 'TOTP is not enabled' });
     }
@@ -7850,9 +7908,8 @@ app.post('/api/auth/mfa/email/verify-setup', authenticateToken, mfaLimiter, (req
     }
 
     // Verify code (stored as hash)
-    const codeHash = crypto.createHash('sha256').update(code).digest('hex');
-    if (challenge.codeHash !== codeHash) {
-      return res.status(400).json({ error: 'Invalid code' });
+    if (challenge.codeHash !== mfaCodeHash(String(code))) {
+      return refuseMfaCode(res, challenge, 'Please ask for a new one.');
     }
 
     // Enable email MFA
@@ -7957,9 +8014,8 @@ app.post('/api/auth/mfa/email/disable', authenticateToken, mfaLimiter, async (re
     }
 
     // Verify code
-    const codeHash = crypto.createHash('sha256').update(code).digest('hex');
-    if (codeHash !== challenge.codeHash) {
-      return res.status(400).json({ error: 'Invalid verification code' });
+    if (challenge.codeHash !== mfaCodeHash(String(code))) {
+      return refuseMfaCode(res, challenge, 'Please ask for a new one.');
     }
 
     // Delete the challenge
@@ -8013,36 +8069,77 @@ app.post('/api/auth/mfa/recovery/confirm', authenticateToken, (req, res) => {
   res.json({ confirmed: true });
 });
 
-// Regenerate recovery codes (requires password + one MFA method)
-app.post('/api/auth/mfa/recovery/regenerate', authenticateToken, mfaLimiter, async (req, res) => {
-  try {
-    const { password, mfaCode, mfaMethod } = req.body;
-    if (!password) {
-      return res.status(400).json({ error: 'Password is required' });
-    }
+/** The password for a two-factor setting, counted like a wrong one at sign-in. Null if right. */
+async function mfaPasswordRefusal(user, password) {
+  if (!password || typeof password !== 'string') return [400, { error: 'Password is required' }];
+  const lockout = checkAccountLockout(user.handle);
+  if (lockout.locked) return [429, { error: `Account temporarily locked. Try again in ${lockout.remainingMin} minutes.` }];
+  if (await bcrypt.compare(password, user.passwordHash)) return null;
+  recordFailedAttempt(user.handle);
+  // Not 401: the app takes that for a stale session, refreshes it and sends
+  // the request again, which would count one mistake twice.
+  return [403, { error: 'Invalid password', code: 'WRONG_PASSWORD' }];
+}
 
+// New recovery codes for someone who uses emailed codes (v2.185.4): the first
+// step, which sends one. Until now only an authenticator's code was taken, so
+// anyone with emailed codes alone could never replace their recovery codes.
+app.post('/api/auth/mfa/recovery/email-code', authenticateToken, mfaLimiter, async (req, res) => {
+  try {
     const user = db.findUserById(req.user.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
+    const refusal = await mfaPasswordRefusal(user, req.body?.password);
+    if (refusal) return res.status(refusal[0]).json(refusal[1]);
 
-    // Verify password
-    const validPassword = await bcrypt.compare(password, user.passwordHash);
-    if (!validPassword) {
-      return res.status(401).json({ error: 'Invalid password' });
+    if (!db.getMfaSettings(user.id)?.emailMfaEnabled || !user.email) {
+      return res.status(400).json({ error: 'Email MFA is not enabled', code: 'METHOD_OFF' });
     }
+    const emailService = getEmailService();
+    if (!emailService.configured) {
+      return res.status(400).json({ error: 'Email service is not configured. Contact administrator.' });
+    }
+    const code = newEmailedMfaCode();
+    const challenge = db.createMfaChallenge(user.id, 'recovery_regenerate', mfaCodeHash(code));
+    await emailService.sendMFACode(user.email, code, 'To make new recovery codes, enter this verification code');
+    res.json({ success: true, message: 'Verification code sent to your email', challengeId: challenge.id });
+  } catch (err) {
+    console.error('Recovery code email error:', err);
+    res.status(500).json({ error: 'Failed to send verification code' });
+  }
+});
+
+// Regenerate recovery codes (requires password + one MFA method that is on:
+// `totp` with its code, or `email` with the code and challenge from above)
+app.post('/api/auth/mfa/recovery/regenerate', authenticateToken, mfaLimiter, async (req, res) => {
+  try {
+    const { password, mfaCode, mfaMethod, challengeId } = req.body;
+    const user = db.findUserById(req.user.userId);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    const refusal = await mfaPasswordRefusal(user, password);
+    if (refusal) return res.status(refusal[0]).json(refusal[1]);
 
     // Verify MFA if enabled
-    const hasMfa = db.hasMfaEnabled(req.user.userId);
-    if (hasMfa) {
-      if (!mfaCode || !mfaMethod) {
+    const settings = db.getMfaSettings(req.user.userId);
+    if (settings?.totpEnabled || settings?.emailMfaEnabled) {
+      if (typeof mfaCode !== 'string' || !mfaCode || !mfaMethod) {
         return res.status(400).json({ error: 'MFA verification required' });
       }
 
-      if (mfaMethod === 'totp') {
+      if (mfaMethod === 'totp' && settings.totpEnabled) {
         const secret = db.getTotpSecret(req.user.userId);
         const isValid = authenticator.verify({ token: mfaCode, secret });
         if (!isValid) {
           return res.status(400).json({ error: 'Invalid TOTP code' });
         }
+      } else if (mfaMethod === 'email' && settings.emailMfaEnabled) {
+        const challenge = typeof challengeId === 'string' && challengeId ? db.getMfaChallenge(challengeId) : null;
+        if (!challenge || challenge.userId !== user.id || challenge.challengeType !== 'recovery_regenerate') {
+          return res.status(400).json({ error: 'That code has expired. Please ask for a new one.', code: 'CODE_SPENT' });
+        }
+        if (challenge.codeHash !== mfaCodeHash(mfaCode)) {
+          return refuseMfaCode(res, challenge, 'Please ask for a new one.');
+        }
+        db.deleteMfaChallenge(challenge.id); // one use
       } else {
         return res.status(400).json({ error: 'Invalid MFA method for this operation' });
       }
@@ -8089,13 +8186,22 @@ app.post('/api/auth/mfa/send-email-code', mfaLimiter, async (req, res) => {
 
     // Get the challenge to find user
     const challenge = db.getMfaChallenge(challengeId);
-    if (!challenge) {
+    if (!challenge || !SIGN_IN_CHALLENGES.includes(challenge.challengeType)) {
       return res.status(400).json({ error: 'Invalid challenge' });
     }
 
     const user = db.findUserById(challenge.userId);
     if (!user || !user.email) {
       return res.status(400).json({ error: 'Cannot send email code' });
+    }
+    // Only to an account that chose emailed codes: they must not stand in for
+    // an authenticator nobody said they could replace (v2.185.4).
+    if (!db.getMfaSettings(user.id)?.emailMfaEnabled) {
+      return res.status(400).json({ error: 'Emailed codes are not on for this account', code: 'METHOD_OFF' });
+    }
+    const lockout = checkAccountLockout(user.handle);
+    if (lockout.locked) {
+      return res.status(429).json({ error: `Account temporarily locked. Try again in ${lockout.remainingMin} minutes.` });
     }
 
     // Generate and send code
@@ -8107,9 +8213,9 @@ app.post('/api/auth/mfa/send-email-code', mfaLimiter, async (req, res) => {
     }
 
     // Update challenge with new code (store hashed) and preserve session duration
-    const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+    // and the wrong codes already counted: a new code is not five more tries.
     const sessionDuration = challenge.sessionDuration || '24h';
-    const newChallenge = db.createMfaChallenge(challenge.userId, 'email', codeHash, 5, sessionDuration);
+    const newChallenge = db.createMfaChallenge(challenge.userId, 'email', mfaCodeHash(code), 5, sessionDuration, challenge.attempts);
 
     await emailService.sendMFACode(user.email, code);
 
@@ -8136,10 +8242,14 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
     if (typeof challengeId !== 'string') {
       return res.status(400).json({ error: 'Invalid challenge ID format' });
     }
+    if (typeof code !== 'string') {
+      return res.status(400).json({ error: 'Invalid code' });
+    }
 
-    // Get the challenge
+    // Get the challenge: one made by signing in (v2.185.4). One made to change
+    // a setting would otherwise have signed someone in without the password.
     const challenge = db.getMfaChallenge(challengeId);
-    if (!challenge) {
+    if (!challenge || !SIGN_IN_CHALLENGES.includes(challenge.challengeType)) {
       return res.status(400).json({ error: 'Invalid or expired challenge' });
     }
 
@@ -8154,6 +8264,20 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
       return res.status(400).json({ error: 'User not found' });
     }
 
+    // Wrong codes count towards the same lock as wrong passwords (v2.185.4).
+    // Each challenge allows five tries, but the password makes another one.
+    const lockout = checkAccountLockout(user.handle);
+    if (lockout.locked) {
+      return res.status(429).json({ error: `Account temporarily locked. Try again in ${lockout.remainingMin} minutes.` });
+    }
+
+    // Only a method that is on, as it is now: an authenticator whose setup was
+    // never finished has a secret too.
+    const settings = db.getMfaSettings(user.id);
+    if ((method === 'totp' && !settings?.totpEnabled) || (method === 'email' && !settings?.emailMfaEnabled)) {
+      return res.status(400).json({ error: 'That method is not on for this account', code: 'METHOD_OFF' });
+    }
+
     let verified = false;
 
     if (method === 'totp') {
@@ -8162,11 +8286,8 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
         verified = authenticator.verify({ token: code, secret });
       }
     } else if (method === 'email') {
-      // For email, we need to check the codeHash on the challenge
-      const codeHash = crypto.createHash('sha256').update(code).digest('hex');
-      if (challenge.codeHash === codeHash) {
-        verified = true;
-      }
+      // The code sent for this challenge; one no code was sent for has none.
+      verified = challenge.challengeType === 'email' && !!challenge.codeHash && challenge.codeHash === mfaCodeHash(code);
     } else if (method === 'recovery') {
       // Verify recovery code (stored as array of hashed codes)
       const hashedCodes = db.getRecoveryCodes(challenge.userId);
@@ -8195,7 +8316,9 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
     }
 
     if (!verified) {
-      return res.status(400).json({ error: 'Invalid code' });
+      const locked = recordFailedAttempt(user.handle)?.locked;
+      if (db.logActivity) db.logActivity(user.id, 'login_failed', 'user', user.id, { ...getRequestMeta(req), reason: 'invalid_mfa_code' });
+      return refuseMfaCode(res, challenge, locked ? 'You can sign in again in 15 minutes.' : 'Please sign in again.');
     }
 
     // Mark challenge as verified
@@ -16147,7 +16270,7 @@ app.get('/api/waves/:id/tokens', authenticateToken, (req, res) => {
   try {
     const wave = db.getWave(req.params.id);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
-    if (wave.createdBy !== req.user.userId) return res.status(403).json({ error: 'Only the wave creator can manage tokens' });
+    if (!isWaveOwner(wave, req.user.userId)) return res.status(403).json({ error: 'Only the wave creator can manage tokens' });
 
     const tokens = db.getWaveTokens(wave.id);
     res.json({ tokens });
@@ -16164,7 +16287,7 @@ app.post('/api/waves/:id/tokens', authenticateToken, (req, res) => {
   try {
     const wave = db.getWave(req.params.id);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
-    if (wave.createdBy !== req.user.userId) return res.status(403).json({ error: 'Only the wave creator can manage tokens' });
+    if (!isWaveOwner(wave, req.user.userId)) return res.status(403).json({ error: 'Only the wave creator can manage tokens' });
 
     const name = sanitizeInput(req.body.name || '').trim();
     if (!name) return res.status(400).json({ error: 'Token name is required' });
@@ -16197,7 +16320,7 @@ app.delete('/api/waves/:id/tokens/:tokenId', authenticateToken, (req, res) => {
   try {
     const wave = db.getWave(req.params.id);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
-    if (wave.createdBy !== req.user.userId) return res.status(403).json({ error: 'Only the wave creator can manage tokens' });
+    if (!isWaveOwner(wave, req.user.userId)) return res.status(403).json({ error: 'Only the wave creator can manage tokens' });
 
     db.deleteWaveToken(req.params.tokenId, wave.id);
     db.logActivity(req.user.userId, 'wave_token_revoked', 'wave', wave.id, { tokenId: req.params.tokenId });
@@ -16719,7 +16842,7 @@ app.get('/api/waves/:id/incoming-webhooks', authenticateToken, (req, res) => {
   try {
     const wave = db.getWave(req.params.id);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
-    if (wave.createdBy !== req.user.userId) return res.status(403).json({ error: 'Only the wave creator can manage incoming webhooks' });
+    if (!isWaveOwner(wave, req.user.userId)) return res.status(403).json({ error: 'Only the wave creator can manage incoming webhooks' });
     const hooks = db.listIncomingWebhooksForWave(wave.id);
     res.json({ webhooks: hooks });
   } catch (err) {
@@ -16735,7 +16858,7 @@ app.post('/api/waves/:id/incoming-webhooks', authenticateToken, (req, res) => {
   try {
     const wave = db.getWave(req.params.id);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
-    if (wave.createdBy !== req.user.userId) return res.status(403).json({ error: 'Only the wave creator can manage incoming webhooks' });
+    if (!isWaveOwner(wave, req.user.userId)) return res.status(403).json({ error: 'Only the wave creator can manage incoming webhooks' });
 
     const name = sanitizeInput(String(req.body.name || '')).trim();
     if (!name) return res.status(400).json({ error: 'Webhook name is required' });
@@ -24682,7 +24805,7 @@ app.get('/api/waves/:id', authenticateToken, (req, res) => {
       parent_wave: parentWave,
       group_name: group?.name,
       group: groupInfo(wave),
-      can_edit: wave.createdBy === req.user.userId,
+      can_edit: isWaveOwner(wave, req.user.userId),
       total_pings: totalPings,
       total_droplets: totalPings, // Legacy
       total_messages: totalPings, // Legacy
@@ -24781,7 +24904,7 @@ app.get('/api/waves/:id', authenticateToken, (req, res) => {
     hasMoreMessages: hasOlderMessages,
     group_name: group?.name,
     group: groupInfo(wave),
-    can_edit: wave.createdBy === req.user.userId,
+    can_edit: isWaveOwner(wave, req.user.userId),
     // v2.140.0 — whether to offer Remove on other people's pings.
     can_remove_pings: canRemovePingsIn(wave, req.user.userId),
     // v2.143.0 — someone who left still holds the key until it is renewed.
@@ -26730,12 +26853,27 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
     return res.status(403).json({ error: 'Only a server admin can broadcast a wave to allied servers', code: 'BROADCAST_ADMIN_ONLY' });
   }
 
+  // v2.185.4 [SECURITY]: who can see a wave is its owner's choice. An appointed
+  // admin could hand a private wave to a crew of their own, which shuts out
+  // everyone else in it. Server staff may still open or close a wave they can
+  // read themselves (opening one to everyone is only theirs to do), but not
+  // one they aren't in, and never give it to a crew. The app sends the current
+  // audience with every save, so only a change counts.
+  const sameAudience = (a, b) => ({ 'cross-server': 'crossServer', crew: 'group' }[a] || a) === ({ 'cross-server': 'crossServer', crew: 'group' }[b] || b);
+  const audienceChanges = !!privacy && (!sameAudience(privacy, wave.privacy)
+    || (sameAudience(privacy, 'group') && sanitizeInput(req.body.groupId || '') !== (wave.groupId || '')));
+  const mayChooseAudience = isWaveOwner(wave, req.user.userId)
+    || (canOpenToServer(req.user.userId) && canAccessWaveFromCache(waveId, req.user.userId) && !sameAudience(privacy, 'group'));
+  if (audienceChanges && !mayChooseAudience) {
+    return res.status(403).json({ error: `Only the ${T_WAVE()}'s owner can change who can see it`, code: 'OWNER_ONLY' });
+  }
+
   // v2.140.0: a wave already open to everyone may stay so; opening one is staff's.
   if (privacy === 'public' && !inCommunityChannel && wave.privacy !== 'public' && !canOpenToServer(req.user.userId)) {
     return res.status(403).json(SERVER_PUBLIC_REFUSAL);
   }
 
-  if (privacy && !inCommunityChannel && ['private', 'group', 'crossServer', 'public'].includes(privacy)) {
+  if (audienceChanges && !inCommunityChannel && ['private', 'group', 'crossServer', 'public'].includes(privacy)) {
     let groupId = null;
     if (privacy === 'group') {
       groupId = sanitizeInput(req.body.groupId);
@@ -26909,7 +27047,7 @@ app.post('/api/waves/:id/rebroadcast', authenticateToken, guardAsyncRoute('rebro
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
 
   const actor = db.findUserById(req.user.userId);
-  if (wave.createdBy !== req.user.userId && !hasRole(actor, ROLES.ADMIN)) {
+  if (!isWaveOwner(wave, req.user.userId) && !hasRole(actor, ROLES.ADMIN)) {
     return res.status(403).json({ error: 'Only the wave creator or an admin can re-broadcast' });
   }
 
@@ -26987,8 +27125,7 @@ app.delete('/api/waves/:id/mute', authenticateToken, (req, res) => {
 app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRoute('DELETE /api/waves/:id/travellers/:address', async (req, res) => {
   const wave = db.getWave(sanitizeInput(req.params.id));
   if (!wave || !canAccessWaveFromCache(wave.id, req.user.userId)) return res.status(404).json({ error: 'Wave not found' });
-  const may = wave.createdBy === req.user.userId
-    || waveRoles.getStoredRole(wave.id, req.user.userId) === waveRoles.WAVE_ROLES.ADMIN
+  const may = waveRoles.atLeast(appointedWaveRole(wave, req.user.userId), 'admin')
     || (isGroupWave(wave) && db.isGroupAdmin(wave.groupId, req.user.userId));
   if (!may) return res.status(403).json({ error: `Only the ${T_WAVE()}'s owner or admins can remove people` });
   if (wave.federationState !== 'origin') return res.status(400).json({ error: `This ${T_WAVE()} is not sent from this server`, code: 'NOT_ORIGIN' });
@@ -27061,7 +27198,7 @@ app.post('/api/waves/:id/invite-federated', authenticateToken, guardAsyncRoute('
   const waveId = sanitizeInput(req.params.id);
   const wave = db.getWave(waveId);
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
-  if (wave.createdBy !== req.user.userId) {
+  if (!isWaveOwner(wave, req.user.userId)) {
     return res.status(403).json({ error: 'Only wave creator can invite federated participants' });
   }
 
@@ -27296,7 +27433,7 @@ app.delete('/api/waves/:id', authenticateToken, (req, res) => {
   const wave = db.getWave(waveId);
 
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
-  if (wave.createdBy !== req.user.userId) {
+  if (!isWaveOwner(wave, req.user.userId)) {
     return res.status(403).json({ error: 'Only wave creator can delete' });
   }
 
@@ -27920,7 +28057,9 @@ function waveStaffSummary(wave) {
   const stored = waveRoles.getWaveRoles(wave.id);
   const describe = (userId, role, source) => {
     const u = db.findUserById(userId);
-    return u ? { userId, handle: u.handle, name: u.displayName || u.handle, role, source } : null;
+    // Without access their role gives them nothing (v2.185.4); the list says so.
+    const inactive = !canAccessWaveFromCache(wave.id, userId);
+    return u ? { userId, handle: u.handle, name: u.displayName || u.handle, role, source, ...(inactive ? { inactive } : {}) } : null;
   };
 
   const staff = [];
@@ -27983,7 +28122,7 @@ app.put('/api/waves/:id/roles/:userId', authenticateToken, (req, res) => {
   }
 
   const actorIsOwnerOrInstanceAdmin =
-    wave.createdBy === req.user.userId || hasRole(db.findUserById(req.user.userId), ROLES.ADMIN);
+    isWaveOwner(wave, req.user.userId) || hasRole(db.findUserById(req.user.userId), ROLES.ADMIN);
   if (role === waveRoles.WAVE_ROLES.ADMIN && !actorIsOwnerOrInstanceAdmin) {
     return res.status(403).json({ error: 'Only the wave owner can appoint a wave admin' });
   }
@@ -28037,7 +28176,7 @@ app.delete('/api/waves/:id/roles/:userId', authenticateToken, (req, res) => {
     return res.status(404).json({ error: 'That user has no role on this wave' });
   }
   const actorIsOwnerOrInstanceAdmin =
-    wave.createdBy === req.user.userId || hasRole(db.findUserById(req.user.userId), ROLES.ADMIN);
+    isWaveOwner(wave, req.user.userId) || hasRole(db.findUserById(req.user.userId), ROLES.ADMIN);
   if (existing === waveRoles.WAVE_ROLES.ADMIN && !actorIsOwnerOrInstanceAdmin) {
     return res.status(403).json({ error: 'Only the wave owner can remove a wave admin' });
   }
@@ -28620,8 +28759,7 @@ app.delete('/api/wave-invitations/:id', authenticateToken, (req, res) => {
     const rWave = remote && db.getWave(remote.wave_id);
     const may = remote && rWave && (
       remote.invited_by === req.user.userId ||
-      rWave.createdBy === req.user.userId ||
-      waveRoles.getStoredRole(rWave.id, req.user.userId) === waveRoles.WAVE_ROLES.ADMIN);
+      waveRoles.atLeast(appointedWaveRole(rWave, req.user.userId), 'admin'));
     if (!may) return res.status(404).json({ error: 'Invitation not found' });
     // Withdrawn here and the notice to their server commit together (CORTEX-FED-002).
     commitWithOutbox(() => {
@@ -28635,8 +28773,7 @@ app.delete('/api/wave-invitations/:id', authenticateToken, (req, res) => {
   const wave = invitation && db.getWave(invitation.wave_id);
   const allowed = invitation && wave && (
     invitation.invited_by === req.user.userId ||
-    wave.createdBy === req.user.userId ||
-    waveRoles.getStoredRole(wave.id, req.user.userId) === waveRoles.WAVE_ROLES.ADMIN);
+    waveRoles.atLeast(appointedWaveRole(wave, req.user.userId), 'admin'));
   if (!allowed) return res.status(404).json({ error: 'Invitation not found' });
   db.deleteWaveInvitation(invitation.id);
   broadcastToWave(wave.id, { type: 'wave_invitations_changed', waveId: wave.id });
@@ -28861,7 +28998,7 @@ app.post('/api/waves/:id/participants', authenticateToken, inviteLimiter, async 
     }
   } else {
     // Only wave creator can add participants to private waves
-    if (wave.privacy === 'private' && wave.createdBy !== req.user.userId) {
+    if (wave.privacy === 'private' && !isWaveOwner(wave, req.user.userId)) {
       return res.status(403).json({ error: 'Only wave creator can add participants to private waves' });
     }
 
@@ -28976,7 +29113,7 @@ app.delete('/api/waves/:id/participants/:userId', authenticateToken, guardAsyncR
   // Check permissions:
   // - Wave creator can remove anyone (except themselves)
   // - Users can remove themselves (leave wave)
-  const isCreator = wave.createdBy === req.user.userId;
+  const isCreator = isWaveOwner(wave, req.user.userId);
   const isSelf = userId === req.user.userId;
   // v2.132.0: a group's admins may remove people from its waves too.
   const isGroupAdmin = isGroupWave(wave) && db.isGroupAdmin(wave.groupId, req.user.userId);
@@ -29997,7 +30134,7 @@ app.post('/api/waves/:id/encrypt', authenticateToken, guardAsyncRoute('POST /api
     }
 
     // Only wave creator can enable encryption
-    if (wave.createdBy !== req.user.userId) {
+    if (!isWaveOwner(wave, req.user.userId)) {
       return res.status(403).json({ error: 'Only wave creator can enable encryption' });
     }
 
@@ -30121,7 +30258,7 @@ app.get('/api/waves/:id/encryption-status', authenticateToken, (req, res) => {
       allParticipantsReady: allHaveE2EE,
       readyCount,
       totalParticipants: participants.length,
-      canEnableEncryption: wave.createdBy === req.user.userId && allHaveE2EE
+      canEnableEncryption: isWaveOwner(wave, req.user.userId) && allHaveE2EE
     });
   } catch (err) {
     console.error('Wave encryption status error:', err);
@@ -30141,7 +30278,7 @@ app.get('/api/waves/:id/unencrypted-pings', authenticateToken, (req, res) => {
     }
 
     // Only wave creator can migrate encryption
-    if (wave.createdBy !== req.user.userId) {
+    if (!isWaveOwner(wave, req.user.userId)) {
       return res.status(403).json({ error: 'Only wave creator can migrate encryption' });
     }
 
@@ -30177,7 +30314,7 @@ app.post('/api/waves/:id/encrypt-pings', authenticateToken, (req, res) => {
     }
 
     // Only wave creator can migrate encryption
-    if (wave.createdBy !== req.user.userId) {
+    if (!isWaveOwner(wave, req.user.userId)) {
       return res.status(403).json({ error: 'Only wave creator can migrate encryption' });
     }
 
@@ -31103,6 +31240,9 @@ app.put('/api/pings/:id', authenticateToken, (req, res) => {
   const ping = db.getMessage(pingId);
   if (!ping) return res.status(404).json({ error: 'Message not found' });
   if (ping.authorId !== req.user.userId) return res.status(403).json({ error: 'Not authorized' });
+  // v2.185.4: an edit reaches everyone in the wave, so it is for someone still
+  // in it. Deleting your own stays possible after you have left.
+  if (!canAccessWaveFromCache(ping.waveId, req.user.userId)) return res.status(403).json({ error: 'Not authorized' });
   // v2.122.0 — an expired ping is gone, even before the sweep has erased it.
   if (ping.expired) return res.status(404).json({ error: 'Message not found' });
 
@@ -31594,7 +31734,7 @@ app.put('/api/messages/:id', authenticateToken, deprecatedEndpoint, (req, res) =
   const messageId = sanitizeInput(req.params.id);
   const message = db.getMessage(messageId);
   if (!message) return res.status(404).json({ error: 'Message not found' });
-  if (message.authorId !== req.user.userId) return res.status(403).json({ error: 'Not authorized' });
+  if (message.authorId !== req.user.userId || !canAccessWaveFromCache(message.waveId, req.user.userId)) return res.status(403).json({ error: 'Not authorized' });
 
   const content = req.body.content;
   if (typeof content !== 'string') return res.status(400).json({ error: 'Content must be a string' });
@@ -32286,6 +32426,7 @@ app.delete('/api/communities/:id/members/:userId', authenticateToken, (req, res)
       actorId: req.user.userId, action: 'member.remove', targetType: 'user', targetId: req.params.userId,
     });
   });
+  endCommunityWaveAppointments(req.params.id, req.params.userId);
   res.json({ success: true });
 });
 
@@ -32459,6 +32600,7 @@ app.post('/api/communities/:id/leave', authenticateToken, (req, res) => {
       error: 'Transfer ownership or appoint another owner before leaving',
     });
   }
+  endCommunityWaveAppointments(req.params.id, req.user.userId);
   res.json({ success: true });
 });
 
@@ -32488,6 +32630,7 @@ app.post('/api/communities/:id/bans', authenticateToken, apiLimiter, (req, res) 
       actorId: req.user.userId, action: 'member.ban', targetType: 'user', targetId,
     });
   });
+  endCommunityWaveAppointments(req.params.id, targetId);
   res.status(201).json({ success: true });
 });
 

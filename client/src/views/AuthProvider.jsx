@@ -436,7 +436,7 @@ function AuthProvider({ children }) {
       body: JSON.stringify({ challengeId, method, code, supportsRefresh: true, sessionOnly: pendingSessionOnlyRef.current }),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'MFA verification failed');
+    if (!res.ok) throw Object.assign(new Error(data.error || 'MFA verification failed'), { code: data.code });
     const sessionOnly = pendingSessionOnlyRef.current;
     pendingSessionOnlyRef.current = false;
     const duration = sessionOnly ? 'session' : (storage.getSessionDuration() || '7d');

@@ -5,6 +5,39 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.4] - 2026-12-26
+
+Two more high findings of the independent audit of 2026-12-24, and a way to replace recovery codes for people who use emailed codes.
+
+### Security
+- **The second step of signing in checks what it is given (007, high).** It took a code without asking what the code was for or whether the method was in use, so an account could be signed in to with its password and a weaker second factor than its owner chose.
+  - **Only a challenge made by signing in counts.** One made to turn emailed codes on or off was accepted too.
+  - **Only a method that is on.** An emailed code could be asked for, and used, on an account with only an authenticator; so could an authenticator whose setup was never finished. Both are refused (`METHOD_OFF`), and nothing is emailed.
+  - **Five wrong codes** end the challenge (`CODE_SPENT`), and a new emailed code carries the count over. Before, only a limit per address applied.
+  - **Wrong codes count towards the account lock,** as wrong passwords do: five in all, then 15 minutes. A right password doesn't start the count again; signing in does.
+  - Someone who asked for an emailed code can still use their authenticator or a recovery code instead.
+  - Turning off an authenticator, and new recovery codes, now ask whether the method is on, not only whether a secret is stored.
+- **Powers in a wave are for people who can read it (010, high).** Who made a wave, and an appointment as its admin or moderator, were checked on their own. Someone removed from a wave, or banned from the Community it's in, could still change its settings, delete it, remove other people's pings, appoint staff and make tokens for it.
+  - `getWaveRole()` now gives nothing to someone who can't read the wave, and every "only its creator" check goes through `isWaveOwner()`, which asks the same.
+  - **An appointment ends** when someone leaves or is removed from the wave, its crew or its Community. Being let back in doesn't bring it back. An older one left over gives nothing, and the staff list marks it.
+  - **Who can see a wave is its owner's choice** (`403 OWNER_ONLY`). An appointed admin could hand a private wave to a crew of their own, which shut everyone else out. Server moderators and admins can still open or close a wave they can read themselves, but not one they aren't in, and never give it to a crew.
+  - **Editing your own ping needs you to be in the wave still.** Deleting your own doesn't: taking back what you said stays yours.
+  - Read-only checks of dev, QA, farhold and PMP found no wave whose creator can't read it, so nobody loses anything today.
+
+### Added
+- **New recovery codes with an emailed code.** Settings → Security asked everyone for an authenticator's code, so people with only emailed codes always got an error. They now enter their password, get a code by email, and enter it. The old recovery codes keep working until the new ones are confirmed, as before.
+  - Wrong passwords there count towards the account lock. The answer is `403 WRONG_PASSWORD`, not 401: the app takes a 401 for a stale session and sends the request again, which would count one mistake twice.
+
+### Fixed
+- **"Recovery codes: available" when there are none left.** An emptied list, as after an admin removes two-factor, counted as having some, and signing in offered the method.
+
+### Tested
+- `tests/security-2-185-4.test.cjs` runs each against a real server, and again with the fix taken out, where the same checks come out the other way.
+
+### Upgrading
+- **This release migrates:** `mfa_challenges` gets an `attempts` column. **Back up the database first.** Nothing stored changes, and going back to v2.185.3 works.
+- No dependency changes.
+
 ## [2.185.3] - 2026-12-24
 
 An independent audit of v2.185.1 reported on 2026-12-24. This release fixes its four critical findings and three of the high ones. **Update as soon as you can.** The rest follow in later releases.
