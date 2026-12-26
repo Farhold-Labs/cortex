@@ -274,6 +274,8 @@ const LoginScreen = ({ onAbout }) => {
     try {
       await completeMfaLogin(mfaChallenge, mfaMethod, mfaCode);
     } catch (err) {
+      // Too many wrong codes: only the password starts another try (v2.185.4).
+      if (err.code === 'CODE_SPENT') handleMfaCancel();
       setError(err.message);
     } finally {
       setMfaLoading(false);
