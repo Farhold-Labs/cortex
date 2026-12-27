@@ -539,6 +539,15 @@ class EmailService {
 
   // ============ Notification emails ============
 
+  /** Something happened in a wave this person has hidden: no more than that (v2.185.7). */
+  async sendQuietEmail(email, { appUrl }) {
+    const html = this._baseLayout(`
+      ${this._heading('New activity')}
+      <p style="margin:0;">There is new activity for you on Cortex.</p>
+      ${this._button(appUrl, 'Open Cortex')}`);
+    return this.sendEmail({ to: email, subject: 'New activity on Cortex', html });
+  }
+
   async sendMentionEmail(email, { mentionerName, waveName, preview, waveUrl, isEncrypted }) {
     const who = this.escapeHtml(mentionerName);
     const where = this.escapeHtml(waveName);

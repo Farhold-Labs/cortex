@@ -546,7 +546,7 @@ const CommunitySettingsPanel = ({ community, capabilities, myRoles = [], fetchAP
     const has = (r) => m.roles.some(x => x.id === r.id);
     return {
       levels: levelChoices(m),
-      give: m.userId === myId ? [] : customRoles.filter(r => !has(r) && grantable(r)),
+      give: customRoles.filter(r => !has(r) && grantable(r) && outranks),
       take: customRoles.filter(r => has(r) && can('member.roles') && outranks),
       remove: can('member.remove') && outranks,
       ban: can('member.ban') && outranks,

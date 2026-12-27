@@ -865,17 +865,80 @@ function waveAllowsReactions(wave) {
 // ============ Security: Rate Limiting ============
 // Configurable via .env - set higher values for development/testing
 const RATE_LIMIT_LOGIN_MAX = parseInt(process.env.RATE_LIMIT_LOGIN_MAX) || 30;
+// Everyone behind one address together: a household, or a venue's wifi.
+const RATE_LIMIT_LOGIN_IP_MAX = parseInt(process.env.RATE_LIMIT_LOGIN_IP_MAX) || RATE_LIMIT_LOGIN_MAX * 10;
 const RATE_LIMIT_REGISTER_MAX = parseInt(process.env.RATE_LIMIT_REGISTER_MAX) || 15;
 const RATE_LIMIT_API_MAX = parseInt(process.env.RATE_LIMIT_API_MAX) || 300;
 const RATE_LIMIT_GIF_MAX = parseInt(process.env.RATE_LIMIT_GIF_MAX) || 30;
 
-const loginLimiter = rateLimit({
+// Signing in, per address and name, with a ceiling per address: a name is the
+// sender's to choose, so a count that goes by it alone starts again with every
+// new one (v2.185.7 [SECURITY]). For signing in only. Nowhere else does the
+// name in the request say whose password is being tried.
+const loginLimiter = [
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: RATE_LIMIT_LOGIN_IP_MAX,
+    message: { error: 'Too many login attempts. Please try again in 15 minutes.' },
+    standardHeaders: true,
+    legacyHeaders: false,
+  }),
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: RATE_LIMIT_LOGIN_MAX,
+    message: { error: 'Too many login attempts. Please try again in 15 minutes.' },
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => req.ip + ':' + (String(req.body?.handle || req.body?.username || '').trim().toLowerCase() || 'unknown'),
+  }),
+];
+
+/**
+ * Whose request this is, for a limit: the account the token names, never
+ * anything else in the request. Routes put authenticateToken first, except
+ * /api/auth/reauth, whose token may have expired; there the signature is
+ * checked here. Without a token of ours it is the address.
+ */
+function limitedAccount(req) {
+  if (req.user?.userId) return `user:${req.user.userId}`;
+  try {
+    const token = String(req.headers.authorization || '').split(' ')[1];
+    const { userId } = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'], ignoreExpiration: true });
+    if (userId) return `user:${userId}`;
+  } catch { /* not one of ours */ }
+  return `ip:${req.ip}`;
+}
+
+const accountLimit = (options) => rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: RATE_LIMIT_LOGIN_MAX,
-  message: { error: 'Too many login attempts. Please try again in 15 minutes.' },
+  message: { error: 'Too many attempts. Please try again in 15 minutes.' },
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req) => req.ip + ':' + (req.body?.handle || req.body?.username || 'unknown'),
+  keyGenerator: limitedAccount,
+  ...options,
+});
+
+// Someone holding a stolen login must not be able to guess the account's
+// password with it (CORTEX-SEC-015 R9, for changing the password; every route
+// that asks a signed-in person for it since v2.185.7). One count for all of
+// them, per account, wherever the requests come from. Only failures count;
+// being limited signs no one out and never touches signing in or an emailed
+// reset.
+const passwordGuessLimiter = accountLimit({ max: 10, skipSuccessfulRequests: true });
+
+// The same routes, right or wrong: comparing a password is slow on purpose.
+const passwordCheckLimiter = [accountLimit({ max: RATE_LIMIT_LOGIN_MAX }), passwordGuessLimiter];
+
+const renewLimiter = accountLimit({ max: RATE_LIMIT_LOGIN_MAX });
+const communityJoinLimiter = accountLimit({ max: RATE_LIMIT_LOGIN_MAX });
+
+// Asking about a suspended account, signed out: the address is all there is.
+const appealLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: RATE_LIMIT_LOGIN_MAX,
+  message: { error: 'Too many attempts. Please try again in 15 minutes.' },
+  standardHeaders: true,
+  legacyHeaders: false,
 });
 
 // Rotation is called far more often than login (roughly once per access-token
@@ -6472,7 +6535,7 @@ app.get('/api/auth/session-check', authenticateToken, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/auth/step-up', loginLimiter, authenticateToken, async (req, res) => {
+app.post('/api/auth/step-up', authenticateToken, passwordCheckLimiter, async (req, res) => {
   const password = req.body?.password;
   if (!password) return res.status(400).json({ error: 'Password is required' });
 
@@ -7001,7 +7064,7 @@ app.get('/api/auth/session-policy', (req, res) => {
 });
 
 // Session refresh — extend session before token expires (v2.29.0)
-app.post('/api/auth/refresh', loginLimiter, authenticateToken, async (req, res) => {
+app.post('/api/auth/refresh', authenticateToken, passwordCheckLimiter, async (req, res) => {
   try {
     const { password } = req.body;
     const sessionDuration = getSessionDuration(req.body.sessionDuration);
@@ -7069,7 +7132,7 @@ app.post('/api/auth/refresh', loginLimiter, authenticateToken, async (req, res) 
 
 // Silent session renewal — no password, active users only (v2.45.3)
 // Preserves original token duration so a 7d session stays 7d on renewal.
-app.post('/api/auth/renew', loginLimiter, authenticateToken, async (req, res) => {
+app.post('/api/auth/renew', authenticateToken, renewLimiter, async (req, res) => {
   try {
     const decoded = jwt.decode(req.token);
     if (!decoded?.iat || !decoded?.exp) {
@@ -7184,7 +7247,7 @@ app.post('/api/auth/renew', loginLimiter, authenticateToken, async (req, res) =>
 // Grace-period re-authentication — accepts tokens expired within 1 hour (v2.45.3)
 const REAUTH_GRACE_MS = 60 * 60 * 1000;
 
-app.post('/api/auth/reauth', loginLimiter, async (req, res) => {
+app.post('/api/auth/reauth', passwordCheckLimiter, async (req, res) => {
   try {
     const authHeader = req.headers['authorization'];
     const expiredToken = authHeader && authHeader.split(' ')[1];
@@ -7436,7 +7499,7 @@ app.get('/api/account/export', authenticateToken, accountLimiter, (req, res) => 
 });
 
 // Delete account (requires password confirmation)
-app.post('/api/account/delete', authenticateToken, accountLimiter, async (req, res) => {
+app.post('/api/account/delete', authenticateToken, accountLimiter, passwordGuessLimiter, async (req, res) => {
   try {
     const { password } = req.body;
 
@@ -7824,7 +7887,7 @@ app.post('/api/auth/mfa/totp/verify', authenticateToken, mfaLimiter, (req, res) 
 });
 
 // Disable TOTP (requires password and current TOTP code)
-app.post('/api/auth/mfa/totp/disable', authenticateToken, mfaLimiter, async (req, res) => {
+app.post('/api/auth/mfa/totp/disable', authenticateToken, mfaLimiter, passwordGuessLimiter, async (req, res) => {
   try {
     const { password, code } = req.body;
     if (!password || !code) {
@@ -7971,7 +8034,7 @@ app.post('/api/auth/mfa/email/verify-setup', authenticateToken, mfaLimiter, (req
 });
 
 // Request email MFA disable - sends verification code (step 1)
-app.post('/api/auth/mfa/email/disable/request', authenticateToken, mfaLimiter, async (req, res) => {
+app.post('/api/auth/mfa/email/disable/request', authenticateToken, mfaLimiter, passwordGuessLimiter, async (req, res) => {
   try {
     const { password } = req.body;
     if (!password) {
@@ -9836,26 +9899,12 @@ app.get('/api/media/:filename', authenticateToken, async (req, res) => {
   }
 });
 
-// Wrong current passwords, per account (CORTEX-SEC-015 R9): someone holding a
-// stolen login must not be able to guess the password through this route at
-// the general API rate. Only failures count; being limited signs no one out
-// and never touches an emailed reset.
-const passwordChangeLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  skipSuccessfulRequests: true,
-  keyGenerator: (req) => 'pwchange:' + req.user.userId,
-  message: { error: 'Too many attempts. Please try again in 15 minutes.' },
-  standardHeaders: true,
-  legacyHeaders: false,
-});
-
 // Changing the password ends every other signed-in session (v2.75.0). With
 // sessions lasting months, this is the one lever a person has to evict someone
 // who already got in, so it has to evict them, always (CORTEX-SEC-015): the
 // new password and the end of the other logins are one transaction, and if
 // that can't be done nothing changes and the answer says so.
-app.post('/api/profile/password', authenticateToken, passwordChangeLimiter, async (req, res) => {
+app.post('/api/profile/password', authenticateToken, passwordGuessLimiter, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body || {};
     const userId = req.user.userId;
@@ -10329,7 +10378,7 @@ app.get('/api/notifications/pending', authenticateToken, (req, res) => {
   if (pending.length > 0) {
     db.markNotificationsPushSent(pending.map(n => n.id));
   }
-  res.json({ notifications: pending });
+  res.json({ notifications: pending.map(n => quietIfHidden(req.user.userId, n)) });
 });
 
 // Mark notification as read
@@ -17090,7 +17139,7 @@ app.get('/api/cross-port/request-info', (req, res) => {
 
 // POST /api/cross-port/approve — Home Server (A): authenticated user approves the request
 // Creates a short-lived auth code and returns the callback URL
-app.post('/api/cross-port/approve', loginLimiter, authenticateToken, async (req, res) => {
+app.post('/api/cross-port/approve', authenticateToken, passwordCheckLimiter, async (req, res) => {
   try {
     if (!FEDERATION_ENABLED) return res.status(400).json({ error: 'Federation is not enabled' });
 
@@ -19697,7 +19746,7 @@ app.post('/api/admin/users/:id/reset-encryption', authenticateToken, (req, res) 
 });
 
 // Submit moderation appeal (public, rate-limited)
-app.post('/api/auth/moderation-appeal', loginLimiter, async (req, res) => {
+app.post('/api/auth/moderation-appeal', appealLimiter, async (req, res) => {
   try {
     const { handle, appealText } = req.body;
 
@@ -19740,7 +19789,7 @@ app.post('/api/auth/moderation-appeal', loginLimiter, async (req, res) => {
 });
 
 // Check appeal status (public, rate-limited)
-app.get('/api/auth/moderation-appeal/status', loginLimiter, (req, res) => {
+app.get('/api/auth/moderation-appeal/status', appealLimiter, (req, res) => {
   try {
     const { handle } = req.query;
     if (!handle || !handle.trim()) {
@@ -31152,10 +31201,10 @@ app.post('/api/waves/:id/table/turn', authenticateToken, sheetLimiter, (req, res
     groupKey: `ttrpg-turn:${t.wave.id}:${userId}`,
   });
   if (notification) {
-    broadcastToUser(userId, { type: 'notification', notification });
+    broadcastToUser(userId, { type: 'notification', notification: quietIfHidden(userId, notification) });
     db.markNotificationPushSent(notification.id);
   }
-  sendPushNotification(userId, { type: 'ttrpg_turn', title, body, url: `/?wave=${t.wave.id}`, tag: `ttrpg-turn-${t.wave.id}` });
+  sendPushNotification(userId, { type: 'ttrpg_turn', waveId: t.wave.id, title, body, url: `/?wave=${t.wave.id}`, tag: `ttrpg-turn-${t.wave.id}` });
   res.json({ notified: true });
 });
 
@@ -31565,7 +31614,7 @@ app.post('/api/pings/:id/react', authenticateToken, (req, res) => {
       });
 
       // Broadcast in-app notification via WebSocket
-      broadcastToUser(result.authorId, { type: 'notification', notification });
+      broadcastToUser(result.authorId, { type: 'notification', notification: quietIfHidden(result.authorId, notification) });
     }
   }
 
@@ -32926,7 +32975,13 @@ app.put('/api/communities/:id/members/:userId/roles/:roleId', authenticateToken,
   if (!check.allowed) return res.status(403).json({ error: 'Forbidden', reason: check.reason });
 
   const membership = db.getCommunityMembership(req.params.id, req.params.userId);
-  if (!membership) return res.status(404).json({ error: 'Not a member' });
+  if (membership?.state !== 'active') return res.status(404).json({ error: 'Not a member' });
+
+  // A role takes away as well as gives: what a channel denies it, it denies
+  // whoever holds it. So giving one takes what taking one does, ranking above
+  // the person (v2.185.7 [SECURITY]).
+  const rank = communityAuthz.canActOnMember(db, req.user.userId, req.params.userId, req.params.id);
+  if (!rank.allowed) return res.status(403).json({ error: 'Forbidden', reason: rank.reason });
 
   inCommunityTransaction(() => {
     db.grantCommunityRole(membership.id, role.id, { grantedBy: req.user.userId });
@@ -34345,7 +34400,7 @@ app.post('/api/communities/:id/join', authenticateToken, apiLimiter, (req, res) 
 
 // Redeem. Rate limited hard: this endpoint takes a secret and says whether it
 // was right, which is the shape of something worth guessing at.
-app.post('/api/communities/join', authenticateToken, loginLimiter, (req, res) => {
+app.post('/api/communities/join', authenticateToken, communityJoinLimiter, (req, res) => {
   const token = String(req.body.token || '');
   if (!token) return res.status(400).json({ error: 'Invite token required' });
 
@@ -35589,7 +35644,14 @@ if (FEDERATION_ENABLED && FEDERATION_DECOY_ENABLED) {
 // Check if a user should receive a notification based on their preferences
 function shouldCreateNotification(userId, notificationType, waveId = null) {
   const user = db.findUserById(userId);
-  if (!user) return false;
+  if (!user || (user.accountStatus || 'active') !== 'active') return false;
+
+  // v2.185.7 [SECURITY]: what is said in a wave is for people who can read it
+  // now. Having written in it, and rows from when they could, outlive being
+  // removed or banned, and a reply or a reaction reached them all the same.
+  // Events ask for themselves (hearsAboutEvent): being invited to one is also
+  // for people who aren't in its wave.
+  if (waveId && notificationType !== 'event_reminder' && !canAccessWaveFromCache(waveId, userId)) return false;
 
   // v2.84.0 — per-wave mute. Checked here because every recipient decision in
   // the notification fan-out already routes through this function, so a future
@@ -35621,6 +35683,22 @@ function shouldCreateNotification(userId, notificationType, waveId = null) {
   // 'always' or 'app_closed' = create notification
   // (app_closed just affects push behavior, not in-app notifications)
   return true;
+}
+
+/**
+ * A notice about a wave this person has hidden says only that something
+ * happened (v2.27.0): neither the wave's name nor who wrote what. Everything
+ * that leaves the app passes through here or, for email, asks isHiddenFor():
+ * pushes, and what the app shows as the system's own notification. Mentions,
+ * replies and reactions didn't (v2.185.7 [SECURITY]).
+ */
+function isHiddenFor(userId, waveId) {
+  return !!waveId && participation.getMetadata(waveId, userId)?.hidden === 1;
+}
+function quietIfHidden(userId, notice) {
+  if (!isHiddenFor(userId, notice?.waveId)) return notice;
+  const { preview, message, ...rest } = notice;
+  return { ...rest, title: 'Cortex', body: 'New activity on the cortex' };
 }
 
 // Extract @mentions from content - matches @handle patterns
@@ -35770,7 +35848,9 @@ async function sendEmailNotificationIfOffline(userId, type, emailData) {
       : emailData;
 
     console.log(`[email-notif] Sending ${type} email to @${user.handle}`);
-    if (type === 'mention') {
+    if (type !== 'calendar' && isHiddenFor(userId, emailData.waveId)) {
+      await emailService.sendQuietEmail(recipientEmail, { appUrl: getAppBaseUrl() });
+    } else if (type === 'mention') {
       await emailService.sendMentionEmail(recipientEmail, safeData);
     } else if (type === 'reply') {
       await emailService.sendReplyEmail(recipientEmail, safeData);
@@ -36034,18 +36114,12 @@ function createPingNotifications(ping, wave, author) {
 
       if (userDebounceMin === 0 || !lastPush || (now - lastPush) > debounceMs) {
         db.markNotificationPushSent(notification.id);
-        // Suppress details for hidden waves (privacy)
-        const meta = participation.getMetadata(wave.id, participant.id);
-        const pushTitle = meta.hidden === 1 ? 'Cortex' : notification.title;
-        const pushBody = meta.hidden === 1
-          ? 'New activity on the cortex'
-          : isEncrypted
-            ? `Encrypted message from ${author.displayName} — tap to read`
-            : `${author.displayName}: ${contentPreview}`;
         sendPushNotification(participant.id, {
           type: 'wave_activity',
-          title: pushTitle,
-          body: pushBody,
+          title: notification.title,
+          body: isEncrypted
+            ? `Encrypted message from ${author.displayName} — tap to read`
+            : `${author.displayName}: ${contentPreview}`,
           url: `/?wave=${wave.id}`,
           waveId: wave.id,
           messageId: ping.id,
@@ -36064,7 +36138,7 @@ function createPingNotifications(ping, wave, author) {
 
   // Broadcast notifications via WebSocket
   for (const { userId, notification } of notificationsToSend) {
-    broadcastToUser(userId, { type: 'notification', notification });
+    broadcastToUser(userId, { type: 'notification', notification: quietIfHidden(userId, notification) });
   }
 
   return notificationsToSend.length;
@@ -36179,6 +36253,7 @@ async function sendPushNotification(userId, payload) {
   // as a side effect of muting a chatty wave would be a nasty surprise.
   if (payload?.waveId && payload?.type !== 'calendar_reminder'
       && db.isWaveMuted && db.isWaveMuted(userId, payload.waveId)) return;
+  payload = quietIfHidden(userId, payload);
 
   const subscriptions = pushSubs.getSubscriptions(userId);
   if (subscriptions.length === 0) return;
@@ -36369,6 +36444,9 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
   for (const userId of recipients) {
     // Skip the excluded user (usually the message sender)
     if (excludeUserId && userId === excludeUserId) continue;
+    // Nor an account that was disabled or banned (v2.185.7).
+    const pushUser = db.findUserById(userId);
+    if (!pushUser || (pushUser.accountStatus || 'active') !== 'active') continue;
 
     const isConnected = clients.has(userId) && clients.get(userId).size > 0;
 
@@ -36382,7 +36460,6 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
 
     // Send push notification - respects user notification preferences (v2.32.0)
     if (pushPayload) {
-      const pushUser = db.findUserById(userId);
       const pushPrefs = resolveNotificationPreferences(pushUser);
 
       // Skip push if notifications are globally disabled
@@ -36396,17 +36473,6 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
       if (waveLevel === 'never') continue;
       if (waveLevel === 'app_closed' && isConnected) continue;
 
-      // v2.27.0: Suppress detailed push for hidden waves
-      let finalPushPayload = pushPayload;
-      const meta = participation.getMetadata(waveId, userId);
-      if (meta.hidden === 1) {
-        finalPushPayload = {
-          ...pushPayload,
-          title: 'Cortex',
-          body: 'New activity on the cortex',
-        };
-      }
-
       // Per-user debounce (v2.32.0) — 0 = no debounce, sends every push
       const userDebounceMin = pushPrefs.pushDebounceMinutes ?? 5;
       const now = Date.now();
@@ -36415,7 +36481,7 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
 
       if (userDebounceMin === 0 || !lastPush || (now - lastPush) > debounceMs) {
         console.log(`📱 Sending push notification to user ${userId} (wsConnected: ${isConnected})`);
-        sendPushNotification(userId, finalPushPayload);
+        sendPushNotification(userId, { ...pushPayload, waveId });
         lastPushSent.set(userId, now);
       } else {
         console.log(`📱 Push debounced for user ${userId} (last push ${Math.round((now - lastPush) / 1000)}s ago, debounce: ${userDebounceMin}m)`);

@@ -5,6 +5,34 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.7] - 2026-12-27
+
+Three more high findings of the independent audit of 2026-12-24 (011, 015 and 019), and a check the review of v2.185.6 pointed out.
+
+### Security
+- **What is said in a wave is told only to people who can read it now** (015, high). Someone removed from a wave, or banned from its Community, went on getting a notification, a push and an email, with the wave's name and the first 100 characters, whenever anyone replied to something they once wrote there. Reactions told them too. All of it now asks whether the person can read the wave (`shouldCreateNotification()`).
+  - **A disabled or banned account is told nothing at all.** It couldn't sign in, but its phone and inbox went on getting mentions and replies.
+- **A hidden wave stays hidden in every notification** (015). Pushes about ordinary activity already said only "New activity on the cortex". Mentions, replies and reactions gave the wave's name and what was written, on the lock screen and by email. Now no push does, nor the notification the app itself pops up, and the email says only that there is new activity (`quietIfHidden()`).
+  - Reminders of events still name the event, as the calendar does.
+- **Guesses at a password are counted per account** (019, high). The limit on the routes that ask someone signed in for their password went by a name in the request that those routes never read, so a new name each time meant no limit. Someone holding a stolen login could go on guessing.
+  - One count now covers them all, whatever the request says and wherever it comes from: ten wrong passwords in 15 minutes, then `429`. They are confirming it's you, extending a session, signing in again within the grace period, approving a sign-in on another server, deleting the account, turning off two-factor authentication, and changing the password, which had this limit already.
+  - Reaching this limit signs nobody out, and doesn't stop them signing in. Signing in again within the grace period still counts towards the account's own lock as well, as it has since v2.185.3.
+  - Right passwords count towards a wider limit of 30, because checking one is slow on purpose.
+- **Signing in has a limit per address too, whatever names are tried:** ten times the limit per name, 300 in 15 minutes unless `RATE_LIMIT_LOGIN_IP_MAX` says otherwise. The same name in other capitals, or with spaces, no longer counts as another.
+  - Asking about a suspended account goes by the address, and renewing a session and joining a Community by the account. They used the same limit, with the same hole.
+- **Giving someone a Community role takes ranking above them** (011, high), as taking one away does. A channel can deny a role things, and a denial wins over everything else the person holds, so an admin could make a role that can't see the channels and give it to the owner. The owner couldn't take it off themselves.
+  - Nobody gives a role to themselves, to someone of their own rank or above, or to someone who has left. The app no longer offers it.
+- **No channel rule shuts an owner out.** An admin didn't need to give a role: a rule for "members", which most owners also are, did the same, and the channel was then missing from the owner's own list. Denials no longer reach a Community's owner. This also undoes any that did. Found while fixing 011; the audit didn't list it.
+- **A public event page shows only its wave's own events.** A personal event saved with a wave's id, which was possible before v2.185.5, could be opened, and answered, at that wave's public address by someone who had its id. A read-only count on all five servers found none.
+
+### Tested
+- `tests/security-2-185-7.test.cjs` runs each against a real server, reading the pushes and emails that would have left it, and again with the fix taken out, where the same checks come out the other way.
+- One older test, for `@everyone` in a restricted channel, takes the new check out as well: by itself it now stops the leak that test brings back.
+
+### Upgrading
+- No migration and no dependency changes.
+- New optional setting: `RATE_LIMIT_LOGIN_IP_MAX`.
+
 ## [2.185.6] - 2026-12-27
 
 Server moderators and admins no longer see other people's personal events, nor those of waves they can't read. Finding 025 (medium) of the independent audit of 2026-12-24, and the admin event list, which the review of v2.185.5 pointed out.

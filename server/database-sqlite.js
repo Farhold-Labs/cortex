@@ -15968,9 +15968,11 @@ export class DatabaseSQLite {
     return row ? this.rowToEvent(row) : null;
   }
 
+  // Only the wave's own (v2.185.7 [SECURITY]): a personal event could once be
+  // saved with a wave's id, and such a row must not open by the wave's address.
   getPublicEvent(waveId, eventId) {
     const row = this.db.prepare(
-      `SELECT * FROM events WHERE id = ? AND wave_id = ?`
+      `SELECT * FROM events WHERE id = ? AND wave_id = ? AND scope = 'wave'`
     ).get(eventId, waveId);
     return row ? this.rowToEvent(row) : null;
   }
