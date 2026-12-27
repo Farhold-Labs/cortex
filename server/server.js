@@ -827,6 +827,19 @@ function pingRemovalRefusal(wave, ping, userId) {
 function canOpenToServer(userId) {
   return hasRole(db.findUserById(userId), ROLES.MODERATOR);
 }
+
+/**
+ * A server admin opens a wave to others in ways that aren't its own settings:
+ * on the public portal, through an outgoing webhook, or to a bot. Only one they
+ * can read themselves (v2.185.5 [SECURITY], owner decision 2026-12-26): each
+ * hands on what is said in it. Taking any of them away is every admin's to do.
+ * Returns true when it has answered.
+ */
+function refuseUnreadWave(waveId, userId, what, res) {
+  if (canAccessWaveFromCache(waveId, userId)) return false;
+  res.status(403).json({ error: `You can only ${what} a ${T_WAVE()} you are in`, code: 'NOT_IN_WAVE' });
+  return true;
+}
 const SERVER_PUBLIC_REFUSAL = { error: 'Only server moderators and admins can open a wave to everyone on this server', code: 'SERVER_PUBLIC_STAFF_ONLY' };
 
 function canPostToWave(wave, userId) {
@@ -15872,6 +15885,7 @@ app.post('/api/admin/bots/:id/permissions', authenticateToken, (req, res) => {
 
     const wave = db.getWave(waveId);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
+    if (refuseUnreadWave(wave.id, admin.id, 'give a bot access to', res)) return;
 
     // Check if wave is encrypted
     if (wave.encrypted && !req.body.encryptedWaveKey) {
@@ -16633,6 +16647,7 @@ app.post('/api/waves/:waveId/webhooks', authenticateToken, (req, res) => {
     if (wave.creatorId !== req.user.userId && !hasRole(user, ROLES.ADMIN)) {
       return res.status(403).json({ error: 'Only wave creator or admin can manage webhooks' });
     }
+    if (refuseUnreadWave(waveId, req.user.userId, 'add a webhook to', res)) return;
 
     const { name, url, platform, includeBotMessages, includeEncrypted, cooldownSeconds } = req.body;
 
@@ -16691,6 +16706,9 @@ app.put('/api/webhooks/:webhookId', authenticateToken, (req, res) => {
     if (wave?.creatorId !== req.user.userId && !hasRole(user, ROLES.ADMIN)) {
       return res.status(403).json({ error: 'Only wave creator or admin can manage webhooks' });
     }
+    // Turning one off is all that someone who can't read the wave may do here.
+    const onlyOff = req.body.enabled === false && Object.keys(req.body).length === 1;
+    if (!onlyOff && refuseUnreadWave(webhook.waveId, req.user.userId, 'change a webhook of', res)) return;
 
     const updates = {};
     if (req.body.name !== undefined) updates.name = sanitizeInput(req.body.name);
@@ -16750,6 +16768,7 @@ app.post('/api/webhooks/:webhookId/test', authenticateToken, async (req, res) =>
     if (wave?.creatorId !== req.user.userId && !hasRole(user, ROLES.ADMIN)) {
       return res.status(403).json({ error: 'Only wave creator or admin can test webhooks' });
     }
+    if (refuseUnreadWave(webhook.waveId, req.user.userId, 'test a webhook of', res)) return;
 
     // Send test message
     const testMessage = {
@@ -18305,7 +18324,8 @@ app.get('/api/admin/events/:eventId/attendees', authenticateToken, (req, res) =>
   }
 });
 
-// GET /api/admin/portal/waves — all non-E2EE server waves for portal selection (admin only)
+// GET /api/admin/portal/waves — the non-E2EE waves this admin may add to the
+// portal: those they can read. It named every private wave (v2.185.5).
 app.get('/api/admin/portal/waves', authenticateToken, (req, res) => {
   try {
     const admin = db.findUserById(req.user.userId);
@@ -18316,7 +18336,7 @@ app.get('/api/admin/portal/waves', authenticateToken, (req, res) => {
       WHERE (encrypted = 0 OR encrypted IS NULL)
         AND (is_profile_wave IS NULL OR is_profile_wave = 0)
       ORDER BY title ASC
-    `).all();
+    `).all().filter(w => canAccessWaveFromCache(w.id, admin.id));
     res.json({ waves });
   } catch (err) {
     console.error('Admin portal waves list error:', err);
@@ -18357,6 +18377,7 @@ app.post('/api/admin/portal', authenticateToken, async (req, res) => {
 
     const wave = db.getWave(sanitizeInput(waveId));
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
+    if (refuseUnreadWave(wave.id, admin.id, 'publish', res)) return;
     if (wave.encrypted) return res.status(400).json({ error: 'Cannot add an E2EE-encrypted wave to the portal' });
 
     if (db.getPortalWave(wave.id)) return res.status(409).json({ error: 'Wave already in portal' });
@@ -18383,7 +18404,8 @@ app.patch('/api/admin/portal/:waveId', authenticateToken, (req, res) => {
     const admin = db.findUserById(req.user.userId);
     if (!requireRole(admin, ROLES.ADMIN, res)) return;
     const waveId = sanitizeInput(req.params.waveId);
-    if (!db.getPortalWave(waveId)) return res.status(404).json({ error: 'Wave not in portal' });
+    const entry = db.getPortalWave(waveId);
+    if (!entry) return res.status(404).json({ error: 'Wave not in portal' });
     const { label, displayOrder, slug, eventsEnabled } = req.body;
 
     // A slug becomes a public URL, so normalise it, reject reserved words, and
@@ -18405,6 +18427,10 @@ app.patch('/api/admin/portal/:waveId', authenticateToken, (req, res) => {
         }
       }
     }
+
+    // Its events are published by a slug and the switch: the same question again.
+    const publishes = (eventsEnabled && !entry.events_enabled) || (nextSlug && nextSlug !== entry.slug);
+    if (publishes && refuseUnreadWave(waveId, admin.id, 'publish the events of', res)) return;
 
     db.updatePortalWave(waveId, {
       label: label !== undefined ? sanitizeInput(label) : undefined,

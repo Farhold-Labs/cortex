@@ -12,7 +12,8 @@
 // can't read, birthdays on the crawl bar, and followers of a wave taken off
 // the public pages. Round 2: moving a wave straight between Communities.
 //
-// Broadcasting only a wave you are in: tests/federation-audience.test.cjs.
+// The owner's rule that an admin opens to others only a wave they can read is
+// last here; for broadcasting it is in tests/federation-audience.test.cjs.
 
 process.env.EMAIL_ENCRYPTION_KEY = 'b'.repeat(64); // followers' addresses are only kept encrypted
 
@@ -580,4 +581,78 @@ test('[r2 R2-02] a follower\'s page names only waves on the portal, and none whi
 test('[r2 R2-02] counterfactual: unasked, it names them with the portal off', T, async (t) => {
   const s = await startServer(t, { seed: followed, patch: [swap("following: isFeatureEnabled('publicPortal') ? db.getFollowerSubscriptions(follower.id).map(w => w.title) : [],", 'following: db.getFollowerSubscriptions(follower.id).map(w => w.title),')] });
   assert.deepEqual(await followerPage(s), { on: ['Events off', 'Open'], off: ['Events off', 'Open'] });
+});
+
+// ------------------- an admin opens to others only a wave they can read
+
+/** bob's wave and one chief is in too, and bob's again in each way it can be open already: set up while chief was in it. */
+const openable = (db) => {
+  const wave = (title, participants) => db.createWave({ title, createdBy: 'bob', participants }).id;
+  const made = { theirs: wave('Theirs', ['cat']), ours: wave('Ours', ['cat', 'chief']), before: wave('Before', ['cat']) };
+  db.addWaveToPortal(made.before, 'Before', 'chief');
+  db.updateInstanceConfig({ features: { publicPortal: true, calendar: true } });
+  made.hook = db.createWaveWebhook({ waveId: made.before, name: 'Old', url: 'http://localhost:9/old', createdBy: 'chief' }).id;
+  db.updateWaveWebhook(made.hook, { enabled: false });
+  made.bot = db.createBot({ name: 'Helper', description: '', ownerUserId: 'chief', apiKeyHash: 'x'.repeat(64) }).id;
+  db.grantBotPermission(made.bot, made.before, 'chief', {});
+  return made;
+};
+const said = (r) => (r.status < 300 ? 'done' : r.body.code || r.status);
+/** What chief is told on opening `wave` in each of the three ways. */
+async function openIt(s, token, wave) {
+  const post = async (p, body) => said(await s.api('POST', p, { token, body }));
+  return {
+    bot: await post(`/api/admin/bots/${s.seeded.bot}/permissions`, { waveId: wave }),
+    webhook: await post(`/api/waves/${wave}/webhooks`, { name: 'New', url: 'http://localhost:9/new' }),
+    portal: await post('/api/admin/portal', { waveId: wave }),
+  };
+}
+/** And on opening further one that was open already. */
+async function openMore(s, token) {
+  const { before, hook } = s.seeded;
+  return {
+    slug: said(await s.api('PATCH', `/api/admin/portal/${before}`, { token, body: { slug: 'before' } })),
+    events: said(await s.api('PATCH', `/api/admin/portal/${before}`, { token, body: { eventsEnabled: true } })),
+    webhookOn: said(await s.api('PUT', `/api/webhooks/${hook}`, { token, body: { enabled: true } })),
+    webhookMore: said(await s.api('PUT', `/api/webhooks/${hook}`, { token, body: { enabled: false, includeEncrypted: true } })),
+  };
+}
+const all = (o, v) => Object.fromEntries(Object.keys(o).map(k => [k, v]));
+const picker = async (s, token) => ok(await s.api('GET', '/api/admin/portal/waves', { token })).waves.map(w => w.title).filter(x => ['Theirs', 'Ours', 'Before'].includes(x)).sort();
+
+test('[admin] an admin publishes, or connects a webhook or a bot to, only a wave they can read', T, async (t) => {
+  const s = await startServer(t, { seed: openable });
+  const token = await s.login('chief');
+  const theirs = await openIt(s, token, s.seeded.theirs);
+  assert.deepEqual(theirs, all(theirs, 'NOT_IN_WAVE'));
+  const ours = await openIt(s, token, s.seeded.ours);
+  assert.deepEqual(ours, all(ours, 'done'));
+  assert.deepEqual(await picker(s, token), ['Ours'], 'the waves the portal screen offers');
+});
+test('[admin] nor opens further one that is open already, but may close it', T, async (t) => {
+  const s = await startServer(t, { seed: openable });
+  const token = await s.login('chief');
+  const more = await openMore(s, token);
+  assert.deepEqual(more, all(more, 'NOT_IN_WAVE'));
+  const { before, hook, bot } = s.seeded;
+  s.sql('UPDATE wave_webhooks SET enabled = 1');
+  s.sql("UPDATE portal_waves SET slug = 'before', events_enabled = 1");
+  for (const [method, p, body] of [
+    ['PATCH', `/api/admin/portal/${before}`, { label: 'Renamed', slug: 'before', eventsEnabled: true }], // nothing newly published
+    ['PATCH', `/api/admin/portal/${before}`, { eventsEnabled: false, slug: null }],
+    ['PUT', `/api/webhooks/${hook}`, { enabled: false }],
+    ['DELETE', `/api/webhooks/${hook}`], ['DELETE', `/api/admin/portal/${before}`], ['DELETE', `/api/admin/bots/${bot}/permissions/${before}`],
+  ]) assert.equal(said(await s.api(method, p, { token, body })), 'done', `${method} ${p}`);
+});
+test('[admin] counterfactual: by rank alone, all of it opens', T, async (t) => {
+  const s = await startServer(t, { seed: openable, patch: [
+    swap("  if (canAccessWaveFromCache(waveId, userId)) return false;\n  res.status(403).json({ error: `You can only ${what}", "  return false;\n  res.status(403).json({ error: `You can only ${what}"),
+    swap('.all().filter(w => canAccessWaveFromCache(w.id, admin.id));', '.all();'),
+  ] });
+  const token = await s.login('chief');
+  const theirs = await openIt(s, token, s.seeded.theirs);
+  assert.deepEqual(theirs, all(theirs, 'done'));
+  const more = await openMore(s, token);
+  assert.deepEqual(more, all(more, 'done'));
+  assert.deepEqual(await picker(s, token), ['Before', 'Ours', 'Theirs']);
 });

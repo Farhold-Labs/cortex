@@ -4435,7 +4435,7 @@ Returns a wave's pings **newest-first**, paginated. No auth required.
 
 ### GET /api/admin/portal/waves
 
-Lists all non-E2EE, non-profile server waves eligible to be added to the portal. **Admin only.**
+Lists the non-E2EE, non-profile waves the admin can read (v2.185.5; every one on the server before), which may be added to the portal. **Admin only.**
 
 ### GET /api/admin/portal
 
@@ -4443,7 +4443,7 @@ Lists current portal waves with full metadata (`waveId`, `label`, `title`, `topi
 
 ### POST /api/admin/portal
 
-Adds a wave to the portal. **Admin only.** Rejects E2EE-encrypted waves (`400`) and duplicates (`409`).
+Adds a wave to the portal. **Admin only.** Rejects a wave the admin can't read (`403 NOT_IN_WAVE`, v2.185.5), E2EE-encrypted waves (`400`) and duplicates (`409`). `POST /api/admin/bots/:id/permissions` and `POST /api/waves/:waveId/webhooks` ask the same of an admin, and so does `PUT /api/webhooks/:webhookId`, except to turn one off (`{ "enabled": false }` alone).
 
 **Request Body:**
 ```json
@@ -4452,7 +4452,7 @@ Adds a wave to the portal. **Admin only.** Rejects E2EE-encrypted waves (`400`) 
 
 ### PATCH /api/admin/portal/:waveId
 
-Updates a portal wave's `label` and/or `displayOrder`. **Admin only.**
+Updates a portal wave's `label`, `displayOrder`, `slug` and/or `eventsEnabled`. **Admin only.** Setting a new slug or switching its events on takes reading the wave (`403 NOT_IN_WAVE`, v2.185.5).
 
 ### DELETE /api/admin/portal/:waveId
 
