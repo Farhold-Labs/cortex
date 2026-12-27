@@ -18141,7 +18141,8 @@ app.get('/api/public/follow/manage', publicRsvpLimiter, (req, res) => {
   res.json({
     name: follower.name,
     frequency: follower.frequency,
-    following: db.getFollowerSubscriptions(follower.id).map(w => w.title),
+    // The page works with the portal off, so people can still unsubscribe.
+    following: isFeatureEnabled('publicPortal') ? db.getFollowerSubscriptions(follower.id).map(w => w.title) : [],
   });
 });
 
@@ -33250,9 +33251,23 @@ app.put('/api/communities/:id/channels/:channelId/waves/:waveId', authenticateTo
   // v2.185.5 [SECURITY]: a Community's owners and admins see its narrowed waves
   // and choose who else does, so putting a wave in their hands is choosing who
   // can see it: its owner's to do, as in PUT /api/waves/:id. Server staff may
-  // still file a public one. Moving it within its Community changes nobody's hands.
-  const fromCommunity = wave.channelId ? db.getChannelById(wave.channelId)?.community_id : null;
-  if (fromCommunity !== req.params.id && !isWaveOwner(wave, req.user.userId)
+  // still file one that is open to the whole server. Moving it within its
+  // Community changes nobody's hands.
+  const fromChannel = wave.channelId ? db.getChannelById(wave.channelId) : null;
+  const fromCommunity = fromChannel?.community_id || null;
+  // A wave in another Community comes out of it first. "Public" there means
+  // that Community's channel, so moved straight across it was shut to everyone
+  // there and open to everyone here. Taking it out asks that Community, goes in
+  // its audit log, and keeps the wave to the people in it (unfileWave).
+  if (fromCommunity && fromCommunity !== req.params.id) {
+    return res.status(409).json({ error: `Take this ${T_WAVE()} out of its community first`, code: 'IN_OTHER_COMMUNITY' });
+  }
+  // Leaving a channel for another takes what taking it out takes (DELETE below).
+  if (fromCommunity && fromChannel.id !== req.params.channelId
+      && !communityAuthz.canInChannel(db, communityActor(req), fromChannel, CommunityCaps.MOVE_WAVE)) {
+    return res.status(403).json(CANNOT_MOVE_WAVE);
+  }
+  if (!fromCommunity && !isWaveOwner(wave, req.user.userId)
       && !(wave.privacy === 'public' && canOpenToServer(req.user.userId))) {
     return res.status(403).json({ error: `Only the ${T_WAVE()}'s owner can put it in a community`, code: 'OWNER_ONLY' });
   }
@@ -35754,9 +35769,11 @@ function queueForFollowers(ping, wave, preview) {
 /**
  * Is what waits in a follower's digest still public (v2.185.5 [SECURITY])?
  * Asked again as it is sent: up to a week passes, and the wave may have left
- * the portal, or the post been deleted or expired, since it was queued.
+ * the portal or been encrypted, or the post been deleted or expired, since it
+ * was queued.
  */
 function digestItemStillPublic(item) {
+  if (db.getWave(item.wave_id)?.encrypted) return false;
   if (item.kind === 'event') return isEventPubliclyPublished(db.getEvent(item.ref_id));
   if (!isFeatureEnabled('publicPortal') || !db.getPortalWaveByWaveId(item.wave_id)) return false;
   const ping = db.getPing(item.ref_id);

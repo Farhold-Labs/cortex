@@ -10,7 +10,7 @@
 //
 // And three from the review of the batch (round 1): filing a wave you
 // can't read, birthdays on the crawl bar, and followers of a wave taken off
-// the public pages.
+// the public pages. Round 2: moving a wave straight between Communities.
 //
 // Broadcasting only a wave you are in: tests/federation-audience.test.cjs.
 
@@ -375,7 +375,7 @@ test('[016] staff a wave leaves behind stop being its staff', T, async (t) => {
 // ------------------------------------- r1 F-01 putting a wave in a Community
 
 const READS_IT = swap('return canAccessWaveFromCache(wave.id, userId) && canManageWave(wave, userId);', 'return canManageWave(wave, userId);');
-const OWNERS = swap('if (fromCommunity !== req.params.id && !isWaveOwner(wave, req.user.userId)', 'if (false');
+const OWNERS = swap('if (!fromCommunity && !isWaveOwner(wave, req.user.userId)', 'if (false');
 
 /** Three waves of bob's with cat in them: staff is in the second, and the third is everyone's. */
 const bobsWaves = (db) => ({
@@ -437,6 +437,47 @@ test('[r1 F-01] counterfactual: by rank alone they take it out', T, async (t) =>
   assert.deepEqual(await moveInCommunity(await startServer(t, { patch: [READS_IT] })), { moved: 200, takenOut: 200 });
 });
 
+/** `who` moves a public wave of ann's Community, by `maker`, straight into one of their own. Who reads it then? */
+async function takeAcross(s, who, maker) {
+  const tk = await signIn(s, 'ann', 'bob', 'cat', 'dan', 'staff');
+  const g = await guild(s, tk);
+  if (who === 'staff') ok(await s.api('POST', `/api/communities/${g.community}/members`, { token: tk.ann, body: { userId: 'staff', handle: 'staff' } }));
+  const made = ok(await s.api('POST', '/api/waves', { token: tk[maker], body: { title: 'Theirs', privacy: 'public', channelId: g.channel } }));
+  const wave = made.id || made.wave.id;
+  const own = ok(await s.api('POST', '/api/communities', { token: tk[who], body: { name: `Of ${who}` } })).community.id;
+  const channel = ok(await s.api('POST', `/api/communities/${own}/channels`, { token: tk[who], body: { name: 'general' } })).channel.id;
+  const res = await s.api('PUT', `/api/communities/${own}/channels/${channel}/waves/${wave}`, { token: tk[who], body: { inviteOutsiders: true } });
+  return { status: res.status, code: res.body.code, ann: (await s.api('GET', `/api/waves/${wave}`, { token: tk.ann })).status };
+}
+const ACROSS = swap('if (fromCommunity && fromCommunity !== req.params.id) {', 'if (false) {');
+const LEAVING = swap('if (fromCommunity && fromChannel.id !== req.params.channelId', 'if (false');
+for (const [who, maker, name] of [['staff', 'ann', 'a server moderator who is only a member'], ['bob', 'bob', 'the member who started it']]) {
+  test(`[r2 R2-01] ${name} can't move a wave straight into another Community`, T, async (t) => {
+    assert.deepEqual(await takeAcross(await startServer(t), who, maker), { status: 409, code: 'IN_OTHER_COMMUNITY', ann: 200 });
+  });
+  test(`[r2 R2-01] counterfactual: ${name} takes it from the Community`, T, async (t) => {
+    assert.deepEqual(await takeAcross(await startServer(t, { patch: [ACROSS, LEAVING, OWNERS] }), who, maker), { status: 200, code: undefined, ann: 403 });
+  });
+}
+
+/** Members may not move waves out of the first channel. bob tries with the one he started there. */
+async function leaveLockedChannel(s) {
+  const tk = await signIn(s, 'ann', 'bob', 'cat', 'dan');
+  const g = await guild(s, tk);
+  const second = ok(await s.api('POST', `/api/communities/${g.community}/channels`, { token: tk.ann, body: { name: 'second' } })).channel.id;
+  const move = async (from, to) => (await s.api('PUT', `/api/communities/${g.community}/channels/${to}/waves/${g.wave}`, { token: tk.bob })).status;
+  const open = [await move(g.channel, second), await move(second, g.channel)];
+  const member = s.sql("SELECT id FROM community_roles WHERE community_id = ? AND lower(name) = 'member'", g.community)[0].id;
+  ok(await s.api('PUT', `/api/communities/${g.community}/channels/${g.channel}/roles/${member}`, { token: tk.ann, body: { allow: [], deny: ['channel.move_wave'] } }));
+  return { open, locked: await move(g.channel, second) };
+}
+test('[r2 R2-01] a wave leaves a channel only with what the channel asks for that', T, async (t) => {
+  assert.deepEqual(await leaveLockedChannel(await startServer(t)), { open: [200, 200], locked: 403 });
+});
+test('[r2 R2-01] counterfactual: only the channel it goes to is asked', T, async (t) => {
+  assert.deepEqual(await leaveLockedChannel(await startServer(t, { patch: [LEAVING] })), { open: [200, 200], locked: 200 });
+});
+
 // ------------------------------------------- r1 F-02 birthdays on the crawl bar
 
 const birthdays = (db) => {
@@ -487,7 +528,11 @@ test('[r1 F-03] counterfactual: unasked, they hear of a wave\'s events after it 
 async function digest(t, patch = []) {
   const seed = (db) => {
     const made = followed(db);
-    for (const title of WAVES) {
+    const sealed = db.createWave({ title: 'Sealed since', privacy: 'public', createdBy: 'bob' }).id;
+    db.addWaveToPortal(sealed, 'Sealed since', 'chief'); db.updatePortalWave(sealed, { slug: 'sealed', eventsEnabled: true });
+    db.subscribeFollowerToWave(made.follower, sealed);
+    made.waves['Sealed since'] = sealed;
+    for (const title of Object.keys(made.waves)) {
       const waveId = made.waves[title];
       const event = db.createEvent({ title: `Event: ${title}`, eventDate: day(3), scope: 'wave', waveId, createdBy: 'bob' });
       const [kept, removed] = ['kept', 'removed'].map(n => db.createPing({ waveId, authorId: 'bob', content: `${n}: ${title}`, privacy: 'private' }));
@@ -495,6 +540,7 @@ async function digest(t, patch = []) {
       for (const p of [kept, removed]) db.enqueueForWaveFollowers({ waveId, kind: 'announcement', refId: p.id, title, summary: p.content });
       db.deletePing(removed.id, 'bob');
     }
+    db.db.prepare('UPDATE waves SET encrypted = 1 WHERE id = ?').run(sealed);
     return made;
   };
   const s = await startServer(t, { seed, patch: [
@@ -514,5 +560,24 @@ test('[r1 F-03] nor does a digest send what stopped being public while it waited
   assert.deepEqual(await digest(t), ['Event: Open', 'kept: Events off', 'kept: Open']);
 });
 test('[r1 F-03] counterfactual: unasked, all of it goes out', T, async (t) => {
-  assert.equal((await digest(t, [swap('waiting.filter(digestItemStillPublic)', 'waiting')])).length, 9);
+  assert.equal((await digest(t, [swap('waiting.filter(digestItemStillPublic)', 'waiting')])).length, 12);
+});
+
+/** What a follower's own page names, with the portal on and then off. */
+async function followerPage(s) {
+  const token = 'c'.repeat(48);
+  s.sql('UPDATE followers SET unsubscribe_token_hash = ?', require('node:crypto').createHash('sha256').update(token).digest('hex'));
+  const page = async () => ok(await s.api('GET', `/api/public/follow/manage?token=${token}`)).following.sort();
+  const on = await page();
+  const chief = await s.login('chief');
+  const { stepUpToken } = ok(await s.api('POST', '/api/auth/step-up', { token: chief, body: { password: PASSWORD } }));
+  ok(await s.api('PUT', '/api/admin/instance-config', { token: chief, stepUp: stepUpToken, body: { features: { publicPortal: false } } }));
+  return { on, off: await page() };
+}
+test('[r2 R2-02] a follower\'s page names only waves on the portal, and none while it is off', T, async (t) => {
+  assert.deepEqual(await followerPage(await startServer(t, { seed: followed })), { on: ['Events off', 'Open'], off: [] });
+});
+test('[r2 R2-02] counterfactual: unasked, it names them with the portal off', T, async (t) => {
+  const s = await startServer(t, { seed: followed, patch: [swap("following: isFeatureEnabled('publicPortal') ? db.getFollowerSubscriptions(follower.id).map(w => w.title) : [],", 'following: db.getFollowerSubscriptions(follower.id).map(w => w.title),')] });
+  assert.deepEqual(await followerPage(s), { on: ['Events off', 'Open'], off: ['Events off', 'Open'] });
 });
