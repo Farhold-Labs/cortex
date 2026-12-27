@@ -30,14 +30,15 @@ who has no account, so it is worth being explicit about it.
 
 When you RSVP as a guest, the server stores:
 
-- **Name** — as you typed it, in plaintext. Shown to members of the wave the
-  event belongs to, and to moderators. **Never shown on the public page** —
+- **Name** — as you typed it, in plaintext. Shown to people who can read the wave
+  the event belongs to, the server's moderators only if they can. **Never shown on the public page** —
   visitors see counts only, never who is coming.
 - **Email** — encrypted (AES-256-GCM) with a SHA-256 hash alongside it for
   lookup, exactly as account emails are handled. It is used to send you a
   confirmation and event reminders, and to recognise a repeat response as the
   same person rather than a duplicate. It is visible to **moderators only**, in
-  the attendee list and its CSV export — not to ordinary members.
+  the attendee list and its CSV export, and only for an event they can read —
+  not to ordinary members.
 - **Party size and your answer** — going, maybe, or can't.
 - **A cancellation token** — stored only as a hash. The usable token is sent to
   you by email and is not recoverable from the database, so a leaked copy yields

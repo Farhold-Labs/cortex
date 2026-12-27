@@ -4561,6 +4561,8 @@ Creating a **wave** event also posts an event card into that wave. The card stor
 
 Updates an event, **including moving it between scopes**. Moving carries the same checks as creation: moderator+ for `server`, reading and posting in the target wave (not asked again of the wave it is already in), `waveId` required when scope is `wave`. Leaving wave scope clears the wave association.
 
+**Who may change an event, or run it** (invitations, reminders, the register): whoever made it, the staff of its wave, someone holding `event.manage` in its channel, and server moderators — each only if they can read it. A personal event is its maker's alone (v2.185.6).
+
 ### DELETE /api/events/:id
 
 Deletes an event. Any event card ping in a wave survives with its `event_id` cleared, so the conversation underneath a cancelled event is preserved.
@@ -4577,9 +4579,17 @@ A calendar file for one event.
 
 ### GET /api/admin/events/:eventId/attendees
 
-*(moderator+)* Everyone who has responded — members and guests in one list, deduplicated on account email so somebody who did both is counted once. Each row is tagged `member` or `guest`; members appear by handle, guests by name and email. **The only endpoint that returns guest email addresses.**
+*(moderator+, for an event they can read: the server's, their own, or one in a wave they can read; 403 otherwise since v2.185.6)* Everyone who has responded — members and guests in one list, deduplicated on account email so somebody who did both is counted once. Each row is tagged `member` or `guest`; members appear by handle, guests by name and email. **The only endpoint that returns guest email addresses.**
 
-**Query:** `format=csv` for a spreadsheet export.
+**Query:** `format=csv` for a spreadsheet export. A cell that starts like a formula (`=`, `+`, `-`, `@`) gets a leading apostrophe, so a spreadsheet shows it as text.
+
+### GET /api/admin/events
+
+*(admin)* The events the admin can read, in date order: the server's, their own, and those of waves they can read. Before v2.185.6 it listed every event. **Query:** `limit` (default 50), `offset`.
+
+### PUT/DELETE /api/admin/events/:id
+
+*(admin)* Changes or deletes one of those (403 for any other).
 
 ---
 

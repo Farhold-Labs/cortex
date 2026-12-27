@@ -536,7 +536,7 @@ test('[010] an event in a wave is run by people who can read the wave', T, async
 
 test('[010] counterfactual: without the access check, its maker still runs the event', T, async (t) => {
   const s = await startServer(t, { seed: seedWaves, patch: [
-    swap("if (event.createdBy === userId && (event.scope !== 'wave' || canAccessWaveFromCache(event.waveId, userId))) return true;", 'if (event.createdBy === userId) return true;'),
+    swap('if (!event || !canReadEvent(event, userId)) return false;', 'if (!event) return false;'),
   ] });
   const tk = { ann: await s.login('ann'), bob: await s.login('bob'), cat: await s.login('cat') };
   const id = await waveEvent(s, tk);
