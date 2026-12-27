@@ -16189,10 +16189,13 @@ export class DatabaseSQLite {
     `).run(followerId, waveId, new Date().toISOString());
   }
 
+  // Only waves still on the portal: a follower has no account, and a wave taken
+  // off it may have been given another title since (v2.185.5).
   getFollowerSubscriptions(followerId) {
     return this.db.prepare(`
       SELECT s.wave_id, w.title FROM follower_subscriptions s
-      JOIN waves w ON w.id = s.wave_id WHERE s.follower_id = ?
+      JOIN waves w ON w.id = s.wave_id
+      JOIN portal_waves pw ON pw.wave_id = s.wave_id WHERE s.follower_id = ?
     `).all(followerId);
   }
 
@@ -16241,6 +16244,11 @@ export class DatabaseSQLite {
       WHERE follower_id = ? AND sent_at IS NULL
       ORDER BY occurred_at ASC
     `).all(followerId);
+  }
+
+  dropDigestItems(ids) {
+    const stmt = this.db.prepare('DELETE FROM follower_digest_queue WHERE id = ?');
+    this.db.transaction(() => { for (const id of ids) stmt.run(id); })();
   }
 
   markDigestItemsSent(ids) {
@@ -17137,10 +17145,14 @@ export class DatabaseSQLite {
 
   // ============ Birthday Methods (v2.40.0) ============
 
+  // For the crawl bar, which everyone on the server sees: only people who show
+  // their birthday to everyone, on accounts in use (v2.185.5 [SECURITY]). It
+  // took in 'contacts' too, which is what an account starts with.
   getTodaysBirthdays(todayMMDD) {
-    return this.db.prepare(
-      'SELECT id, handle, display_name, birthday, birthday_visibility FROM users WHERE birthday = ? AND birthday_visibility != ?'
-    ).all(todayMMDD, 'hidden');
+    return this.db.prepare(`
+      SELECT id, handle, display_name, birthday, birthday_visibility FROM users
+      WHERE birthday = ? AND birthday_visibility = 'everyone' AND COALESCE(account_status, 'active') = 'active'
+    `).all(todayMMDD);
   }
 
   getUserBirthday(userId, requestingUserId) {
@@ -17291,9 +17303,19 @@ export class DatabaseSQLite {
       ORDER BY e.event_date ASC
     `).all(...params);
 
+    // v2.185.5 [SECURITY]: a participant row says someone was in the wave, not
+    // that they can read it now (a ban from its Community, or a narrowing,
+    // leaves the row). Each wave is asked once.
+    const reads = new Map();
+    const canRead = (waveId) => {
+      if (!reads.has(waveId)) reads.set(waveId, this.canAccessWave(waveId, userId));
+      return reads.get(waveId);
+    };
+    const visible = rows.filter(row => row.scope !== 'wave' || canRead(row.wave_id));
+
     const fromDate = new Date(from);
     const toDate   = new Date(to);
-    const result = expandRecurrences(rows.map(row => this.rowToEvent(row)), fromDate, toDate);
+    const result = expandRecurrences(visible.map(row => this.rowToEvent(row)), fromDate, toDate);
 
     result.sort((a, b) => {
       const dateCompare = a.eventDate.localeCompare(b.eventDate);
@@ -17320,7 +17342,7 @@ export class DatabaseSQLite {
   }
 
   getWaveEvents(waveId) {
-    const rows = this.db.prepare(`SELECT * FROM events WHERE wave_id = ? ORDER BY event_date ASC`).all(waveId);
+    const rows = this.db.prepare(`SELECT * FROM events WHERE wave_id = ? AND scope = 'wave' ORDER BY event_date ASC`).all(waveId);
     return rows.map(row => this.rowToEvent(row));
   }
 
@@ -17599,19 +17621,22 @@ export class DatabaseSQLite {
     return (ms === null || isNaN(ms)) ? null : ms;
   }
 
+  // Who is reminded of an event. v2.185.5 [SECURITY]: accounts in use, and for
+  // a wave's event those of its people who can still read it. `status` is
+  // whether someone is online; a disabled or banned account is `account_status`.
   getEventParticipants(event) {
+    const inUse = `COALESCE(u.account_status, 'active') = 'active'`;
     if (event.scope === 'personal') {
       // Only the creator
-      const user = this.db.prepare(`SELECT id, handle FROM users WHERE id = ?`).get(event.createdBy);
+      const user = this.db.prepare(`SELECT u.id, u.handle FROM users u WHERE u.id = ? AND ${inUse}`).get(event.createdBy);
       return user ? [user] : [];
     }
     if (event.scope === 'wave' && event.waveId) {
       return this.db.prepare(`
-        SELECT u.id, u.handle FROM wave_participants wp JOIN users u ON wp.user_id = u.id WHERE wp.wave_id = ?
-      `).all(event.waveId);
+        SELECT u.id, u.handle FROM wave_participants wp JOIN users u ON wp.user_id = u.id WHERE wp.wave_id = ? AND ${inUse}
+      `).all(event.waveId).filter(u => this.canAccessWave(event.waveId, u.id));
     }
-    // Server-wide: all active users
-    return this.db.prepare(`SELECT id, handle FROM users WHERE status NOT IN ('disabled','banned')`).all();
+    return this.db.prepare(`SELECT u.id, u.handle FROM users u WHERE ${inUse}`).all();
   }
 
   // Calendar feed tokens
@@ -17674,6 +17699,8 @@ export class DatabaseSQLite {
       eventDate: row.event_date,
       recurring: !!row.recurring,
       category: row.category,
+      scope: row.scope || 'server',
+      waveId: row.wave_id || null,
       createdBy: row.created_by,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
