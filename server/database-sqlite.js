@@ -17223,9 +17223,11 @@ export class DatabaseSQLite {
     return this.rowToEvent(row);
   }
 
-  getAllEvents({ limit = 50, offset = 0 } = {}) {
-    const rows = this.db.prepare('SELECT * FROM events ORDER BY event_date ASC LIMIT ? OFFSET ?').all(limit, offset);
-    return rows.map(row => this.rowToEvent(row));
+  // Filtered before it is cut into pages: a page with gaps would say how many
+  // events were left out.
+  getAllEvents({ limit = 50, offset = 0, visible } = {}) {
+    const events = this.db.prepare('SELECT * FROM events ORDER BY event_date ASC').all().map(row => this.rowToEvent(row));
+    return events.filter(visible).slice(offset, offset + limit);
   }
 
   updateEvent(eventId, updates) {
