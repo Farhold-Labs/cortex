@@ -141,7 +141,10 @@ async function scenario({ api, makeUser, dbPath }) {
 
   // 2. A wave in a private Community is not published.
   const inside = (await api('POST', '/api/waves', { token: mal.token, body: { title: 'Inside', privacy: 'public', channelId: general.id } })).body;
+  // v2.185.5: an admin publishes only a wave they can read, so for this they join.
+  ok(await api('POST', `/api/communities/${closed.id}/members`, { token: mal.token, body: { handle: 'nodeadmin' } }), 'add nodeadmin');
   const publish = await api('POST', '/api/admin/portal', { token: admin.token, body: { waveId: inside.id } });
+  ok(await api('DELETE', `/api/communities/${closed.id}/members/${admin.id}`, { token: mal.token }), 'remove nodeadmin');
   r.publishInside = { status: publish.status, code: publish.body?.code };
 
   // 3. Limiting a channel to a role.

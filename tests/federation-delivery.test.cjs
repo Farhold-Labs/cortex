@@ -364,10 +364,10 @@ db.claimFederationMessage = (id) => {
 
   test('[review 3A] a broadcast whose history fails part-way is retried whole, not half-applied', { timeout: 120000 }, async (t) => {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
-    const made = await L.api('a', 'POST', '/api/waves', { as: 'alice', body: { title: 'Broadcast history', privacy: 'private' } });
+    const made = await L.api('a', 'POST', '/api/waves', { as: 'admin', body: { title: 'Broadcast history', privacy: 'private' } });
     assert.ok(made.body?.id, JSON.stringify(made.body));
-    await post(L, 'a', 'alice', made.body.id, 'history one');
-    await post(L, 'a', 'alice', made.body.id, 'history two');
+    await post(L, 'a', 'admin', made.body.id, 'history one');
+    await post(L, 'a', 'admin', made.body.id, 'history two');
     L.fault('b', 'cacheRemotePing');   // the first history ping fails to store
     const r = await L.api('a', 'POST', `/api/waves/${made.body.id}/broadcast`, { as: 'admin', body: { everyone: true } });
     assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -436,15 +436,15 @@ db.claimFederationMessage = (id) => {
 
   test('[review 3A] a broadcast that waited is sent as the wave is now, not as it was', { timeout: 120000 }, async (t) => {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob'] } });
-    const made = await L.api('a', 'POST', '/api/waves', { as: 'alice', body: { title: 'Waiting broadcast', privacy: 'private' } });
+    const made = await L.api('a', 'POST', '/api/waves', { as: 'admin', body: { title: 'Waiting broadcast', privacy: 'private' } });
     assert.ok(made.body?.id, JSON.stringify(made.body));
-    await post(L, 'a', 'alice', made.body.id, 'still here');
-    const gone = await post(L, 'a', 'alice', made.body.id, 'deleted meanwhile');
+    await post(L, 'a', 'admin', made.body.id, 'still here');
+    const gone = await post(L, 'a', 'admin', made.body.id, 'deleted meanwhile');
     L.link('a', 'b').set('down');
     assert.equal((await L.api('a', 'POST', `/api/waves/${made.body.id}/broadcast`, { as: 'admin', body: { everyone: true } })).status, 200);
     await L.waitFor(() => L.link('a', 'b').inbox('wave_broadcast').length >= 1, 'the first try');
     // b is not yet one of the wave's servers, so the deletion is not sent to it.
-    assert.ok((await L.api('a', 'DELETE', `/api/pings/${gone.body.id}`, { as: 'alice' })).status < 300);
+    assert.ok((await L.api('a', 'DELETE', `/api/pings/${gone.body.id}`, { as: 'admin' })).status < 300);
     L.link('a', 'b').set('pass');
     await passTime(L, [6, 26]);
     await L.waitFor(() => pingOn(L, 'b', 'still here').length === 1, 'the wave on b', 10000);

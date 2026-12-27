@@ -76,7 +76,7 @@ async function recorder() {
   return { got, srv, base: `http://127.0.0.1:${srv.address().port}` };
 }
 
-async function run({ oldRule = false, oldTargets = false } = {}) {
+async function run({ oldRule = false, oldTargets = false, anyWave = false } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-fedaud-'));
   const near = await recorder();   // an allied server someone here invited a person on
   const far = await recorder();    // an allied server nobody invited anyone on
@@ -115,6 +115,14 @@ async function run({ oldRule = false, oldTargets = false } = {}) {
       assert.ok(s.includes(recheck), 'counterfactual: could not find the outbox audience check');
       s = s.replace(recheck, '    if (false) {');
       fs.writeFileSync(f, s);
+    }
+
+    if (anyWave) {
+      const f = path.join(serverDir, 'server.js');
+      const s = fs.readFileSync(f, 'utf8');
+      const check = '  if (!canAccessWaveFromCache(waveId, req.user.userId)) return res.status(403).json(BROADCAST_NOT_IN_WAVE);\n';
+      assert.equal(s.split(check).length, 3, 'counterfactual: could not find the two access checks');
+      fs.writeFileSync(f, s.replaceAll(check, ''));
     }
 
     const keys = { 'peer.example': rsa(), 'near.example': rsa() };
@@ -241,6 +249,16 @@ async function run({ oldRule = false, oldTargets = false } = {}) {
       far: far.got.map(m => m.type),
     };
     r.oursForBob = await read(bob, ours.id);
+    // An admin who isn't in it can't (v2.185.5); one who has joined can.
+    far.got.length = 0;
+    const outside = await api('POST', `/api/waves/${ours.id}/broadcast`, { token: admin, body: { everyone: true } });
+    await settle();
+    r.outsideBroadcast = { status: outside.status, code: outside.body?.code, far: far.got.length, bob: await read(bob, ours.id), admin: await read(admin, ours.id) };
+    r.outsideRebroadcast = (await api('POST', `/api/waves/${ours.id}/rebroadcast`, { token: admin })).body?.code;
+    const adminId = (await api('GET', '/api/auth/me', { token: admin })).body;
+    await api('POST', `/api/waves/${ours.id}/participants`, { token: alice, body: { userId: adminId.id || adminId.user?.id } });
+    const asked = ((await api('GET', '/api/wave-invitations', { token: admin })).body?.invitations || [])[0];
+    if (asked) await api('POST', `/api/wave-invitations/${asked.id}/accept`, { token: admin });
     // An admin broadcasts it: everyone's, here and everywhere.
     far.got.length = 0;
     const b = await api('POST', `/api/waves/${ours.id}/broadcast`, { token: admin, body: { everyone: true } });
@@ -282,11 +300,21 @@ test('who may read a Verse-Wide wave', { timeout: 120000 }, async (t) => {
     assert.deepEqual(r.adminBroadcast, { status: 200, far: ['wave_broadcast:everyone'], bob: 200 });
     assert.equal(r.memberBroadcastRoute, 403);
   });
+
+  await t.test('[SECURITY] and only a wave they are in', () => {
+    assert.deepEqual(r.outsideBroadcast, { status: 403, code: 'NOT_IN_WAVE', far: 0, bob: 403, admin: 403 });
+    assert.equal(r.outsideRebroadcast, 'NOT_IN_WAVE');
+  });
 });
 
 test('counterfactual: with every federated copy everyone\'s, the uninvited read the private conversation', { timeout: 120000 }, async () => {
   const r = await run({ oldRule: true });
   assert.equal(r.invited.bob, 200);
+});
+
+test('counterfactual: without the access check, an admin opens a conversation they aren\'t in to everyone', { timeout: 120000 }, async () => {
+  const r = await run({ anyWave: true });
+  assert.deepEqual(r.outsideBroadcast, { status: 200, code: undefined, far: 1, bob: 200, admin: 200 });
 });
 
 test('counterfactual: sending to every allied server, a settings change reaches the uninvited server', { timeout: 120000 }, async () => {
