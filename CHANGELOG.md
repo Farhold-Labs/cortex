@@ -5,6 +5,38 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.5] - 2026-12-26
+
+Two more high findings of the independent audit of 2026-12-24, both about people who could once read a wave, and a rule about broadcasting.
+
+### Security
+- **A wave's events are for people who can read the wave now (014, high).** The calendar asked whether someone had a participant row, which a ban from the wave's Community, or a narrowing that leaves them out, doesn't take away. They could go on reading its events and who was coming, answer them, and make new ones, which announced themselves in the wave.
+  - Reading, downloading and answering an event, the list of who was asked, the calendar and the subscribed calendar link all ask whether the person can read the wave (`canReadEvent()`).
+  - **Making an event in a wave, or moving one there, takes what a ping takes:** reading the wave, and being allowed to post in it (`POSTING_RESTRICTED` in a wave where only staff post). Saving an event that is already there doesn't ask again.
+  - **An event belongs to a wave only if it is the wave's.** A personal event could be saved with a wave's id, and showed in that wave's list.
+  - Changes, chasers and "a place opened up" go only to people who can still answer. Being invited, or having answered, stays on the record.
+  - **A subscribed calendar link stops with the account** (`403`) when it is disabled or banned, or its home server no longer vouches for it. It works again if they're let back.
+  - Reminders skip disabled and banned accounts. The check looked at whether they were online.
+- **The crawl bar announced private events to the whole server.** On its day, every event became an alert for everyone, with its title and description, personal events and private waves' events included. Now only the server's events do, and those published on a public page. Found while fixing 014; the audit didn't list it.
+- **A public wave that leaves its Community lets nobody back in (016, high).** Moving it out, deleting its channel or closing the Community makes it private to the people who have been in it, going by the same leftover rows: someone banned from the Community, or shut out of a restricted channel, could read and write in it again. Its maker was even added back. It now keeps only those who can read it at that moment.
+  - If its maker can't, the wave has no owner from then on. The people in it keep it.
+- **An admin broadcasts only a wave they can read** (`403 NOT_IN_WAVE`), and sends only such a wave again. Broadcasting opens a wave to everyone here and on allied servers, so an admin could open, and read, a private conversation they weren't in.
+- **The same goes for the other ways an admin can open a wave to others** (`403 NOT_IN_WAVE`): publishing it on the public portal, publishing its events, adding or changing an outgoing webhook, and giving a bot access to it. The portal screen offers only waves the admin can read; it named every private wave on the server. Any admin can still take a wave off the portal, turn off or delete a webhook, and take away a bot's access.
+- **Only someone who can read a wave can file it in a Community, or take it out.** The routes asked for authority over the wave, which every server moderator and admin has over all of them. One could file a private wave they weren't in into a Community of their own, and settle who sees it with themselves in and its people out. Found by the review of this release.
+  - **Putting a wave in a Community is its owner's to do** (`403 OWNER_ONLY`), as choosing who can see it has been since v2.185.4: from then on the Community's owners and admins decide that. Server moderators and admins can still file a wave that is open to everyone, and staff still move waves between channels of the same Community.
+  - **A wave in one Community can't be moved straight into another** (`409 IN_OTHER_COMMUNITY`); take it out first. Moved across, a wave open to its channel was shut to everyone in the Community it came from and open to everyone in the one it went to. A server moderator, or whoever started it, could do that without the first Community being asked. Taking it out asks that Community, goes in its audit log, and keeps the wave to the people in it.
+  - **Moving a wave to another channel asks the channel it leaves too,** as taking it out does. Only the one it was going to was asked.
+- **The crawl bar's birthdays are only of people who show theirs to everyone.** It announced those shown to contacts only, which is what an account starts with, and those of disabled and banned accounts. Found by the review.
+- **Email followers hear only of what is public.** They have no account, and go on following a wave that is taken off the portal, so its new events were still emailed to them. An event is now queued only if it is on a public page, and the digest asks again as it sends: what is no longer public, or was encrypted, deleted or has expired, is dropped. Their page of what they follow lists only waves on the portal, and none while the portal is off. Found by the review.
+
+### Tested
+- `tests/security-2-185-5.test.cjs` and `tests/federation-audience.test.cjs` run each against a real server, and again with the fix taken out, where the same checks come out the other way.
+
+### Upgrading
+- No migration and no dependency changes.
+- **Fewer birthdays on the crawl bar.** To have yours announced, set it to be shown to everyone.
+- Waves that left a Community before this release keep the people they have. If a public wave was moved out after someone was banned, look at who is in it.
+
 ## [2.185.4] - 2026-12-26
 
 Two more high findings of the independent audit of 2026-12-24, and a way to replace recovery codes for people who use emailed codes.

@@ -240,7 +240,10 @@ async function run({ stripped = false, botsUnchecked = false } = {}) {
     const made = await api('POST', '/api/admin/bots', { token: boss, body: { name: 'Reply bot', description: 'test', enableWebhook: true } });
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const bot = made.body.bot;
-    assert.equal((await api('POST', `/api/admin/bots/${bot.id}/permissions`, { token: boss, body: { waveId: w.id } })).status < 300, true, 'fixture: bot permission');
+    // Written to the store: since v2.185.5 an admin gives a bot only a wave they can read, and this is alice's.
+    const store = new (require(path.join(root, 'server/node_modules/better-sqlite3')))(dbPath);
+    store.prepare("INSERT INTO bot_permissions (id, bot_id, wave_id, can_post, can_read, granted_at, granted_by) VALUES ('perm-fixture', ?, ?, 1, 1, ?, 'u-alice')").run(bot.id, w.id, now);
+    store.close();
     const botPing = (parentId) => api('POST', '/api/bot/ping', { token: bot.apiKey, body: { waveId: w.id, content: 'from the bot', parentId } });
     const hook = (parentId) => api('POST', `/api/webhooks/${bot.id}/${bot.webhookSecret}`, { body: { waveId: w.id, content: 'from the hook', parentId } });
     const outcome = (res) => res.status === 201 ? 201 : (res.body?.code ?? res.status);
