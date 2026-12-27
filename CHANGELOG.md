@@ -5,6 +5,25 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.6] - 2026-12-27
+
+Server moderators and admins no longer see other people's personal events, nor those of waves they can't read. Finding 025 (medium) of the independent audit of 2026-12-24, and the admin event list, which the review of v2.185.5 pointed out.
+
+### Security
+- **Who is coming to an event, and guests' email addresses, are for moderators who can read the event** (025). The list and its spreadsheet asked only for the rank, so a moderator could read them for someone's personal event, or one in a private wave they weren't in.
+- **The admin event list shows the events the admin can read:** the server's, their own, and those of waves they can read. It listed everyone's, with descriptions and places. They are left out before the list is cut into pages, so a short page doesn't give away how many there are.
+- **Changing or running an event takes being able to read it** (`canManageEvent()`). A moderator who had an event's id could edit it, invite people to it, take its register or make it the server's, and was shown the event, or its guest list, in the answer. This covers the admin screen's own edit and delete too. Found while fixing 025; the audit didn't list it.
+  - A personal event is its maker's alone.
+  - Moderators and admins go on running the server's events, and those of any wave they can read.
+- **A guest's name can't be a formula in the spreadsheet** (025). Anyone can answer a public event under any name, and a spreadsheet runs a cell that starts with `=`, `+`, `-` or `@`. Such a cell now starts with an apostrophe, which makes it text.
+
+### Tested
+- `tests/security-2-185-6.test.cjs` runs each against a real server, and again with the fix taken out, where the same checks come out the other way.
+
+### Upgrading
+- No migration and no dependency changes.
+- **To help with an event in a private wave, staff now have to be in the wave.** An admin can still take a wave's events off the public pages without being in it.
+
 ## [2.185.5] - 2026-12-26
 
 Two more high findings of the independent audit of 2026-12-24, both about people who could once read a wave, and a rule about broadcasting.
