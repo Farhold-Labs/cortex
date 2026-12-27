@@ -14527,15 +14527,17 @@ app.delete('/api/admin/alert-subscriptions/:id', authenticateToken, guardAsyncRo
 
 // ============ Events Calendar Endpoints (v2.40.0) ============
 
-// Get all events (admin only)
+// The events this admin can read (admin only). It listed everyone's personal
+// events, and those of waves the admin isn't in (v2.185.6 [SECURITY]).
 app.get('/api/admin/events', authenticateToken, (req, res) => {
   const admin = db.findUserById(req.user.userId);
   if (!requireRole(admin, ROLES.ADMIN, res)) return;
 
   const { limit = 50, offset = 0 } = req.query;
   const events = db.getAllEvents({
-    limit: parseInt(limit, 10),
-    offset: parseInt(offset, 10)
+    limit: Math.max(parseInt(limit, 10) || 50, 1),
+    offset: Math.max(parseInt(offset, 10) || 0, 0),
+    visible: event => canReadEvent(event, admin.id),
   });
 
   res.json({ events });
@@ -14581,6 +14583,7 @@ app.put('/api/admin/events/:id', authenticateToken, (req, res) => {
   const eventId = req.params.id;
   const existing = db.getEvent(eventId);
   if (!existing) return res.status(404).json({ error: 'Event not found' });
+  if (!canManageEvent(existing, admin.id)) return res.status(403).json({ error: 'Cannot edit this event' });
 
   const { title, description, eventDate, recurrence, recurrenceEndDate, category } = req.body;
   const updates = {};
@@ -14614,6 +14617,7 @@ app.delete('/api/admin/events/:id', authenticateToken, (req, res) => {
   if (!event) {
     return res.status(404).json({ error: 'Event not found' });
   }
+  if (!canManageEvent(event, admin.id)) return res.status(403).json({ error: 'Cannot delete this event' });
 
   db.deleteEvent(eventId);
   console.log(`🗑️ Event deleted: "${event.title}" by ${admin.handle}`);
@@ -15114,18 +15118,17 @@ function eventOccurrenceDate(event, rawDate, res) {
 }
 
 /**
- * Who may run an event: invite people, chase non-responders, take the register.
- * The creator (for a wave's event, while they can read the wave), staff of the
- * wave it belongs to (v2.88.0 — so delegating a wave
- * delegates its events too, which is the whole point of that feature), or an
- * instance moderator.
+ * Who may run an event: change it, invite people, chase non-responders, take
+ * the register. Out of those who can read it: the creator, staff of the wave it
+ * belongs to (v2.88.0 — so delegating a wave delegates its events too, which is
+ * the whole point of that feature), or an instance moderator.
  */
 function canManageEvent(event, userId) {
-  if (!event) return false;
-  // v2.185.4 [SECURITY]: a wave's event is run by people who can read the
-  // wave. Who made it is no exception: someone removed from the wave could
-  // still change or delete its event, and read who is coming.
-  if (event.createdBy === userId && (event.scope !== 'wave' || canAccessWaveFromCache(event.waveId, userId))) return true;
+  // Whoever changes an event is shown it, and who is coming. So a wave's is run
+  // by people who can read the wave, its maker included (v2.185.4 [SECURITY]),
+  // and a personal one by its maker: being server staff opens neither (v2.185.6).
+  if (!event || !canReadEvent(event, userId)) return false;
+  if (event.createdBy === userId) return true;
   if (event.scope === 'wave' && event.waveId) {
     const wave = db.getWave(event.waveId);
     if (wave && canModerateWave(wave, userId)) return true;
@@ -18283,9 +18286,22 @@ app.delete('/api/public/events/rsvp/:token', publicRsvpCancelLimiter, (req, res)
   }
 });
 
+/**
+ * One cell of a CSV file. A spreadsheet runs a cell that starts like a formula,
+ * quoted or not, and a guest types their own name without an account. A leading
+ * apostrophe makes it text (v2.185.6 [SECURITY]). The full-width signs count:
+ * some spreadsheets read them as the plain ones.
+ */
+function csvCell(value) {
+  const text = String(value ?? '');
+  const safe = /^\s*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]|^[\t\r\n]/.test(text) ? `'${text}` : text;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 // GET /api/admin/events/:eventId/attendees — who has RSVP'd (moderator+)
 // Guest emails are personal data, so this is the only place they are ever
-// returned, and only to a moderator who can already see the wave.
+// returned, and only to a moderator who can already see the event. Nothing
+// checked the second half until v2.185.6 [SECURITY].
 app.get('/api/admin/events/:eventId/attendees', authenticateToken, (req, res) => {
   try {
     const staff = db.findUserById(req.user.userId);
@@ -18294,16 +18310,16 @@ app.get('/api/admin/events/:eventId/attendees', authenticateToken, (req, res) =>
     const eventId = sanitizeInput(req.params.eventId);
     const event = db.getEvent(eventId);
     if (!event) return res.status(404).json({ error: 'Event not found' });
+    if (!canReadEvent(event, staff.id)) return res.status(403).json({ error: 'Access denied' });
 
     // Members and guests together, so the list agrees with the counts.
     const guests = db.getAllRsvpsForEvent(eventId);
     const counts = db.getRsvpCountsCombined(eventId);
 
     if (req.query.format === 'csv') {
-      const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
       const rows = [
-        ['Name', 'Handle', 'Email', 'Party size', 'Status', 'Via', 'RSVP at'].map(esc).join(','),
-        ...guests.map(g => [g.name, g.handle || '', g.email || '', g.guestCount, g.status, g.via, g.createdAt].map(esc).join(',')),
+        ['Name', 'Handle', 'Email', 'Party size', 'Status', 'Via', 'RSVP at'].map(csvCell).join(','),
+        ...guests.map(g => [g.name, g.handle || '', g.email || '', g.guestCount, g.status, g.via, g.createdAt].map(csvCell).join(',')),
       ].join('\n');
       const filename = `rsvps-${eventId}.csv`.replace(/[^a-zA-Z0-9._-]/g, '');
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
