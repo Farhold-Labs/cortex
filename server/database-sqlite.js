@@ -14393,7 +14393,7 @@ export class DatabaseSQLite {
         senderPublicKey: row.sender_public_key,
         keyVersion: row.key_version,
         format: row.format || 1,
-        senderUserId: row.sender_user_id || null,
+        senderUserId: this.waveKeyWrapper(row),
         senderNode: row.sender_node || null,
         currentKeyVersion: row.current_key_version || 1
       };
@@ -14409,7 +14409,7 @@ export class DatabaseSQLite {
       senderPublicKey: row.sender_public_key,
       keyVersion: row.key_version,
       format: row.format || 1,
-      senderUserId: row.sender_user_id || null,
+      senderUserId: this.waveKeyWrapper(row),
       senderNode: row.sender_node || null,
       currentKeyVersion: row.current_key_version || 1
     };
@@ -14429,7 +14429,7 @@ export class DatabaseSQLite {
       senderPublicKey: row.sender_public_key,
       keyVersion: row.key_version,
       format: row.format || 1,
-      senderUserId: row.sender_user_id || null,
+      senderUserId: this.waveKeyWrapper(row),
       senderNode: row.sender_node || null,
       createdAt: row.created_at
     }));
@@ -14808,6 +14808,31 @@ export class DatabaseSQLite {
     return this.db.prepare('SELECT encrypted FROM waves WHERE id = ?').get(waveId)?.encrypted || 0;
   }
 
+  /**
+   * Who wrapped this wave key. Rows from before v2.153.0 name only the public
+   * key, so it's looked up among the keys people here have or had (v2.185.8):
+   * a hint for the device, which checks it for itself. Null: nobody known.
+   */
+  waveKeyWrapper(row) {
+    if (row.sender_user_id) return row.sender_user_id;
+    if ((row.format || 1) !== 1 || !row.sender_public_key) return null;
+    return this.db.prepare(`
+      SELECT user_id FROM user_key_statements WHERE encryption_key = ?
+      UNION ALL SELECT user_id FROM user_encryption_keys WHERE public_key = ? LIMIT 1
+    `).get(row.sender_public_key, row.sender_public_key)?.user_id || null;
+  }
+
+  /** Is anyone's copy of the wave's current key wrapped by a key that is nobody's? (v2.185.8) */
+  currentWaveKeyUntraced(waveId) {
+    return !!this.db.prepare(`
+      SELECT 1 FROM wave_encryption_keys wek
+      WHERE wek.wave_id = ? AND wek.key_version = ? AND wek.sender_user_id IS NULL AND COALESCE(wek.format, 1) = 1
+        AND NOT EXISTS (SELECT 1 FROM user_key_statements s WHERE s.encryption_key = wek.sender_public_key)
+        AND NOT EXISTS (SELECT 1 FROM user_encryption_keys k WHERE k.public_key = wek.sender_public_key)
+      LIMIT 1
+    `).get(waveId, this.getWaveKeyVersion(waveId));
+  }
+
   /** Everyone given the wave's current key. */
   currentWaveKeyHolders(waveId) {
     const version = this.getWaveKeyVersion(waveId);
@@ -14975,7 +15000,7 @@ export class DatabaseSQLite {
     `).all(userId).map(r => ({
       waveId: r.wave_id, keyVersion: r.key_version, encryptedWaveKey: r.encrypted_wave_key,
       senderPublicKey: r.sender_public_key, format: r.format || 1,
-      senderUserId: r.sender_user_id || null, senderNode: r.sender_node || null,
+      senderUserId: this.waveKeyWrapper(r), senderNode: r.sender_node || null,
       originWaveId: r.federation_state === 'participant' && r.origin_wave_id ? r.origin_wave_id : r.wave_id,
     }));
   }
@@ -15005,11 +15030,11 @@ export class DatabaseSQLite {
               .map(r => `${r.wave_id}:${r.key_version}`).sort();
             const sent = waveKeys.map(k => `${k.waveId}:${k.keyVersion}`).sort();
             if (held.length !== sent.length || held.some((h, i) => h !== sent[i])) fail('WAVE_KEYS_CHANGED');
-            const upd = this.db.prepare('UPDATE wave_encryption_keys SET encrypted_wave_key = ?, sender_public_key = ?, format = ?, sender_user_id = user_id, sender_node = NULL WHERE wave_id = ? AND user_id = ? AND key_version = ?');
+            const upd = this.db.prepare('UPDATE wave_encryption_keys SET encrypted_wave_key = ?, sender_public_key = ?, format = ?, sender_user_id = ?, sender_node = NULL WHERE wave_id = ? AND user_id = ? AND key_version = ?');
             const drop = this.db.prepare('DELETE FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version = ?');
             for (const k of waveKeys) {
               if (k.drop) drop.run(k.waveId, userId, k.keyVersion);
-              else upd.run(k.encryptedWaveKey, k.senderPublicKey, k.format || 1, k.waveId, userId, k.keyVersion);
+              else upd.run(k.encryptedWaveKey, k.senderPublicKey, k.format || 1, k.senderPublicKey === keys.publicKey ? userId : null, k.waveId, userId, k.keyVersion);
             }
           }
           this.db.prepare(`
@@ -19403,10 +19428,13 @@ export class DatabaseSQLite {
         // They still become a member — the invitation was genuine and refusing
         // it outright would strand someone who did nothing wrong. What they do
         // not get is authority nobody checked.
-        const grantable = role && canInviteConferRole(role).allowed
-            && canChooseRoleFor(this, invite.invited_by, userId, invite.community_id).allowed
-          ? role
-          : this.getCommunityRole(invite.community_id, 'member');
+        // v2.185.8: someone who left holding a role the inviter doesn't rank
+        // above comes back as they were. Signing in isn't asking for a role,
+        // so not even the member role is added for them.
+        const mayChoose = canChooseRoleFor(this, invite.invited_by, userId, invite.community_id).allowed;
+        const grantable = !mayChoose ? null
+          : role && canInviteConferRole(role).allowed ? role
+            : this.getCommunityRole(invite.community_id, 'member');
         if (grantable) this.grantCommunityRole(membershipId, grantable.id, { grantedBy: invite.invited_by, at: now });
 
         this.db.prepare(`

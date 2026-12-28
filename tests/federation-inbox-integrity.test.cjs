@@ -136,6 +136,8 @@ async function startServer(t, { patches = [], extra = '', seed = null } = {}) {
   const plain = setup.createWave({ title: 'Plain here', createdBy: 'host-user', privacy: 'private' });
   setup.db.prepare("UPDATE waves SET federation_state = 'origin' WHERE id = ?").run(plain.id);
   for (const n of ['member.example', 'other.example', 'relay.example']) setup.addWaveFederationNode(plain.id, n);
+  // pingBody()'s authors: one of its people on each (v2.185.8).
+  for (const n of ['member.example', 'other.example']) setup.addWaveRemoteMember(plain.id, { nodeName: n, handle: 'them', remoteUserId: `${n}-1` });
   if (seed) seed(setup.db);
   setup.db.close();
 
@@ -379,7 +381,9 @@ test('a message that can never be applied is refused, recorded with why, and not
 // --- Scenario 6: two copies at once (owner direction: don't rely on no await) --
 
 async function concurrent(t, patches, extra = '') {
-  const s = await startServer(t, { patches, extra });
+  // Someone else there stays, so their server is still in the wave for the second (v2.185.8).
+  const seed = (d) => d.prepare("INSERT INTO wave_remote_members (wave_id, node_name, handle, joined_at) SELECT id, 'member.example', 'stays', created_at FROM waves WHERE title = 'Hosted here'").run();
+  const s = await startServer(t, { patches, extra, seed });
   const env = `wave_member_left-${crypto.randomUUID()}`;
   const [a, b] = await Promise.all([s.send('member.example', leftBody(env, s.wave.id)), s.send('member.example', leftBody(env, s.wave.id))]);
   await s.settle(() => s.effects('wave_updated').length > 1, 1500);

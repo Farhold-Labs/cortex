@@ -121,6 +121,8 @@ test('a peer may only speak about waves it has joined, and only for its own user
     setup.db.prepare("UPDATE waves SET federation_state = 'origin' WHERE id = ?").run(hosted.id);
     setup.addWaveFederationNode(hosted.id, 'member.example');
     setup.addWaveFederationNode(hosted.id, 'relay.example');
+    // One of its people (v2.185.8: nobody is listed by posting).
+    setup.addWaveRemoteMember(hosted.id, { nodeName: 'member.example', handle: 'them', remoteUserId: 'them-1' });
 
     // W2: member.example's own wave, which we merely participate in. This is
     // the "one legitimate wave" an attacker uses as a foothold in 007.

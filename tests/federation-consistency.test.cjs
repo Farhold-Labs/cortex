@@ -236,6 +236,13 @@ if (lab.isolate(__filename)) {
 
   // ------------------------------------------------- S6: removed stays removed
 
+  // Since v2.185.8 only someone listed is heard, and nobody is listed by
+  // posting, which refuses these too. Out of the way, to test the removal record.
+  const ANYONE_POSTS = [
+    ['if (isOriginServer && !remoteAuthorListed(', 'if (false && isOriginServer && !remoteAuthorListed('],
+    ["            && (localWave.federationAudience === 'everyone' || db.getWaveRemoteMember(localWave.id, sourceNode.nodeName, author.handle))) {", '            ) {'],
+  ];
+
   async function lateRemovedPost(t, opts) {
     const L = await lab.createLab(t, { nodes: ['a', 'b'], users: { a: ['alice'], b: ['bob', 'bea'] }, ...opts });
     const w = await L.sharedWave({ origin: 'a', owner: 'alice', people: [['b', 'bob'], ['b', 'bea']] });
@@ -269,7 +276,7 @@ if (lab.isolate(__filename)) {
   cf('[3B S6] counterfactual: without the removal record, the late post puts him back', { timeout: 240000 }, async (t) => {
     const { listed } = await lateRemovedPost(t, { patches: { a: [[
       'if (isOriginServer && db.isWaveRemoteMemberRemoved(',
-      'if (false && isOriginServer && db.isWaveRemoteMemberRemoved(']] } });
+      'if (false && isOriginServer && db.isWaveRemoteMemberRemoved('], ...ANYONE_POSTS] } });
     assert.equal(listed, true);
   });
 
@@ -295,7 +302,7 @@ if (lab.isolate(__filename)) {
     assert.ok(servers.includes('b.example'), `b dropped from the wave while bea is in it: ${JSON.stringify(servers)}`);
   });
   cf('[3B S7] counterfactual: trusting "nobody left" drops the server', { timeout: 240000 }, async (t) => {
-    const servers = await lateLeft(t, { patches: { a: [['if (remaining === 0 && !stillThere)', 'if (remaining === 0)']] } });
+    const servers = await lateLeft(t, { patches: { a: [['  if (db.listWaveRemoteMembers(wave.id).some(m => m.node_name === nodeName)) return;\n', '']] } });
     assert.ok(!servers.includes('b.example'), JSON.stringify(servers));
   });
 
@@ -401,7 +408,7 @@ if (lab.isolate(__filename)) {
   });
   cf('[3B review] counterfactual: by handle alone, the unnamed and renamed posts are taken', { timeout: 240000 }, async (t) => {
     const { stored } = await removedUnnamed(t, {
-      patches: { a: [["if (isOriginServer && (typeof author?.handle !== 'string'", "if (false && isOriginServer && (typeof author?.handle !== 'string'"]] },
+      patches: { a: [["if (isOriginServer && (typeof author?.handle !== 'string'", "if (false && isOriginServer && (typeof author?.handle !== 'string'"], ANYONE_POSTS[0]] },
       filePatches: { a: { 'database-sqlite.js': [['AND (handle = ? OR (remote_user_id IS NOT NULL AND remote_user_id = ?))`)\n      .get(', 'AND (handle = ? OR ? IS NULL)`)\n      .get(']] } },
     });
     // Without an author at all the old code fails (and retries) rather than
@@ -825,7 +832,7 @@ if (lab.isolate(__filename)) {
   // Round 7: bob is the first on b to accept, so b has no copy until the
   // answer arrives. a commits, alice removes him before the held answer
   // reaches b, and b must end that membership although no copy exists.
-  const NO_COPY_LINE = "  if (!copy && !named) return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });";
+  const NO_COPY_LINE = "  if (!copy && !named) return { status: 404, body: { error: 'No such wave here', code: 'NO_COPY' } };";
   const RECORD_NAMED = "  if (named) {\n    db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'last_number', named);";
   const LEARN_NAMED = "    db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'last_number', named);\n";
   async function firstAcceptanceRemoved(t, opts = {}) {
@@ -862,12 +869,12 @@ if (lab.isolate(__filename)) {
     assert.equal(x.listed, false);
     assert.equal(x.bInWave, false, 'b still one of the wave\'s servers with nobody there');
   });
-  cf('[3B review r7] counterfactual: without a copy the removal is refused, and the late answer brings him in', { timeout: 240000 }, async (t) => {
+  cf('[3B review r7] counterfactual: without a copy the removal is not recorded there, and the late answer brings him in', { timeout: 240000 }, async (t) => {
     // As in round 6: recorded only where a copy exists, and refused without one.
     const x = await firstAcceptanceRemoved(t, { patches: { b: [
       [RECORD_NAMED, RECORD_NAMED.replace('if (named)', 'if (named && copy)')],
       [NO_COPY_LINE, NO_COPY_LINE.replace('!copy && !named', '!copy')]] } });
-    assert.equal(x.removal, 502, JSON.stringify(x));
+    assert.equal(x.removal, 200, JSON.stringify(x)); // his server's refusal no longer stops it (v2.185.8)
     assert.equal(x.late, 200, JSON.stringify(x));
     assert.equal(x.bobInCopy, true);
   });
@@ -876,7 +883,7 @@ if (lab.isolate(__filename)) {
   // of his (b answers a new invitation on its own: he is in its copy). The
   // newer membership stays on both servers, and alice is told to try again.
   const SUPERSEDED_LINE = 'if (named && (state.accepted_number > named';
-  const ORIGIN_SUPERSEDED = '  if (answer.body?.superseded === true) return changed();\n';
+  const ORIGIN_SUPERSEDED = '  if (answer?.body?.superseded === true) return changed();\n';
   const ORIGIN_NAMED = '    if (member && membershipNumber && member.membership_number !== membershipNumber\n'
     + '        && !(isMembershipNumber(member.membership_number) && member.membership_number <= endedThrough)) return false;\n';
   async function crossedRemoval(t, opts = {}) {

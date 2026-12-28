@@ -210,9 +210,12 @@ async function run({ anyServerRemoves = false, copyCreatorRemoves = false } = {}
     await settle();
     r.joined = { travellers: await travellers(g.id), name: (await wave(alice, g.id)).travellers?.[0]?.displayName,
       synced: near.of('wave_broadcast').length, still: (await wave(alice, g.id)).privacy };
-    // Someone there who joined before anyone recorded it, seen when they post.
+    // Someone there who never accepted an invitation: their server can't put
+    // them in the wave by sending a message of theirs (v2.185.8).
     await send('new_ping', { originWaveId: g.id, ping: { id: 'yan-1', content: 'hello', createdAt: now }, author: { id: 'u-yan', handle: 'yan', displayName: 'Yan', nodeName: 'near.example' } }, 'near.example');
     r.seen = await travellers(g.id);
+    r.yanInvited = (await api('POST', `/api/waves/${g.id}/invite-federated`, { token: alice, body: { participants: ['@yan@near.example'] } })).status;
+    await signed('near.example', '/api/federation/wave-invitations/answer', { originWaveId: g.id, handle: 'yan', accepted: true, user: { id: 'u-yan', displayName: 'Yan' } });
     // A server not in the wave says yan left; then near says so.
     await send('wave_member_left', { originWaveId: g.id, handle: 'yan', remaining: 0 }, 'far.example');
     r.forgedLeave = await travellers(g.id);
@@ -297,8 +300,9 @@ test('groups and travellers', { timeout: 120000 }, async (t) => {
     assert.deepEqual(r.joined, { travellers: ['zed@near.example'], name: 'Zed', synced: 1, still: 'group' });
   });
 
-  await t.test('someone who joined before it was recorded is listed when they post', () => {
-    assert.deepEqual(r.seen, ['yan@near.example', 'zed@near.example']);
+  await t.test('nobody is listed by posting: they are invited and accept', () => {
+    assert.deepEqual(r.seen, ['zed@near.example']);
+    assert.equal(r.yanInvited, 200);
   });
 
   await t.test('a server can say only that its own people left', () => {

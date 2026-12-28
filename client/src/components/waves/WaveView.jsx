@@ -1233,7 +1233,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           messageBody = { ...messageBody, ...(await sealPing(e2ee, waveData, content)) };
         } catch (encryptErr) {
           console.error('Failed to encrypt message:', encryptErr);
-          showToast(formatError(e2ee.isUnlocked && encryptErr.code !== 'KEY_PENDING' ? 'Failed to encrypt message' : encryptErr.message), 'error');
+          showToast(formatError(e2ee.isUnlocked && !['KEY_PENDING', 'KEY_UNPROVEN'].includes(encryptErr.code) ? 'Failed to encrypt message' : encryptErr.message), 'error');
           userActionInProgressRef.current = false;
           return;
         }
@@ -1434,7 +1434,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           };
         } catch (encryptErr) {
           console.error('Failed to encrypt message:', encryptErr);
-          showToast(formatError(e2ee.isUnlocked && encryptErr.code !== 'KEY_PENDING' ? 'Failed to encrypt message' : encryptErr.message), 'error');
+          showToast(formatError(e2ee.isUnlocked && !['KEY_PENDING', 'KEY_UNPROVEN'].includes(encryptErr.code) ? 'Failed to encrypt message' : encryptErr.message), 'error');
           setUploadingMedia(false);
           setMediaUploadStatus('');
           return;
@@ -1607,7 +1607,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           body = await sealPing(e2ee, waveData, editContent);
         } catch (encryptErr) {
           console.error('Failed to encrypt edited message:', encryptErr);
-          showToast(e2ee.isUnlocked && encryptErr.code !== 'KEY_PENDING' ? 'Failed to encrypt message' : encryptErr.message, 'error');
+          showToast(e2ee.isUnlocked && !['KEY_PENDING', 'KEY_UNPROVEN'].includes(encryptErr.code) ? 'Failed to encrypt message' : encryptErr.message, 'error');
           userActionInProgressRef.current = false;
           return;
         }
@@ -2521,8 +2521,8 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                 <button
                   onClick={async () => {
                     try {
-                      await fetchAPI(`/waves/${wave.id}/travellers/${encodeURIComponent(t.address)}`, { method: 'DELETE' });
-                      showToast(`@${t.address} removed`, 'success');
+                      const done = await fetchAPI(`/waves/${wave.id}/travellers/${encodeURIComponent(t.address)}`, { method: 'DELETE' });
+                      showToast(done?.pending ? `@${t.address} removed here. Their server hasn't confirmed it yet.` : `@${t.address} removed`, 'success');
                       loadWave(true);
                     } catch (err) {
                       showToast(err?.data?.error || err.message || 'Could not remove them', 'error');
