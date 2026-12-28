@@ -135,7 +135,7 @@ Cortex implements rate limiting to prevent abuse. Rate limits are tracked in mem
 | **GIF Search** | 30 | 1 minute | `RATE_LIMIT_GIF_MAX` |
 | **oEmbed** | 30 | 1 minute | `RATE_LIMIT_OEMBED_MAX` |
 
-**Wrong passwords while signed in** is one count for every route that asks for the password: `/api/auth/step-up`, `/api/auth/refresh`, `/api/auth/reauth`, `/api/cross-port/approve`, `/api/account/delete`, `/api/auth/mfa/totp/disable`, `/api/auth/mfa/email/disable/request` and `/api/profile/password`. Any refused request counts, a successful one doesn't. Over it, each answers `429`; the session goes on, and signing in isn't affected. Wrong passwords at `/api/auth/reauth` count towards the account lock as well.
+**Wrong passwords while signed in** is one count for every route that asks for the password: `/api/auth/step-up`, `/api/auth/refresh`, `/api/auth/reauth`, `/api/cross-port/approve`, `/api/account/delete`, `/api/auth/mfa/totp/disable`, `/api/auth/mfa/email/disable/request`, `/api/auth/mfa/recovery/email-code`, `/api/auth/mfa/recovery/regenerate` and `/api/profile/password`. Any refused request counts, a successful one doesn't. Over it, each answers `429`; the session goes on, and signing in isn't affected. Wrong passwords at `/api/auth/reauth` and the two recovery code routes count towards the account lock as well.
 
 ### Rate Limit Headers
 
@@ -5217,7 +5217,7 @@ What Manage Community uses beyond the routes it always had. Role grants and revo
 |---|---|---|---|
 | GET | `/api/communities/:id/members` | `member.view` | adds `q` (up to 64 characters, matched as plain text against handle and display name, so `%` and `_` are characters) and `staff=1` (only members holding a role above `member`: owner, admins, moderators). Both filter in the query, so they cover the whole membership; `total` counts the filtered set |
 | GET | `/api/communities/:id` | anyone who may discover it | adds `myRoles`: your own roles there, `[{ id, name, priority }]`, highest first, or `[]` if you are not a member |
-| PUT / DELETE | `/api/communities/:id/members/:userId/roles/:roleId` | `member.roles` | unchanged rules: you grant only roles below your own priority whose capabilities you hold, and revoke only from people below you. Since v2.185.7 you also grant only to active members below you (`403` for yourself, a peer or someone above; `404` for someone who left). So an owner appoints admins, and an admin appoints moderators. Both now push `community_roles_changed` (`{ communityId }`) to the person whose roles changed, so their app re-reads its channel list |
+| PUT / DELETE | `/api/communities/:id/members/:userId/roles/:roleId` | `member.roles` | unchanged rules: you grant only roles below your own priority whose capabilities you hold, and revoke only from people below you. Since v2.185.7 you also grant only to active members below you (`403` for yourself, a peer or someone above; `404` for someone who left). The same holds however the role arrives: `POST /api/communities/:id/members` for an active member returns `200` with the membership and changes nothing, `POST /api/communities/join` by an active member returns the community without using the invite or giving its role, and a wave review's `make_role` names peers and those above in the wave instead of giving them the role. So an owner appoints admins, and an admin appoints moderators. Both now push `community_roles_changed` (`{ communityId }`) to the person whose roles changed, so their app re-reads its channel list |
 
 ## Community powers (v2.140.0)
 

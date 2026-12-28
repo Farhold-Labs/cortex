@@ -5461,7 +5461,10 @@ function endCommunityWaveAppointments(communityId, userId) {
 // v2.27.0: Cache-based wave access check (replaces db.canAccessWave)
 function canAccessWaveFromCache(waveId, userId) {
   const wave = db.getWave(waveId);
-  if (!wave) return false;
+  return !!wave && waveAdmits(wave, userId);
+}
+/** The same, for someone holding the wave as it is now. */
+function waveAdmits(wave, userId) {
   // v2.128.0: a public wave in a Community channel follows the channel —
   // participant rows do not count (see db.channelPublicWaveVisible).
   const inChannel = db.channelPublicWaveVisible?.(wave, userId);
@@ -5472,7 +5475,7 @@ function canAccessWaveFromCache(waveId, userId) {
   // copy used to be readable by every account on the receiving server.
   if ((wave.privacy === 'crossServer' || wave.privacy === 'cross-server') && wave.federationAudience === 'everyone') return true;
   if ((wave.privacy === 'group' || wave.privacy === 'crew') && wave.groupId) return db.isGroupMember(wave.groupId, userId);
-  return participation.isParticipant(waveId, userId);
+  return participation.isParticipant(wave.id, userId);
 }
 
 // Push subscription helpers - use crypto cache for SQLite, fallback to db methods for JSON (v2.22.0)
@@ -5518,6 +5521,9 @@ const crewMembership = {
     const result = USE_SQLITE
       ? crewMembershipCrypto.removeMember(crewId, userId)
       : db.removeGroupMember(crewId, userId);
+    // Its waves' participant rows went with it; the list in memory follows
+    // (v2.185.7 [SECURITY]: it kept them until the next restart).
+    for (const waveId of db.groupWaveIds?.(crewId) || []) participation.syncWaveFromDb(waveId);
     // v2.143.0 — leaving a crew is leaving its waves.
     const encryptedCrewWaves = db.db?.prepare?.('SELECT id FROM waves WHERE crew_id = ? AND encrypted != 0').all(crewId).map(r => r.id) || [];
     if (encryptedCrewWaves.length) notifyRekeyNeeded(encryptedCrewWaves);
@@ -7499,7 +7505,7 @@ app.get('/api/account/export', authenticateToken, accountLimiter, (req, res) => 
 });
 
 // Delete account (requires password confirmation)
-app.post('/api/account/delete', authenticateToken, accountLimiter, passwordGuessLimiter, async (req, res) => {
+app.post('/api/account/delete', authenticateToken, accountLimiter, passwordCheckLimiter, async (req, res) => {
   try {
     const { password } = req.body;
 
@@ -7887,7 +7893,7 @@ app.post('/api/auth/mfa/totp/verify', authenticateToken, mfaLimiter, (req, res) 
 });
 
 // Disable TOTP (requires password and current TOTP code)
-app.post('/api/auth/mfa/totp/disable', authenticateToken, mfaLimiter, passwordGuessLimiter, async (req, res) => {
+app.post('/api/auth/mfa/totp/disable', authenticateToken, mfaLimiter, passwordCheckLimiter, async (req, res) => {
   try {
     const { password, code } = req.body;
     if (!password || !code) {
@@ -8034,7 +8040,7 @@ app.post('/api/auth/mfa/email/verify-setup', authenticateToken, mfaLimiter, (req
 });
 
 // Request email MFA disable - sends verification code (step 1)
-app.post('/api/auth/mfa/email/disable/request', authenticateToken, mfaLimiter, passwordGuessLimiter, async (req, res) => {
+app.post('/api/auth/mfa/email/disable/request', authenticateToken, mfaLimiter, passwordCheckLimiter, async (req, res) => {
   try {
     const { password } = req.body;
     if (!password) {
@@ -8174,7 +8180,7 @@ async function mfaPasswordRefusal(user, password) {
 // New recovery codes for someone who uses emailed codes (v2.185.4): the first
 // step, which sends one. Until now only an authenticator's code was taken, so
 // anyone with emailed codes alone could never replace their recovery codes.
-app.post('/api/auth/mfa/recovery/email-code', authenticateToken, mfaLimiter, async (req, res) => {
+app.post('/api/auth/mfa/recovery/email-code', authenticateToken, mfaLimiter, passwordCheckLimiter, async (req, res) => {
   try {
     const user = db.findUserById(req.user.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
@@ -8200,7 +8206,7 @@ app.post('/api/auth/mfa/recovery/email-code', authenticateToken, mfaLimiter, asy
 
 // Regenerate recovery codes (requires password + one MFA method that is on:
 // `totp` with its code, or `email` with the code and challenge from above)
-app.post('/api/auth/mfa/recovery/regenerate', authenticateToken, mfaLimiter, async (req, res) => {
+app.post('/api/auth/mfa/recovery/regenerate', authenticateToken, mfaLimiter, passwordCheckLimiter, async (req, res) => {
   try {
     const { password, mfaCode, mfaMethod, challengeId } = req.body;
     const user = db.findUserById(req.user.userId);
@@ -9904,7 +9910,7 @@ app.get('/api/media/:filename', authenticateToken, async (req, res) => {
 // who already got in, so it has to evict them, always (CORTEX-SEC-015): the
 // new password and the end of the other logins are one transaction, and if
 // that can't be done nothing changes and the answer says so.
-app.post('/api/profile/password', authenticateToken, passwordGuessLimiter, async (req, res) => {
+app.post('/api/profile/password', authenticateToken, passwordCheckLimiter, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body || {};
     const userId = req.user.userId;
@@ -24522,9 +24528,10 @@ app.delete('/api/groups/:id/members/:userId', authenticateToken, (req, res) => {
     return res.status(403).json({ error: 'Access denied' });
   }
 
-  if (!crewMembership.removeMember(groupId, userId)) {
-    return res.status(404).json({ error: 'Member not found' });
-  }
+  if (!db.isGroupMember(groupId, userId)) return res.status(404).json({ error: 'Member not found' });
+  // As when they leave from one of its waves: the others are told, and so are
+  // they, so that their app closes the waves (v2.185.7).
+  leaveGroup(groupId, userId, req.user.userId);
   res.json({ success: true });
 });
 
@@ -24764,7 +24771,7 @@ app.post('/api/profile/videos/:id/reply', authenticateToken, (req, res) => {
       // Create notification for video author
       try {
         const replyUser = db.findUserById(userId);
-        db.createNotification({
+        if (shouldCreateNotification(result.videoAuthorId, 'burst', result.wave.id)) db.createNotification({
           userId: result.videoAuthorId,
           type: 'burst',
           waveId: result.wave.id,
@@ -26377,7 +26384,9 @@ app.post('/api/calls', authenticateToken, callLimiter, (req, res) => {
   const kind = req.body?.kind === 'video' ? 'video' : req.body?.kind === 'audio' ? 'audio' : null;
   if (!calleeId || !kind) return res.status(400).json({ error: 'to and kind (audio or video) are required' });
   if (calleeId === callerId) return res.status(400).json({ error: 'You cannot call yourself' });
-  if (!db.findUserById(calleeId) || !db.isMutualContact(callerId, calleeId) || db.isBlocked(callerId, calleeId)) {
+  const callee = db.findUserById(calleeId);
+  // A disabled or banned account is not rung (v2.185.7), and the answer doesn't say so.
+  if (!callee || (callee.accountStatus || 'active') !== 'active' || !db.isMutualContact(callerId, calleeId) || db.isBlocked(callerId, calleeId)) {
     return res.status(403).json({ error: 'You can only call people who have you as a contact too', code: 'NOT_CONTACTS' });
   }
   if (db.liveDirectCallFor(callerId)) {
@@ -27015,6 +27024,7 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
     return res.status(403).json(SERVER_PUBLIC_REFUSAL);
   }
 
+  const before = audienceChanges ? waveMemberIds(wave) : [];
   if (audienceChanges && !inCommunityChannel && ['private', 'group', 'crossServer', 'public'].includes(privacy)) {
     let groupId = null;
     if (privacy === 'group') {
@@ -27117,7 +27127,14 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
 
   // Re-fetch wave to get updated state
   wave = db.getWave(waveId);
-  if (audienceChanges) endLostAppointments(waveId);
+  if (audienceChanges) {
+    endLostAppointments(waveId);
+    // Whoever it no longer admits hears that, and nothing after it (v2.185.7).
+    for (const uid of before) {
+      if (!waveAdmits(wave, uid)) broadcastToUser(uid, { type: 'removed_from_wave', wave: { id: waveId, title: wave.title }, removedBy: req.user.userId });
+    }
+    if (wave.encrypted) notifyRekeyNeeded([waveId]);
+  }
 
   broadcastToWave(waveId, { type: 'wave_updated', wave });
   res.json(wave);
@@ -28384,7 +28401,7 @@ function waveJoinRefusal(wave, inviterId, inviteeId) {
   // in its crew). A leftover participant row is not being in it.
   const already = db.isNarrowedChannelWave(wave)
     ? db.isWaveAudienceUser(wave.id, inviteeId) || (isGroupWave(wave) && db.isGroupMember(wave.groupId, inviteeId))
-    : participation.isParticipant(wave.id, inviteeId) || (isGroupWave(wave) && db.isGroupMember(wave.groupId, inviteeId));
+    : isGroupWave(wave) ? db.isGroupMember(wave.groupId, inviteeId) : participation.isParticipant(wave.id, inviteeId);
   if (already) {
     return { status: 400, error: 'Already in this wave', code: 'ALREADY_PARTICIPANT' };
   }
@@ -29154,9 +29171,11 @@ app.post('/api/waves/:id/participants', authenticateToken, inviteLimiter, async 
       return res.status(403).json({ error: 'Only wave creator can add participants to private waves' });
     }
 
-    // A participant, or anyone in a group wave's group (v2.132.0).
-    const inGroup = isGroupWave(wave) && db.isGroupMember(wave.groupId, req.user.userId);
-    if (!participation.isParticipant(waveId, req.user.userId) && !inGroup) {
+    // A participant, or for a group wave anyone in its group (v2.132.0), and
+    // only them (v2.185.7 [SECURITY]): someone it no longer admits could
+    // still bring people into it, and into the group.
+    if (!canAccessWaveFromCache(waveId, req.user.userId)
+        || (!isGroupWave(wave) && !participation.isParticipant(waveId, req.user.userId))) {
       return res.status(403).json({ error: 'You must be a participant to add others' });
     }
   }
@@ -32540,15 +32559,21 @@ app.post('/api/communities/:id/members', authenticateToken, apiLimiter, (req, re
     return res.status(409).json({ error: 'That person is banned from this community' });
   }
 
+  // Already in: nothing to add. It gave them the member role again, which is
+  // giving a role (v2.185.7 [SECURITY]).
+  const present = db.getCommunityMembership(req.params.id, user.id);
+  if (present?.state === 'active') return res.json({ membership: present });
+
   if (!requireRoomFor(res, db, 'member', req.params.id)) return;
   if (!chargeCommunityMutation(req, res, req.params.id)) return;
 
+  const mayGive = communityAuthz.canChooseRoleFor(db, req.user.userId, user.id, req.params.id).allowed;
   inCommunityTransaction(() => {
     const membershipId = db.addCommunityMember(req.params.id, user.id, {
       state: 'active', invitedBy: req.user.userId,
     });
     const memberRole = db.getCommunityRole(req.params.id, 'member');
-    if (memberRole) db.grantCommunityRole(membershipId, memberRole.id, { grantedBy: req.user.userId });
+    if (memberRole && mayGive) db.grantCommunityRole(membershipId, memberRole.id, { grantedBy: req.user.userId });
 
     db.logCommunityAudit(req.params.id, {
       actorId: req.user.userId, action: 'member.add', targetType: 'user', targetId: user.id,
@@ -33545,7 +33570,10 @@ function waveMemberIds(wave) {
   // v2.134.0: a narrowed Community wave admits its audience, not its rows.
   const narrowed = db.narrowedWaveMemberIds(wave);
   if (narrowed) return narrowed;
-  const ids = new Set(participation.getWaveParticipants(wave.id));
+  // A crew wave's people are its crew. Rows left from before it was theirs
+  // admit nobody (v2.185.7 [SECURITY]): counted here, they were handed the
+  // wave's new encryption keys and put into the role a review makes.
+  const ids = new Set(isGroupWave(wave) ? [] : participation.getWaveParticipants(wave.id));
   if ((wave.privacy === 'group' || wave.privacy === 'crew') && wave.groupId) {
     for (const m of db.getGroupMembers(wave.groupId)) ids.add(m.id);
   }
@@ -33799,25 +33827,30 @@ app.post('/api/communities/:id/waves/:waveId/review', authenticateToken, apiLimi
     role = { name };
   }
 
+  // The role goes to those it could be given to by hand. Anyone else keeps the
+  // wave by name (v2.185.7 [SECURITY]): the decider, their peers and those above.
+  const mayGive = (uid) => communityAuthz.canChooseRoleFor(db, req.user.userId, uid, req.params.id).allowed;
   let invited = 0;
   const result = inCommunityTransaction(() => {
+    const byName = role ? [...inside, ...outside].filter(uid => !mayGive(uid)) : [];
     if (role) {
       const memberRole = db.getCommunityRole(req.params.id, 'member');
       role = db.createCommunityRole(req.params.id, { name: role.name, priority: memberRole?.priority ?? 100, permissions: [] });
       for (const uid of inside) {
         const m = db.getCommunityMembership(req.params.id, uid);
-        if (m?.state === 'active') db.grantCommunityRole(m.id, role.id, { grantedBy: req.user.userId });
+        if (m?.state === 'active' && !byName.includes(uid)) db.grantCommunityRole(m.id, role.id, { grantedBy: req.user.userId });
       }
     }
     const named = new Set([req.user.userId]);
-    if (!role) inside.forEach(uid => named.add(uid));
+    inside.forEach(uid => { if (!role || byName.includes(uid)) named.add(uid); });
     const invitedIds = [];
     if (invite) {
       for (const uid of outside) {
-        if (inviteToCommunity(req.params.id, uid, req.user.userId, { roleId: role?.id || null })) {
+        const roleId = role && !byName.includes(uid) ? role.id : null;
+        if (inviteToCommunity(req.params.id, uid, req.user.userId, { roleId })) {
           invitedIds.push(uid);
           // A hand-picked wave names them now; they see it once they accept.
-          if (!role) named.add(uid);
+          if (!roleId) named.add(uid);
         }
       }
     }
@@ -34420,9 +34453,13 @@ app.post('/api/communities/join', authenticateToken, communityJoinLimiter, (req,
   // enforced on the two paths where staff add people and on open join, and
   // omitted on the one path that scales — an invite with unlimited uses,
   // handed around. A ceiling only some doors respect is not a ceiling.
+  //
+  // Someone already in is let in, as at the open door, and that is all: the
+  // link isn't used up, and its role isn't given (v2.185.7 [SECURITY]). It
+  // doesn't say what the role is, or what a channel denies it.
   const alreadyIn = db.getCommunityMembership(invite.community_id, req.user.userId);
-  if (!(alreadyIn && alreadyIn.state === 'active') &&
-      !requireRoomFor(res, db, 'member', invite.community_id)) return;
+  if (alreadyIn && alreadyIn.state === 'active') return res.json({ community });
+  if (!requireRoomFor(res, db, 'member', invite.community_id)) return;
 
   // Atomic. The guard is in the UPDATE's WHERE clause, so concurrent redeemers
   // of a single-use invite cannot both win (threat model I-2).
@@ -34441,7 +34478,9 @@ app.post('/api/communities/join', authenticateToken, communityJoinLimiter, (req,
 
     // Re-checked at redemption, not only at minting: the role may have been
     // edited into something administrative since the invite was created.
-    if (role && communityAuthz.canInviteConferRole(role).allowed) {
+    // Nor is it chosen for someone who comes back to a rank of their own.
+    if (role && communityAuthz.canInviteConferRole(role).allowed
+        && communityAuthz.canChooseRoleFor(db, invite.created_by, req.user.userId, invite.community_id).allowed) {
       db.grantCommunityRole(membershipId, role.id, { grantedBy: invite.created_by });
     } else {
       const fallback = db.getCommunityRole(invite.community_id, 'member');
@@ -34945,7 +34984,7 @@ wss.on('connection', (ws, req) => {
         if (!wave) return;
 
         const participant = db.getWaveParticipants(waveId).find(p => p.id === userId);
-        if (!participant) return; // User not in wave
+        if (!participant || !waveAdmits(wave, userId)) return; // User not in wave
 
         // Broadcast to other users in the wave
         broadcastToWave(waveId, {
@@ -35697,8 +35736,11 @@ function isHiddenFor(userId, waveId) {
 }
 function quietIfHidden(userId, notice) {
   if (!isHiddenFor(userId, notice?.waveId)) return notice;
-  const { preview, message, ...rest } = notice;
-  return { ...rest, title: 'Cortex', body: 'New activity on the cortex' };
+  // What opens it when tapped, and nothing about who or what: the rest is
+  // left out by not being named here. A push to a phone passes through Google
+  // in the clear.
+  const { id, type, waveId, pingId, messageId, url, tag, groupKey, silent, createdAt } = notice;
+  return { id, type, waveId, pingId, messageId, url, tag, groupKey, silent, createdAt, title: 'Cortex', body: 'New activity on the cortex' };
 }
 
 // Extract @mentions from content - matches @handle patterns
@@ -36213,19 +36255,15 @@ function broadcastToWave(waveId, message, excludeWs = null) {
   if (narrowed) recipients = narrowed;
 
   // For public waves, all connected users (they can see it in their list).
-  // A public wave in a Community channel only reaches those who may see the
-  // channel (v2.128.0); that includes dropping participants who may not.
   if (wave.privacy === 'public') {
     clients.forEach((_, userId) => recipients.add(userId));
   }
-  if (wave.privacy === 'public' && wave.channelId) {
-    for (const userId of [...recipients]) {
-      if (db.channelPublicWaveVisible(wave, userId) === false) recipients.delete(userId);
-    }
-  }
 
   for (const userId of recipients) {
-    if (clients.has(userId)) {
+    // Whoever is listed above, only those who can read the wave now (v2.185.7
+    // [SECURITY]): participant rows outlast a wave being given to a crew. For a
+    // public wave in a Community channel, those who may see it (v2.128.0).
+    if (clients.has(userId) && waveAdmits(wave, userId)) {
       for (const ws of clients.get(userId)) {
         // Skip the excluded WebSocket connection (e.g., the sender)
         if (excludeWs && ws === excludeWs) continue;
@@ -36253,6 +36291,9 @@ async function sendPushNotification(userId, payload) {
   // as a side effect of muting a chatty wave would be a nasty surprise.
   if (payload?.waveId && payload?.type !== 'calendar_reminder'
       && db.isWaveMuted && db.isWaveMuted(userId, payload.waveId)) return;
+  // Nor does anything reach an account that was disabled or banned (v2.185.7).
+  const pushUser = db.findUserById(userId);
+  if (!pushUser || (pushUser.accountStatus || 'active') !== 'active') return;
   payload = quietIfHidden(userId, payload);
 
   const subscriptions = pushSubs.getSubscriptions(userId);
@@ -36266,7 +36307,6 @@ async function sendPushNotification(userId, payload) {
   // Include suppressWhileFocused in push payload so the service worker can
   // respect the user's preference when the app is visible. Default true
   // (suppress) to preserve existing behaviour for users who haven't changed it.
-  const pushUser = db.findUserById(userId);
   const pushPrefs = resolveNotificationPreferences(pushUser);
   const enrichedPayload = {
     ...payload,
@@ -36444,7 +36484,9 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
   for (const userId of recipients) {
     // Skip the excluded user (usually the message sender)
     if (excludeUserId && userId === excludeUserId) continue;
-    // Nor an account that was disabled or banned (v2.185.7).
+    // Nor anyone who can't read the wave now, whatever row they still have,
+    // nor an account that was disabled or banned (v2.185.7 [SECURITY]).
+    if (!waveAdmits(wave, userId)) continue;
     const pushUser = db.findUserById(userId);
     if (!pushUser || (pushUser.accountStatus || 'active') !== 'active') continue;
 

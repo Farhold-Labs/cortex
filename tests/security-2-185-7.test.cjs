@@ -49,8 +49,8 @@ async function startServer(t, { patch = [], patchDb = [], patchAuthz = [], seed,
   rewrite('server.js', patch, `
 server.on('listening', () => console.log('T21857_PORT=' + server.address().port));
 // What would leave the server, printed instead of sent.
-webpush.sendNotification = async (sub, payload) => { const { title, body } = JSON.parse(payload); console.log('T21857_OUT=' + JSON.stringify({ via: 'push', to: sub.endpoint.split('/').pop(), text: title + ' | ' + body })); };
-Object.assign(getEmailService(), { isConfigured: () => true, sendEmail: async (m) => { console.log('T21857_OUT=' + JSON.stringify({ via: 'email', to: m.to.split('@')[0], text: m.subject + ' | ' + m.html })); return { success: true }; } });
+webpush.sendNotification = async (sub, payload) => { const { title, body } = JSON.parse(payload); console.log('T21857_OUT=' + JSON.stringify({ via: 'push', to: sub.endpoint.split('/').pop(), text: title + ' | ' + body, whole: payload })); };
+Object.assign(getEmailService(), { configured: true, isConfigured: () => true, sendEmail: async (m) => { console.log('T21857_OUT=' + JSON.stringify({ via: 'email', to: m.to.split('@')[0], text: m.subject + ' | ' + m.html })); return { success: true }; } });
 `);
   rewrite('database-sqlite.js', patchDb);
   rewrite('lib/communities/authorize.js', patchAuthz);
@@ -59,7 +59,7 @@ Object.assign(getEmailService(), { isConfigured: () => true, sendEmail: async (m
   const { DatabaseSQLite } = await import('../server/database-sqlite.js');
   const db = new DatabaseSQLite({ dbPath });
   const hash = serverRequire('bcryptjs').hashSync(PASSWORD, 4);
-  for (const id of ['ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'staff', 'chief']) db.createUser({ id, handle: id, email: `${id}@example.test`, passwordHash: hash, displayName: id });
+  for (const id of ['ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'hal', 'ivy', 'staff', 'chief']) db.createUser({ id, handle: id, email: `${id}@example.test`, passwordHash: hash, displayName: id });
   db.db.prepare("UPDATE users SET role = 'user', is_admin = 0").run();
   db.db.prepare("UPDATE users SET role = 'moderator' WHERE id = 'staff'").run();
   db.db.prepare("UPDATE users SET role = 'admin', is_admin = 1 WHERE id = 'chief'").run();
@@ -198,6 +198,7 @@ test('[015] counterfactual: a disabled account goes on hearing everything', T, a
 });
 
 const LIVE_STANDING = "    if (!pushUser || (pushUser.accountStatus || 'active') !== 'active') continue;\n";
+const NO_PUSH = "  if (!pushUser || (pushUser.accountStatus || 'active') !== 'active') return;\n";
 /** Who hears that bob went live, once cat is banned from the Community or disabled. */
 const goLive = async (s, how) => {
   const tk = await listeners(s);
@@ -216,7 +217,7 @@ test('[015] nor that someone went live there', T, async (t) => {
   for (const how of ['banned', 'disabled']) assert.deepEqual(await goLive(await startServer(t), how), ['dan'], how);
 });
 test('[015] counterfactual: unasked, a disabled account is', T, async (t) => {
-  assert.deepEqual(await goLive(await startServer(t, { patch: [swap(LIVE_STANDING, '')] }), 'disabled'), ['cat', 'dan']);
+  assert.deepEqual(await goLive(await startServer(t, { patch: [swap(LIVE_STANDING, ''), swap(NO_PUSH, '')] }), 'disabled'), ['cat', 'dan']);
 });
 
 /** cat hides the wave, dan doesn't; bob writes, goes live, and says it is cat's turn. */
@@ -240,7 +241,7 @@ test('[015] a hidden wave stays hidden in every push and email', T, async (t) =>
   const { got, out, pending } = await hiddenWave(s);
   assert.deepEqual(got.cat.kinds, [...KINDS].sort(), 'still told that something happened');
   assert.ok(out.filter(o => o.via === 'push').length >= 7 && out.filter(o => o.via === 'email').length >= 2);
-  for (const o of out) assert.doesNotMatch(o.text, TELLS, o.via);
+  for (const o of out) assert.doesNotMatch(o.whole || o.text, TELLS, o.via); // a push's unseen fields too
   assert.deepEqual([...new Set(out.filter(o => o.via === 'push').map(o => o.text))], ['Cortex | New activity on the cortex']);
   assert.ok(pending.length >= 4);
   for (const n of pending) assert.doesNotMatch(`${n.title} ${n.body} ${n.preview}`, TELLS, 'what the app shows as a system notification');
@@ -285,6 +286,124 @@ test('[015] counterfactual: unasked, it does', T, async (t) => {
   for (const text of await popups(s)) assert.match(text, TELLS);
 });
 
+// A crew's wave is for its crew: not for someone taken out of the crew, nor for
+// someone who was in the wave before it was given to one.
+const crewWaves = (db) => {
+  const crew = db.createGroup({ name: 'Alpha', createdBy: 'bob' }).id;
+  for (const id of ['bob', 'cat', 'dan']) db.addGroupMember(crew, id, id === 'bob' ? 'admin' : 'member');
+  const other = db.createGroup({ name: 'Beta', createdBy: 'bob' }).id;
+  for (const id of ['bob', 'dan']) db.addGroupMember(other, id, id === 'bob' ? 'admin' : 'member');
+  return {
+    crew, other,
+    wave: db.createWave({ title: 'Secret plans', createdBy: 'bob', privacy: 'group', groupId: crew, participants: ['cat', 'dan'] }).id,
+    mine: db.createWave({ title: 'Secret plans', createdBy: 'bob', participants: ['cat', 'dan'] }).id,
+  };
+};
+const SHUT_OUT = {
+  'taken out of the crew': async (s, tk) => { ok(await s.api('DELETE', `/api/groups/${s.seeded.crew}/members/cat`, { token: tk.bob })); return s.seeded.wave; },
+  'left out when it was given to a crew': async (s, tk) => { ok(await s.api('PUT', `/api/waves/${s.seeded.mine}`, { token: tk.bob, body: { privacy: 'group', groupId: s.seeded.other } })); return s.seeded.mine; },
+};
+/** Everything someone's open app is sent. */
+async function openApp(s, token) {
+  const heard = [];
+  const ws = new (serverRequire('ws'))(s.base.replace('http', 'ws'));
+  await new Promise((done, fail) => {
+    ws.on('error', fail);
+    ws.on('open', () => ws.send(JSON.stringify({ type: 'auth', token })));
+    ws.on('message', (raw) => { const m = JSON.parse(raw); if (m.type === 'auth_success') done(); else heard.push(m); });
+  });
+  return { heard, ws };
+}
+/** What cat and dan are sent of the wave once cat can't read it. */
+async function afterwards(s, how) {
+  const tk = await listeners(s);
+  const apps = { cat: await openApp(s, tk.cat), dan: await openApp(s, tk.dan) };
+  try {
+    const wave = await SHUT_OUT[how](s, tk);
+    assert.equal((await s.api('GET', `/api/waves/${wave}`, { token: tk.cat })).status, 403, how);
+    await new Promise(r => setTimeout(r, 200));
+    const goodbye = apps.cat.heard.filter(m => m.type === 'removed_from_wave').length;
+    const start = { cat: apps.cat.heard.length, dan: apps.dan.heard.length }, from = s.sent().length;
+    const ping = await say(s, tk.bob, wave, 'the vault code');
+    ok(await s.api('PUT', `/api/pings/${ping}`, { token: tk.bob, body: { content: 'the vault code, again' } }));
+    ok(await s.api('POST', `/api/waves/${wave}/broadcasts`, { token: tk.bob, body: { title: 'Rehearsal' } }));
+    await new Promise(r => setTimeout(r, 400));
+    const live = (id) => [...new Set(apps[id].heard.slice(start[id]).map(m => m.type))];
+    return { tk, wave, goodbye, cat: live('cat'), dan: live('dan'), pushed: [...new Set(s.sent().slice(from).map(o => o.to))].sort() };
+  } finally { apps.cat.ws.close(); apps.dan.ws.close(); }
+}
+for (const how of Object.keys(SHUT_OUT)) {
+  test(`[015] someone ${how} is sent nothing more of the wave, live or by push`, T, async (t) => {
+    const s = await startServer(t, { seed: crewWaves });
+    const { tk, wave, goodbye, cat, dan, pushed } = await afterwards(s, how);
+    assert.deepEqual(cat, []);
+    assert.equal(goodbye, 1, 'told once that it is gone, so the app closes it');
+    for (const type of ['new_ping', 'ping_edited', 'broadcast_started']) assert.ok(dan.includes(type), `dan: ${type}`);
+    assert.deepEqual(pushed, ['dan']);
+    // Nor do they count as one of its people.
+    const keys = ok(await s.api('GET', `/api/waves/${wave}/participants/keys`, { token: tk.bob })).participants.map(x => x.userId).sort();
+    assert.deepEqual(keys, ['bob', 'dan'], 'who a new encryption key is made for');
+    assert.equal((await s.api('POST', `/api/waves/${wave}/participants`, { token: tk.cat, body: { userId: 'eve' } })).status, 403, 'they bring nobody in');
+    assert.ok((await s.api('POST', `/api/waves/${wave}/participants`, { token: tk.bob, body: { userId: 'cat' } })).status < 300, 'and can be asked back');
+  });
+}
+const LIVE_READS = 'if (clients.has(userId) && waveAdmits(wave, userId)) {';
+const PUSH_READS = '    if (!waveAdmits(wave, userId)) continue;\n';
+const CREW_PEOPLE = 'new Set(isGroupWave(wave) ? [] : participation.getWaveParticipants(wave.id))';
+const BRINGS = "    if (!canAccessWaveFromCache(waveId, req.user.userId)\n        || (!isGroupWave(wave) && !participation.isParticipant(waveId, req.user.userId))) {";
+const OLD_REMOVAL = [
+  swap('  leaveGroup(groupId, userId, req.user.userId);\n  res.json({ success: true });', '  crewMembership.removeMember(groupId, userId);\n  res.json({ success: true });'),
+  swap('    for (const waveId of db.groupWaveIds?.(crewId) || []) participation.syncWaveFromDb(waveId);\n', ''),
+];
+for (const how of Object.keys(SHUT_OUT)) {
+  test(`[015] counterfactual: unasked, someone ${how} goes on getting all of it`, T, async (t) => {
+    const s = await startServer(t, { seed: crewWaves, patch: [
+      ...OLD_REMOVAL, swap(LIVE_READS, 'if (clients.has(userId)) {'), swap(PUSH_READS, ''), swap(CREW_PEOPLE, 'new Set(participation.getWaveParticipants(wave.id))'),
+      swap(BRINGS, '    if (!participation.isParticipant(waveId, req.user.userId)) {'),
+    ] });
+    const { tk, wave, cat, pushed } = await afterwards(s, how);
+    for (const type of ['new_ping', 'ping_edited', 'broadcast_started']) assert.ok(cat.includes(type), type);
+    assert.deepEqual(pushed, ['cat', 'dan']);
+    assert.ok(ok(await s.api('GET', `/api/waves/${wave}/participants/keys`, { token: tk.bob })).participants.some(x => x.userId === 'cat'));
+    assert.ok((await s.api('POST', `/api/waves/${wave}/participants`, { token: tk.cat, body: { userId: 'eve' } })).status < 300);
+  });
+}
+test('[015] leaving a crew leaves its waves in memory too, not only in the table', T, async (t) => {
+  const inMemory = async (s) => {
+    const tk = await signIn(s, 'bob', 'cat');
+    ok(await s.api('DELETE', `/api/groups/${s.seeded.crew}/members/cat`, { token: tk.bob }));
+    return (await s.api('POST', `/api/waves/${s.seeded.wave}/hide`, { token: tk.cat, body: { hidden: true } })).status; // asks the list in memory
+  };
+  assert.equal(await inMemory(await startServer(t, { seed: crewWaves, patch: [OLD_REMOVAL[0]] })), 404, 'by itself');
+  assert.equal(await inMemory(await startServer(t, { seed: crewWaves, patch: OLD_REMOVAL })), 200, 'counterfactual: it stays until a restart');
+});
+
+/** bob rings cat, whose account was disabled, and answers cat's profile video. */
+async function reachDisabled(s) {
+  const tk = await listeners(s);
+  for (const [a, b] of [['bob', 'cat'], ['cat', 'bob']]) assert.ok((await s.api('POST', '/api/contacts', { token: tk[a], body: { handle: b } })).status < 300);
+  s.sql("UPDATE users SET account_status = 'disabled' WHERE id = 'cat'");
+  const from = s.sent().length;
+  const rung = await s.api('POST', '/api/calls', { token: tk.bob, body: { to: 'cat', kind: 'audio' } });
+  ok(await s.api('POST', `/api/profile/videos/${s.seeded}/reply`, { token: tk.bob, body: { content: 'nice one' } }));
+  await new Promise(r => setTimeout(r, 200));
+  return { rung: rung.status, code: rung.body.code, pushes: s.sent().slice(from).length, notes: s.sql("SELECT type FROM notifications WHERE user_id = 'cat'").length };
+}
+const profileVideo = (db) => {
+  const wave = db.getOrCreateProfileWave('cat');
+  return db.createPing({ waveId: wave.id, authorId: 'cat', content: 'my video', privacy: 'public' }).id;
+};
+test('[015] a disabled account is not rung, nor told of an answer to its video', T, async (t) => {
+  assert.deepEqual(await reachDisabled(await startServer(t, { seed: profileVideo })), { rung: 403, code: 'NOT_CONTACTS', pushes: 0, notes: 0 });
+});
+test('[015] counterfactual: unasked, it is', T, async (t) => {
+  const s = await startServer(t, { seed: profileVideo, patch: [
+    swap(NO_PUSH, ''), swap("!callee || (callee.accountStatus || 'active') !== 'active' || ", '!callee || '),
+    swap("if (shouldCreateNotification(result.videoAuthorId, 'burst', result.wave.id)) db.createNotification({", 'db.createNotification({'),
+  ] });
+  assert.deepEqual(await reachDisabled(s), { rung: 201, code: undefined, pushes: 1, notes: 1 });
+});
+
 // --------------------------------------------- 019 how often a password is tried
 
 const WRONG = 'not-the-password';
@@ -297,6 +416,8 @@ const ASKS = {
   delete: ['/api/account/delete', { password: WRONG }],
   authenticator: ['/api/auth/mfa/totp/disable', { password: WRONG, code: '000000' }],
   'emailed codes': ['/api/auth/mfa/email/disable/request', { password: WRONG }],
+  'a code for recovery codes': ['/api/auth/mfa/recovery/email-code', { password: WRONG }],
+  'recovery codes': ['/api/auth/mfa/recovery/regenerate', { password: WRONG }],
   'new password': ['/api/profile/password', { currentPassword: WRONG, newPassword: 'Another-One-9!' }],
 };
 let calls = 0;
@@ -306,7 +427,7 @@ const LIMITED = /^Too many attempts/;
 
 test('[019] every route that asks for the password counts towards one limit per account, whatever name or address is given', T, async (t) => {
   const s = await startServer(t);
-  const people = ['ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'staff'];
+  const people = ['ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'staff', 'hal', 'ivy'];
   const tk = await signIn(s, ...people, 'chief');
   await Promise.all(Object.keys(ASKS).map(async (name, i) => {
     const token = tk[people[i]];
@@ -336,6 +457,22 @@ test('[019] a right password is not a guess, and is still not free', T, async (t
   const right = ['/api/auth/step-up', { password: PASSWORD }];
   for (let n = 0; n < 14; n += 1) assert.equal((await attempt(s, token, right)).status, 200, `${n + 1}`);
   assert.equal((await attempt(s, token, right)).status, 429);
+});
+
+/** Asking for an emailed code with the right password, from a new address each time, until refused. */
+const asksFor = async (s, token, path) => { for (let n = 0; n < 25; n += 1) if ((await attempt(s, token, [path, { password: PASSWORD }])).status === 429) return n; return Infinity; };
+const EMAILS = ['/api/auth/mfa/recovery/email-code', '/api/auth/mfa/email/disable/request'];
+test('[019] nor does the right password send emailed codes without end', T, async (t) => {
+  const s = await startServer(t, { env: { RATE_LIMIT_LOGIN_MAX: '12' } });
+  const tk = await signIn(s, 'ann', 'bob');
+  s.sql("INSERT OR REPLACE INTO user_mfa (user_id, email_mfa_enabled, created_at, updated_at) VALUES ('ann', 1, '2026-01-01', '2026-01-01'), ('bob', 1, '2026-01-01', '2026-01-01')");
+  assert.deepEqual([await asksFor(s, tk.ann, EMAILS[0]), await asksFor(s, tk.bob, EMAILS[1])], [12, 12]);
+});
+test('[019] counterfactual: by the address alone, it does', T, async (t) => {
+  const s = await startServer(t, { env: { RATE_LIMIT_LOGIN_MAX: '12' }, patch: EMAILS.map(p => swap(`app.post('${p}', authenticateToken, mfaLimiter, passwordCheckLimiter,`, `app.post('${p}', authenticateToken, mfaLimiter,`)) });
+  const tk = await signIn(s, 'ann', 'bob');
+  s.sql("INSERT OR REPLACE INTO user_mfa (user_id, email_mfa_enabled, created_at, updated_at) VALUES ('ann', 1, '2026-01-01', '2026-01-01'), ('bob', 1, '2026-01-01', '2026-01-01')");
+  assert.deepEqual([await asksFor(s, tk.ann, EMAILS[0]), await asksFor(s, tk.bob, EMAILS[1])], [Infinity, Infinity]);
 });
 
 test('[019] a sign-in counts by the name however it is written, and by the address whatever the name', T, async (t) => {
@@ -369,7 +506,7 @@ test('[019] asking about a suspended account, renewing and joining have limits o
 
 /** ann owns the Guild; bob and cat are its admins, dan a member. "Quiet" can't see its channel. */
 async function ranks(s) {
-  const tk = await signIn(s, 'ann', 'bob', 'cat', 'dan');
+  const tk = await signIn(s, 'ann', 'bob', 'cat', 'dan', 'eve');
   const g = await guild(s, tk);
   const roles = Object.fromEntries(ok(await s.api('GET', `/api/communities/${g.community}/roles`, { token: tk.ann })).roles.map(r => [r.name, r.id]));
   const give = async (by, who, role) => (await s.api('PUT', `/api/communities/${g.community}/members/${who}/roles/${role}`, { token: tk[by] })).status;
@@ -400,6 +537,91 @@ test('[011] counterfactual: unasked, an admin shuts the owner and another admin 
   await deny(quiet);
   assert.deepEqual([await give('bob', 'ann', quiet), await give('bob', 'cat', quiet)], [200, 200]);
   assert.deepEqual([await sees('ann'), await sees('cat'), await sees('bob')], [false, false, true]);
+});
+/** Every other way bob has of choosing a role for cat, a peer; what cat holds after each. */
+async function otherWays(s) {
+  const { tk, g, roles, quiet, deny, sees } = await ranks(s);
+  const c = `/api/communities/${g.community}`;
+  const holds = async (who) => s.sql('SELECT r.name FROM community_membership_roles mr JOIN community_roles r ON r.id = mr.role_id JOIN community_memberships m ON m.id = mr.membership_id WHERE m.community_id = ? AND m.user_id = ? ORDER BY r.name', g.community, who).map(r => r.name);
+  const out = {};
+  // Adding someone who is already in. cat holds "admin" alone, as a former owner does.
+  ok(await s.api('DELETE', `${c}/members/cat/roles/${roles.member}`, { token: tk.ann }));
+  await deny(roles.member); await deny(quiet);
+  assert.equal(await sees('cat'), true);
+  out.added = (await s.api('POST', `${c}/members`, { token: tk.bob, body: { userId: 'cat' } })).status;
+  out.afterAdding = await holds('cat');
+  // A link that carries a role, opened by someone already in.
+  const link = ok(await s.api('POST', `${c}/invites`, { token: tk.bob, body: { roleId: quiet, maxUses: 1 } })).invite.token;
+  out.joined = (await s.api('POST', '/api/communities/join', { token: tk.cat, body: { token: link } })).status;
+  out.afterLink = await holds('cat');
+  // Someone new still gets it: the link wasn't used up.
+  out.newcomer = (await s.api('POST', '/api/communities/join', { token: tk.eve, body: { token: link } })).status;
+  out.newcomerHolds = await holds('eve');
+  // A crew wave filed before v2.134.0, still waiting to be reviewed.
+  s.sql("UPDATE waves SET channel_id = ?, review_state = 'needs_review' WHERE id = ?", g.channel, s.seeded.wave);
+  s.sql("DELETE FROM channel_permissions WHERE channel_id = ?", g.channel);
+  const review = ok(await s.api('POST', `${c}/waves/${s.seeded.wave}/review`, { token: tk.bob, body: { action: 'make_role', roleName: 'Alphas' } }));
+  out.review = review.role.name;
+  out.afterReview = { bob: (await holds('bob')).includes('Alphas'), cat: (await holds('cat')).includes('Alphas'), dan: (await holds('dan')).includes('Alphas') };
+  out.reads = []; for (const who of ['bob', 'cat', 'dan']) out.reads.push((await s.api('GET', `/api/waves/${s.seeded.wave}`, { token: tk[who] })).status);
+  out.sees = await sees('cat');
+  // Named, so that losing the rank doesn't lose them a wave they were in.
+  ok(await s.api('PUT', `${c}/members/cat/roles/${roles.member}`, { token: tk.ann }));
+  ok(await s.api('DELETE', `${c}/members/cat/roles/${roles.admin}`, { token: tk.ann }));
+  out.demoted = (await s.api('GET', `/api/waves/${s.seeded.wave}`, { token: tk.cat })).status;
+  return out;
+}
+test('[011] nor is one chosen for a peer by adding them, by a link, or in a review', T, async (t) => {
+  assert.deepEqual(await otherWays(await startServer(t, { seed: crewWaves })), {
+    added: 200, afterAdding: ['admin'], joined: 200, afterLink: ['admin'], newcomer: 200, newcomerHolds: ['Quiet'],
+    review: 'Alphas', afterReview: { bob: false, cat: false, dan: true }, reads: [200, 200, 200], sees: true, demoted: 200,
+  });
+});
+const ALREADY_ADDED = "  if (present?.state === 'active') return res.json({ membership: present });\n";
+const ALREADY_IN = "  if (alreadyIn && alreadyIn.state === 'active') return res.json({ community });\n";
+const CHOOSES = "  if (!held.length) return allow();\n";
+test('[011] counterfactual: unasked, each of them gives it', T, async (t) => {
+  const s = await startServer(t, { seed: crewWaves, patch: [swap(ALREADY_ADDED, ''), swap(ALREADY_IN, '')], patchAuthz: [swap(CHOOSES, '  return allow();\n')] });
+  const got = await otherWays(s);
+  assert.deepEqual(got.afterAdding, ['admin', 'member']);
+  assert.deepEqual(got.afterLink, ['Quiet', 'admin', 'member']);
+  assert.equal(got.newcomer, 404, 'and the link was used up');
+  assert.deepEqual(got.afterReview, { bob: true, cat: true, dan: true });
+});
+/** An invitation to an address on another server, answered by its next sign-in here. */
+async function boundTo(t, source) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-21857-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 }));
+  const { DatabaseSQLite } = await import(source);
+  const db = new DatabaseSQLite({ dbPath: path.join(temp, 'data.db') });
+  for (const id of ['ann', 'bob', 'cat', 'eve']) db.createUser({ id, handle: id, email: `${id}@example.test`, passwordHash: 'x', displayName: id });
+  const c = db.createCommunity({ slug: 'guild', name: 'Guild', createdBy: 'ann' }).id;
+  for (const id of ['bob', 'cat']) db.grantCommunityRole(db.addCommunityMember(c, id, { state: 'active' }), db.getCommunityRole(c, 'admin').id, { grantedBy: 'ann' });
+  const quiet = db.createCommunityRole(c, { name: 'Quiet', priority: 50, permissions: [] }).id;
+  const arrive = (id) => {
+    db.createRemoteInvitation({ communityId: c, handle: id, nodeName: 'their.node', roleId: quiet, invitedBy: 'bob' });
+    db.bindRemoteInvitations({ userId: id, remoteHandle: id, nodeName: 'their.node' });
+    return db.getMemberRoles(c, id).map(r => r.name).sort();
+  };
+  const out = { peer: arrive('cat'), newcomer: arrive('eve'), waiting: db.db.prepare("SELECT COUNT(*) AS n FROM community_remote_invitations WHERE state = 'pending'").get().n };
+  db.setCommunityMemberState(c, 'cat', 'left'); // of their own accord, so the rank comes back with them
+  out.returning = arrive('cat');
+  db.db.close();
+  return out;
+}
+test('[011] nor by inviting their address on another server', T, async (t) => {
+  assert.deepEqual(await boundTo(t, '../server/database-sqlite.js'), { peer: ['admin'], newcomer: ['Quiet'], waiting: 0, returning: ['admin', 'member'] });
+});
+test('[011] counterfactual: unasked, their next sign-in brings it', T, async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-21857-src-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 }));
+  for (const n of fs.readdirSync(path.join(root, 'server'))) if (/\.(js|sql)$/.test(n) || n === 'package.json') fs.copyFileSync(path.join(root, 'server', n), path.join(temp, n));
+  fs.cpSync(path.join(root, 'server/lib'), path.join(temp, 'lib'), { recursive: true });
+  fs.symlinkSync(path.join(root, 'server/node_modules'), path.join(temp, 'node_modules'), 'dir');
+  const f = path.join(temp, 'database-sqlite.js');
+  fs.writeFileSync(f, swap("        if (existingMembership && existingMembership.state === 'active') {\n", '        if (false) {\n')(swap("\n            && canChooseRoleFor(this, invite.invited_by, userId, invite.community_id).allowed", '')(fs.readFileSync(f, 'utf8'))));
+  const got = await boundTo(t, f);
+  assert.deepEqual([got.peer, got.returning], [['Quiet', 'admin'], ['Quiet', 'admin']]);
 });
 test('[011] no channel rule shuts an owner out, whichever role it is for', T, async (t) => {
   const s = await startServer(t);

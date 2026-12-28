@@ -317,6 +317,21 @@ export function canActOnMember(db, actorUserId, targetUserId, communityId) {
 }
 
 /**
+ * May `actor` choose a role for this person, by whatever way roles arrive:
+ * adding them, a link, an invitation, a wave's review? Only for someone they
+ * could give one to by hand (v2.185.7): a channel can deny a role things, so a
+ * role can take away. Someone with no role here yet has no rank to respect.
+ * The rank someone left with counts, because it comes back with them.
+ */
+export function canChooseRoleFor(db, actorUserId, targetUserId, communityId) {
+  const held = db.getMemberRoles(communityId, targetUserId).map(r => Number(r.priority) || 0);
+  if (!held.length) return allow();
+  if (actorUserId === targetUserId) return deny(REASON.OUTRANKED, 'self');
+  if (db.getMemberPriority(communityId, actorUserId) <= Math.max(...held)) return deny(REASON.OUTRANKED);
+  return allow();
+}
+
+/**
  * May `actor` grant `role` to someone?
  *
  * **You cannot grant a capability you do not hold.** Without this an admin
