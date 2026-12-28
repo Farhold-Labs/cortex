@@ -317,6 +317,21 @@ export function canActOnMember(db, actorUserId, targetUserId, communityId) {
 }
 
 /**
+ * May `actor` choose a role for this person, by whatever way roles arrive:
+ * adding them, a link, an invitation, a wave's review? Only for someone they
+ * could give one to by hand (v2.185.7): a channel can deny a role things, so a
+ * role can take away. Someone with no role here yet has no rank to respect.
+ * The rank someone left with counts, because it comes back with them.
+ */
+export function canChooseRoleFor(db, actorUserId, targetUserId, communityId) {
+  const held = db.getMemberRoles(communityId, targetUserId).map(r => Number(r.priority) || 0);
+  if (!held.length) return allow();
+  if (actorUserId === targetUserId) return deny(REASON.OUTRANKED, 'self');
+  if (db.getMemberPriority(communityId, actorUserId) <= Math.max(...held)) return deny(REASON.OUTRANKED);
+  return allow();
+}
+
+/**
  * May `actor` grant `role` to someone?
  *
  * **You cannot grant a capability you do not hold.** Without this an admin
@@ -488,11 +503,17 @@ export function channelCapabilities(db, actor, channel) {
   // the model has always described deny as the way to take one thing away.
   const allowed = new Set();
   const denied = new Set();
-  for (const role of db.getMemberRoles(channel.community_id, userId)) {
+  const roles = db.getMemberRoles(channel.community_id, userId);
+  // Nothing is denied an owner (v2.185.7 [SECURITY]). They answer for the
+  // Community, and a denial reaches them through any role they hold, "member"
+  // included: an admin could shut them out of a channel, and it was then gone
+  // from the owner's own list, with nothing left to put it right from.
+  const isOwner = roles.some(r => r.managed && r.name === 'owner');
+  for (const role of roles) {
     const row = db.getChannelPermission(channel.id, role.id);
     if (!row) continue;
     for (const cap of parsePermissions(row.allow)) allowed.add(cap);
-    for (const cap of parsePermissions(row.deny)) denied.add(cap);
+    if (!isOwner) for (const cap of parsePermissions(row.deny)) denied.add(cap);
   }
 
   const effective = new Set(base);

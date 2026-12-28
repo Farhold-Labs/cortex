@@ -18,7 +18,7 @@ import { v4 as uuidv4 } from 'uuid';
 import bcrypt from 'bcryptjs';
 import sanitizeHtml from 'sanitize-html';
 import crypto from 'crypto';
-import { canInviteConferRole, canDiscoverChannel, effectiveCapabilities } from './lib/communities/authorize.js';
+import { canInviteConferRole, canChooseRoleFor, canDiscoverChannel, effectiveCapabilities } from './lib/communities/authorize.js';
 import { CAPS as COMMUNITY_CAPS } from './lib/communities/limits.js';
 
 /** Shared with the HTTP admission paths — see lib/communities/limits.js. */
@@ -15968,9 +15968,11 @@ export class DatabaseSQLite {
     return row ? this.rowToEvent(row) : null;
   }
 
+  // Only the wave's own (v2.185.7 [SECURITY]): a personal event could once be
+  // saved with a wave's id, and such a row must not open by the wave's address.
   getPublicEvent(waveId, eventId) {
     const row = this.db.prepare(
-      `SELECT * FROM events WHERE id = ? AND wave_id = ?`
+      `SELECT * FROM events WHERE id = ? AND wave_id = ? AND scope = 'wave'`
     ).get(eventId, waveId);
     return row ? this.rowToEvent(row) : null;
   }
@@ -19380,8 +19382,16 @@ export class DatabaseSQLite {
         // happens during a cross-port login, far from the routes that check
         // it, which is exactly why it was missed.
         const existingMembership = this.getCommunityMembership(invite.community_id, userId);
-        if (!(existingMembership && existingMembership.state === 'active') &&
-            this.countCommunityMembers(invite.community_id) >= COMMUNITY_MEMBER_CAP) {
+        // Already in (v2.185.7 [SECURITY]): the invitation is answered, and its
+        // role isn't given. It was, by their next sign-in, without asking.
+        if (existingMembership && existingMembership.state === 'active') {
+          this.db.prepare(`
+            UPDATE community_remote_invitations
+            SET state = 'bound', bound_user_id = ?, bound_at = ? WHERE id = ?
+          `).run(userId, now, invite.id);
+          continue;
+        }
+        if (this.countCommunityMembers(invite.community_id) >= COMMUNITY_MEMBER_CAP) {
           console.warn(`[communities] remote invitation for ${invite.community_id} not bound: member cap reached`);
           continue;
         }
@@ -19394,6 +19404,7 @@ export class DatabaseSQLite {
         // it outright would strand someone who did nothing wrong. What they do
         // not get is authority nobody checked.
         const grantable = role && canInviteConferRole(role).allowed
+            && canChooseRoleFor(this, invite.invited_by, userId, invite.community_id).allowed
           ? role
           : this.getCommunityRole(invite.community_id, 'member');
         if (grantable) this.grantCommunityRole(membershipId, grantable.id, { grantedBy: invite.invited_by, at: now });

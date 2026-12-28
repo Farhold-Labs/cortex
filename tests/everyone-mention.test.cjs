@@ -51,6 +51,11 @@ async function startServer(temp, { stripFix = false, sharedMemo = false } = {}) 
     s = s.replace(ask, 'if (db.channelPublicWaveVisible(wave, m.user_id, everyoneMemo) === true) ids.add(m.user_id);')
       .replace('if (db.channelPublicWaveVisible(wave, uid) === false) ids.delete(uid);', 'if (db.channelPublicWaveVisible(wave, uid, everyoneMemo) === false) ids.delete(uid);')
       .replace('function everyoneMentionIds(wave) {', 'function everyoneMentionIds(wave) {\n  const everyoneMemo = new Map();');
+    // Since v2.185.7 each person is asked for again before they are told, which
+    // stops this leak by itself; that has to go too for it to show.
+    const gate = "if (waveId && notificationType !== 'event_reminder' && !canAccessWaveFromCache(waveId, userId)) return false;";
+    assert.ok(s.includes(gate), 'counterfactual: could not find the check on who is told');
+    s = s.replace(gate, '');
     fs.writeFileSync(srvFile, s);
     // And the memo keyed by channel alone, as it was. Since v2.134.0 every
     // answer about a person is keyed by that person, so sharing a memo across
