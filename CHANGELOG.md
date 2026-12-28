@@ -13,7 +13,7 @@ Three more high findings of the independent audit of 2026-12-24 (008, 009 and 01
 - **A login ends when it should, however often it is renewed** (008, high). A signed-in app holds a key that lasts an hour and a refresh token that gets it the next one, with a limit on both. The route for older logins would renew the hour's key as well, without the refresh token, again and again. Someone who got hold of one could stay signed in for good.
   - That route now renews only logins that have no refresh token (`renewalTerms()`).
   - Those keep the end they had when the password was given: the security policy's limit, or 24 hours for "this session only". After that the app asks for the password. The audit suggested not renewing "this session only" at all; that would ask for the password every hour.
-  - Confirming the password makes a new login and now ends the whole one it replaces, once the new one has arrived. The old one's refresh token went on working.
+  - Confirming the password makes a new login and now ends the whole one it replaces, once the new one has arrived. The old one's refresh token went on working. This holds for older logins that were renewed, too.
 - **What a device knows of someone counts for more than what the server leaves out** (009, high). Devices check that an encryption key comes from the person it is said to come from, by a statement that person's fingerprint signed. If the server gave no statements at all, the check was skipped, even for someone the device had seen before or verified. A dishonest server could hand over a key of its own.
   - The device now looks at its own encrypted record first (`wrapperIsTheirs()`). For someone whose fingerprint is on record, a wave key must be signed for, or be a key already on record. A server that has closed for good therefore takes no wave away. If the record can't be read, the device says so rather than guess.
   - A signed ping whose author's keys are left out is still shown, with a ⚠ that says it can't be checked.
@@ -22,6 +22,9 @@ Three more high findings of the independent audit of 2026-12-24 (008, 009 and 01
 - **Who is in a wave is decided by the wave's own server** (012, high). Another server in the wave could add people to it by sending a message in their name. In an encrypted wave they were then given its keys. It also stayed in the wave, and went on getting everything said there, for as long as it claimed that someone there was left.
   - A message from another server is taken only if its author is one of the wave's people (`remoteAuthorListed()`). People get in by accepting an invitation. A broadcast is for whole servers, so there anyone of theirs may still write.
   - A server is out of the wave as soon as nobody there is on the wave's own list.
+  - A server that is out stays out. One that was still answering a settings update when its last person was removed was put back in, where nobody could see it (`federationDelivered()`, found by the review of this release).
+  - Ending a broadcast ends it everywhere. Every allied server that had it stayed in the wave, and went on getting what was said there. Making the wave private in its settings was worse: it stayed a broadcast on every other server. Now all of them are told, without anything said in it, and only those with someone in the wave stay (`endBroadcast()`).
+  - An encrypted wave can't be made a broadcast through its settings, as it already couldn't by the broadcast button.
   - Removing someone no longer needs their server to agree, or to be up. They are removed here at once, an encrypted wave gets a new key, and their server is told when it can be. The app says that it hasn't confirmed yet.
 - **Signing in from another server gives no role to someone who came back with a rank** (011, found by the review of v2.185.7). They were still given the member role, by an invitation from someone who doesn't rank above them.
 - **Live messages and pushes know every crew wave** (015, found by the review of v2.185.7). Two places looked for the newer name of that kind of wave only. Crew members who weren't also on the wave's own list could miss them.
@@ -33,6 +36,7 @@ Three more high findings of the independent audit of 2026-12-24 (008, 009 and 01
 
 ### Upgrading
 - No migration and no dependency changes.
+- Making a wave that already has people elsewhere Verse-Wide in its settings (server admins only) now sends it to every allied server at once. Until now that waited for the next settings change.
 - **Someone on another server who is in one of your waves but was never listed has to be invited again.** That can only be someone who joined before v2.137.0 and hasn't written since v2.138.0.
 - Someone signed in without a refresh token may be asked for their password once.
 

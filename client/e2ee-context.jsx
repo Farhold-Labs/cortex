@@ -1826,15 +1826,19 @@ export function E2EEProvider({ children, token, API_URL }) {
   // Batch 3C (K2): never seal with a version older than the wave's current
   // one: whoever the renewal removed holds it. This device was left out of
   // the renewal (no key for it yet), so it asks, as a newcomer does.
-  const refuseStaleSeal = useCallback((waveId) => {
+  const refuseStaleSeal = useCallback((waveId, waveKey) => {
     const entry = waveKeyCacheRef.current.get(waveId);
     // v2.185.8: nor with a key that traces to nobody (unwrapWaveKey). The
-    // wave's owner or staff renew it; the server lists it for them.
-    if (entry && unprovenKeysRef.current.has(entry.waveKey)) {
+    // wave's owner or staff renew it; the server lists it for them. It is the
+    // key about to be used that counts, whether or not it is in the cache.
+    if (unprovenKeysRef.current.has(waveKey)) {
       waveKeyCacheRef.current.delete(waveId); // looked at again on the next try
       throw Object.assign(new Error("Nothing was sent: this wave's key can't be traced to anyone in it. It is replaced when its owner or a moderator next opens the app."), { code: 'KEY_UNPROVEN' });
     }
-    if (entry?.current && entry.version < entry.current) {
+    // Dropped or renewed while it was being fetched: which version this one is
+    // can't be told any more. The next try fetches it again.
+    if (entry?.waveKey !== waveKey) throw keyPending();
+    if (entry.current && entry.version < entry.current) {
       if (!staleAskedRef.current.has(waveId)) {
         staleAskedRef.current.add(waveId);
         // Review 3C: a request that failed is asked again on the next try.
@@ -1859,7 +1863,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     if (!waveKey || !version) {
       throw keyPending();
     }
-    refuseStaleSeal(waveId);
+    refuseStaleSeal(waveId, waveKey);
 
     // v2.151.0: signed (format 2) when this person has a fingerprint whose
     // statement names the keys in use; otherwise format 1, as before.
@@ -1969,7 +1973,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     let version = waveKeyCacheRef.current.get(waveId)?.version;
     if (waveKey && !version) { waveKey = await getWaveKey(waveId); version = waveKeyCacheRef.current.get(waveId)?.version; }
     if (!waveKey || !version) throw keyPending();
-    refuseStaleSeal(waveId);
+    refuseStaleSeal(waveId, waveKey);
     const sealed = await crypto.sealSheet(text, waveKey, makeContext(await originOf(waveId)));
     return { data: sealed.data, nonce: sealed.nonce, keyVersion: version };
   }, [getWaveKey, originOf, refuseStaleSeal]);
@@ -2098,7 +2102,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     if (!waveKey) {
       throw new Error('Wave key not found');
     }
-    refuseStaleSeal(waveId);
+    refuseStaleSeal(waveId, waveKey);
 
     // Generate random nonce (12 bytes for AES-GCM)
     const nonce = window.crypto.getRandomValues(new Uint8Array(12));
@@ -2238,7 +2242,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       if (!waveKey) {
         throw new Error('Wave key not found - enable encryption first');
       }
-      refuseStaleSeal(waveId);
+      refuseStaleSeal(waveId, waveKey);
 
       // Fetch unencrypted pings
       const res = await fetchAPI(`/waves/${waveId}/unencrypted-pings?limit=${batchSize}`);
@@ -2522,7 +2526,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     if (!waveKey) {
       throw new Error('Wave key not found - reload the wave first');
     }
-    refuseStaleSeal(waveId);
+    refuseStaleSeal(waveId, waveKey);
 
     try {
       const recipient = await recipientOf(userId);

@@ -7381,6 +7381,11 @@ app.post('/api/auth/reauth', passwordCheckLimiter, async (req, res) => {
     // that someone whose answer was lost can try again within the grace period.
     if (expiredAgo < 0) revokeSessionByToken(expiredToken);
 
+    // Review of v2.185.8: the login it is part of, by its own claim or, for a
+    // token from before those, by its row, as renewing it wrote (currentFamilyId).
+    const oldFamily = (typeof decoded.fam === 'string' && decoded.fam)
+      || (SESSION_TRACKING_ENABLED && db.getSessionByTokenHash?.(hashToken(expiredToken))?.familyId) || null;
+
     // Grace-period re-auth re-establishes a session from a password, so it
     // hands back the same credentials a fresh login would (v2.81.2). Otherwise
     // a user who let their token lapse dropped back to a legacy JWT and lost
@@ -7390,7 +7395,7 @@ app.post('/api/auth/reauth', passwordCheckLimiter, async (req, res) => {
       supportsRefresh: req.body.supportsRefresh === true,
       sessionOnly: req.body.sessionOnly === true,
       // The login the expired token was part of ends once this one is used (v2.185.8).
-      replacesFamily: typeof decoded.fam === 'string' ? decoded.fam : null,
+      replacesFamily: oldFamily,
       provenHash: user.passwordHash,
     });
     const newToken = creds.token;
@@ -27049,6 +27054,38 @@ function buildWaveBroadcastPayload(wave) {
   });
 }
 
+/** Is this one of the servers the wave is on? */
+function isWaveServer(waveId, nodeName) {
+  return (db.getWaveFederationNodes(waveId) || []).some(n => (n.nodeName || n.node_name || n) === nodeName);
+}
+
+/** Tells a server that a broadcast has ended: the wave's settings, and nothing said in it (v2.185.8). */
+function buildBroadcastEnded(wave) {
+  const envelope = buildWaveBroadcastPayload(wave);
+  return { ...envelope, payload: { ...envelope.payload, audience: 'people', participants: [], pings: [], ended: true } };
+}
+
+/**
+ * A broadcast is kept to its people again (v2.185.8 [SECURITY], NEON-012,
+ * review round 1). Every server that had it is told, so that it is no longer
+ * everyone's there. Those with nobody in the wave are then out of it: they
+ * used to stay, and to be sent everything said in it from then on. Called
+ * inside commitWithOutbox, before the audience is changed anywhere else.
+ * Returns a promise of what each server answered.
+ */
+function endBroadcast(waveId) {
+  db.setWaveFederationAudience(waveId, 'people');
+  const wave = db.getWave(waveId);
+  const listed = new Set(db.listWaveRemoteMembers(waveId).map(m => m.node_name));
+  const leaving = (db.getWaveFederationNodes(waveId) || []).map(n => n.nodeName || n.node_name || n).filter(name => !listed.has(name));
+  for (const name of leaving) dropServerWithNobodyListed(wave, name, 0);
+  const told = leaving.filter(name => federationMayQueue(db.getFederationNodeByName(name)))
+    .map(name => sendFederation(name, 'wave_broadcast', buildBroadcastEnded(wave)).result
+      .then(r => ({ node: name, ok: r.outcome === 'delivered', status: r.status || null, error: r.outcome === 'delivered' ? null : (r.error || r.outcome) })));
+  const kept = broadcastWaveToAlliedNodes(wave, { awaitResults: true }); // now only those with someone in it
+  return Promise.all([kept, ...told]).then(([first, ...rest]) => [...first, ...rest]);
+}
+
 /**
  * Send a wave to every active allied port.
  *
@@ -27109,11 +27146,12 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
   }
 
   const privacy = req.body.privacy;
-  const wasLocal = wave.federationState === 'local' || !wave.federationState;
   const changingToCrossServer = privacy === 'crossServer' && wave.privacy !== 'crossServer';
   // Promoting a wave: its privacy, audience and origin and the broadcast rows
   // are written together further down (CORTEX-FED-002, review round 2).
-  const promoting = FEDERATION_ENABLED && changingToCrossServer && wasLocal;
+  // v2.185.8: one that was elsewhere before too. Its servers are only those
+  // its people are on, so without this nobody else was sent the broadcast.
+  const promoting = FEDERATION_ENABLED && changingToCrossServer && wave.federationState !== 'participant';
 
   // v2.134.0: in a Community channel, who sees a wave is chosen through
   // PUT /api/waves/:id/audience, by the Community's owners and admins. A
@@ -27131,6 +27169,11 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
   // on other servers join a conversation by invitation (invite-federated).
   if (changingToCrossServer && !hasRole(db.findUserById(req.user.userId), ROLES.ADMIN)) {
     return res.status(403).json({ error: 'Only a server admin can broadcast a wave to allied servers', code: 'BROADCAST_ADMIN_ONLY' });
+  }
+  // v2.185.8 [SECURITY]: as POST /broadcast says. In a broadcast, whoever
+  // writes from another server is listed, and would be given this wave's keys.
+  if (changingToCrossServer && wave.encrypted) {
+    return res.status(400).json({ error: `An end-to-end encrypted ${T_WAVE()} cannot be broadcast`, code: 'ENCRYPTED' });
   }
 
   // v2.185.4 [SECURITY]: who can see a wave is its owner's choice. An appointed
@@ -27163,7 +27206,11 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
         return res.status(403).json({ error: 'Must be group member' });
       }
     }
-    if (!promoting) {
+    if (wave.federationState === 'origin' && wave.federationAudience === 'everyone' && !sameAudience(privacy, 'crossServer')) {
+      // v2.185.8 [SECURITY]: no longer everyone's here, so not elsewhere
+      // either. It used to stay a broadcast to every allied server.
+      commitWithOutbox(() => { db.updateWavePrivacy(waveId, privacy, groupId); endBroadcast(waveId); });
+    } else if (!promoting) {
       db.updateWavePrivacy(waveId, privacy, groupId);
       if (changingToCrossServer) db.setWaveFederationAudience(waveId, 'everyone');
     }
@@ -27320,10 +27367,13 @@ app.post('/api/waves/:id/broadcast', authenticateToken, guardAsyncRoute('broadca
   const updated = commitWithOutbox(() => {
     if (everyone && wave.privacy !== 'crossServer' && wave.privacy !== 'cross-server') db.updateWavePrivacy(waveId, 'crossServer', null);
     if (wave.federationState !== 'origin') db.setWaveAsOrigin(waveId);
-    db.setWaveFederationAudience(waveId, everyone ? 'everyone' : 'people');
-    const saved = db.getWave(waveId);
-    sending = broadcastWaveToAlliedNodes(saved, { awaitResults: true });
-    return saved;
+    if (everyone) {
+      db.setWaveFederationAudience(waveId, 'everyone');
+      sending = broadcastWaveToAlliedNodes(db.getWave(waveId), { awaitResults: true });
+    } else {
+      sending = endBroadcast(waveId);
+    }
+    return db.getWave(waveId);
   });
   const results = await sending;
   if (db.logActivity) db.logActivity(req.user.userId, everyone ? 'broadcast_wave' : 'unbroadcast_wave', 'wave', waveId, getRequestMeta(req));
@@ -30047,6 +30097,7 @@ function forwardKeyRequest(copy, requester, versions) {
 
 /** Someone on another server who is one of this wave's people. */
 function remoteWaveMember(waveId, nodeName, userId) {
+  if (typeof userId !== 'string' || !userId) return null; // someone listed before ids were noted has none
   return db.listWaveRemoteMembers(waveId).find(m => m.node_name === nodeName && m.remote_user_id === userId) || null;
 }
 
@@ -35550,9 +35601,8 @@ function federationRowStopReason(row) {
     const waveId = inner.wave?.id;
     const wave = waveId && db.getWave(waveId);
     if (!wave) return 'the wave no longer exists here';
-    if (wave.federationAudience !== 'everyone') {
-      const joined = (db.getWaveFederationNodes(wave.id) || []).some(n => (n.nodeName || n.node_name || n) === row.targetNode);
-      if (!joined) return 'the ally is not one of the wave\'s servers';
+    if (wave.federationAudience !== 'everyone' && inner.ended !== true && !isWaveServer(wave.id, row.targetNode)) {
+      return 'the ally is not one of the wave\'s servers';
     }
   }
   return null;
@@ -35569,16 +35619,33 @@ function federationPayloadToSend(row) {
   if (row.messageType !== 'wave_broadcast') return row.payload;
   const wave = db.getWave(row.payload?.payload?.wave?.id);
   if (!wave) return row.payload; // federationRowStopReason has already cancelled it
+  // The notice that a broadcast ended goes as written, with nothing said in
+  // the wave: its server is no longer one of the wave's (v2.185.8).
+  if (row.payload.payload.ended === true && wave.federationAudience !== 'everyone' && !isWaveServer(wave.id, row.targetNode)) return row.payload;
   const fresh = buildWaveBroadcastPayload(wave);
   return { ...fresh, id: row.payload.id };
 }
 
 /** What happens here once an ally has a message (kept from the old send paths). */
-function federationDelivered(row) {
-  if (row.messageType === 'wave_broadcast') {
-    const waveId = row.payload?.payload?.wave?.id;
+function federationDelivered(row, sent) {
+  if (row.messageType !== 'wave_broadcast') return;
+  const wave = db.getWave(row.payload?.payload?.wave?.id);
+  if (!wave) return;
+  if (wave.federationAudience === 'everyone') {
     // Only once the ally actually has it (v2.83.0).
-    if (waveId && db.getWave(waveId)) db.addWaveFederationNode(waveId, row.targetNode);
+    db.addWaveFederationNode(wave.id, row.targetNode);
+    return;
+  }
+  // v2.185.8 [SECURITY] (NEON-012, review round 1): a wave kept to its people
+  // gains a server when someone there accepts an invitation, never here. Its
+  // settings go to its servers this way too, and one that was removed while it
+  // held its answer back was put in again, unlisted, and sent everything said
+  // from then on. The wave is read as it is now, not as it was when sent.
+  //
+  // If what it was just given is a broadcast that has ended meanwhile, it
+  // hasn't been told: it wasn't one of the wave's servers yet.
+  if (sent?.payload?.audience === 'everyone' && !isWaveServer(wave.id, row.targetNode)) {
+    sendFederation(row.targetNode, 'wave_broadcast', buildBroadcastEnded(wave));
   }
 }
 
@@ -35611,11 +35678,13 @@ async function deliverFederationRow(rowId) {
   let status = 0;
   let body = null;
   let error = null;
+  let sent = null;
   try {
     // The whole answer, body included, within the request's deadline and a
     // size limit: a body that stalls must not hold the queue (or outlive the
     // claim), and one that fails is no answer at all.
-    const answer = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', federationPayloadToSend(row),
+    sent = federationPayloadToSend(row);
+    const answer = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', sent,
       { readBody: FEDERATION_ANSWER_MAX_BYTES });
     try { body = JSON.parse(answer.text); } catch { body = null; }
     status = answer.status;
@@ -35630,7 +35699,7 @@ async function deliverFederationRow(rowId) {
   try {
     if (kind === 'delivered') {
       db.finishFederationMessage(row.id, 'delivered');
-      federationDelivered(row);
+      federationDelivered(row, sent);
       return { outcome: 'delivered', status, error: null };
     }
     if (kind === 'refused') {

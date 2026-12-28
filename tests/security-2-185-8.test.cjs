@@ -36,7 +36,7 @@ const swap = (find, put) => (src) => {
   return src.replace(find, () => put);
 };
 
-/** Another server: records what it is sent. `removal`: its answer when asked to remove someone (null: it doesn't answer). */
+/** Another server: records what it is sent. `removal`: its answer when asked to remove someone (null: it doesn't answer). `slow`: answers a wave_broadcast once this settles. */
 async function ally(t) {
   const got = [];
   const peer = { got, removal: { status: 200, body: { ok: true, removed: true, remaining: 0 } } };
@@ -48,6 +48,7 @@ async function ally(t) {
         if (!peer.removal) return req.socket.destroy();
         res.statusCode = peer.removal.status; return res.end(JSON.stringify(peer.removal.body));
       }
+      if (peer.slow && body.type === 'wave_broadcast') return peer.slow.then(() => res.end('{"success":true}'));
       return res.end('{"success":true}');
     });
   });
@@ -56,7 +57,7 @@ async function ally(t) {
   return Object.assign(peer, { base: `http://127.0.0.1:${srv.address().port}`, of: (type) => got.filter(m => m.body?.type === type).map(m => m.body.payload) });
 }
 
-async function startServer(t, { patch = [], patchDb = [], near = null, seed } = {}) {
+async function startServer(t, { patch = [], patchDb = [], near = null, other = null, seed } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-21858-'));
   let child = null;
   t.after(() => { if (child && child.exitCode === null) child.kill('SIGKILL'); fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 }); });
@@ -76,7 +77,7 @@ async function startServer(t, { patch = [], patchDb = [], near = null, seed } = 
   for (const id of ['ann', 'bob', 'cat']) db.createUser({ id, handle: id, email: `${id}@example.test`, passwordHash: hash, displayName: id });
   db.db.prepare("UPDATE users SET role = 'user', is_admin = 0").run();
   db.setServerIdentity({ nodeName: 'host.example', ...KEYS['host.example'] });
-  for (const [node, base] of [['near.example', near?.base || 'http://127.0.0.1:9'], ['other.example', 'http://127.0.0.1:9']]) {
+  for (const [node, base] of [['near.example', near?.base || 'http://127.0.0.1:9'], ['other.example', other?.base || 'http://127.0.0.1:9']]) {
     db.db.prepare("INSERT INTO federation_nodes (id, node_name, base_url, public_key, status, protocol_version, created_at) VALUES (?, ?, ?, ?, 'active', 4, ?)")
       .run(`fed-${node}`, node, base, KEYS[node].publicKey, new Date().toISOString());
   }
@@ -197,6 +198,25 @@ test('[008] counterfactual: unlinked, the refresh token it replaced still works'
   assert.equal((await confirming(s, '/api/auth/reauth')).refresh, 200);
 });
 
+/** A token from before logins had a lineage, renewed once; then the password is confirmed with the first one. */
+const olderPair = async (s) => {
+  const old = session(s, { age: HOUR, lasts: 7 * DAY });
+  const sibling = await renew(s, old);
+  assert.equal(sibling.status, 200);
+  assert.match(sibling.claims.fam, /^lin-/, 'precondition: they share a lineage only the row of the first one names');
+  const again = await s.api('POST', '/api/auth/reauth', { token: old, body: { password: PASSWORD } });
+  assert.equal(again.status, 200, again.text);
+  const open = async (token) => (await s.api('GET', '/api/waves', { token })).status;
+  return { used: await open(again.body.token), sibling: await open(sibling.token) };
+};
+test('[008] confirming it with an older token ends what that was renewed into', T, async (t) => {
+  assert.deepEqual(await olderPair(await startServer(t)), { used: 200, sibling: 401 });
+});
+test('[008] counterfactual: by the token\'s own claim alone, that stays signed in', T, async (t) => {
+  const s = await startServer(t, { patch: [swap('      replacesFamily: oldFamily,', "      replacesFamily: typeof decoded.fam === 'string' ? decoded.fam : null,")] });
+  assert.deepEqual(await olderPair(s), { used: 200, sibling: 200 });
+});
+
 // ------------------------------------------------------- 012 who is in a wave
 
 const zed = { nodeName: 'near.example', handle: 'zed', remoteUserId: 'u-zed' };
@@ -262,6 +282,95 @@ test('[012] the same when their server says they left', T, async (t) => {
   const s = await startServer(t, { near: await ally(t), seed: sharedWave() });
   await s.inbox('near.example', 'wave_member_left', { originWaveId: s.seeded, handle: 'zed', remaining: 4 });
   assert.deepEqual([listed(s, s.seeded), servers(s, s.seeded)], [[], []]);
+});
+
+
+// Review round 1: a server that is out of the wave stays out, and gets nothing more.
+const say = async (s, token, content) => { assert.ok((await s.api('POST', '/api/pings', { token, body: { wave_id: s.seeded, content } })).status < 300); await s.settle(); };
+const wasSent = (peer, content) => peer.of('new_ping').some(p => JSON.stringify(p).includes(content));
+const arrives = async (peer, type, n = 1) => { const end = Date.now() + 8000; while (peer.of(type).length < n) { assert.ok(Date.now() < end, `no ${type} arrived`); await new Promise(r => setTimeout(r, 25)); } };
+const PUT_BACK = swap(`  if (wave.federationAudience === 'everyone') {
+    // Only once the ally actually has it (v2.83.0).`, `  if (true) {
+    // Only once the ally actually has it (v2.83.0).`);
+
+const removedWhileAnswering = async (t, patch = []) => {
+  const near = await ally(t); let answer; near.slow = new Promise(r => { answer = r; });
+  const s = await startServer(t, { near, seed: sharedWave(), patch });
+  const tk = (await s.login('ann')).token;
+  assert.equal((await s.api('PUT', `/api/waves/${s.seeded}`, { token: tk, body: { pingTtl: 86400 } })).status, 200);
+  await arrives(near, 'wave_broadcast');
+  assert.equal((await remove(s, tk, s.seeded)).status, 200);
+  assert.deepEqual(servers(s, s.seeded), []);
+  answer(); await s.settle();
+  await say(s, tk, 'said afterwards');
+  return { servers: servers(s, s.seeded), sent: wasSent(near, 'said afterwards') };
+};
+test('[012] a server removed while it holds an answer back is not put in again by it', T, async (t) => {
+  assert.deepEqual(await removedWhileAnswering(t), { servers: [], sent: false });
+});
+test('[012] counterfactual: until the review, its answer did that', T, async (t) => {
+  assert.deepEqual(await removedWhileAnswering(t, [PUT_BACK]), { servers: ['near.example'], sent: true });
+});
+
+/** A broadcast near and other have; someone on near is in it. Ended by `how`. */
+const both = (db) => { const w = sharedWave({ audience: 'everyone' })(db); db.db.prepare("UPDATE waves SET privacy = 'crossServer' WHERE id = ?").run(w); db.db.prepare("UPDATE users SET role = 'admin', is_admin = 1 WHERE id = 'ann'").run(); db.addWaveFederationNode(w, 'other.example'); return w; };
+const ENDINGS = {
+  'as an admin does': (s, token) => s.api('POST', `/api/waves/${s.seeded}/broadcast`, { token, body: { everyone: false } }),
+  'by making it private': (s, token) => s.api('PUT', `/api/waves/${s.seeded}`, { token, body: { privacy: 'private' } }),
+};
+const ended = async (t, how, patch = []) => {
+  const near = await ally(t), other = await ally(t);
+  const s = await startServer(t, { near, other, seed: both, patch });
+  const tk = (await s.login('ann')).token;
+  await say(s, tk, 'said to everyone');
+  assert.ok(wasSent(near, 'said to everyone') && wasSent(other, 'said to everyone'), 'precondition: both have it');
+  assert.equal((await ENDINGS[how](s, tk)).status, 200);
+  await s.settle();
+  await say(s, tk, 'said to its people');
+  const told = other.of('wave_broadcast').at(-1);
+  return { servers: servers(s, s.seeded).sort(), told: told && [told.audience, told.pings.length, told.participants.length], near: wasSent(near, 'said to its people'), other: wasSent(other, 'said to its people') };
+};
+for (const how of Object.keys(ENDINGS)) {
+  test(`[012] a broadcast that is ended ${how} stays only with servers someone in it is on`, T, async (t) => {
+    assert.deepEqual(await ended(t, how), { servers: ['near.example'], told: ['people', 0, 0], near: true, other: false });
+  });
+}
+test('[012] counterfactual: until the review, every server that had it went on getting it', T, async (t) => {
+  const admin = await ended(t, 'as an admin does', [swap('      sending = endBroadcast(waveId);', "      db.setWaveFederationAudience(waveId, 'people'); sending = broadcastWaveToAlliedNodes(db.getWave(waveId), { awaitResults: true });")]);
+  assert.equal(admin.other, true);
+});
+test('[012] counterfactual: and made private, it was still a broadcast elsewhere', T, async (t) => {
+  const got = await ended(t, 'by making it private', [swap('db.updateWavePrivacy(waveId, privacy, groupId); endBroadcast(waveId);', 'db.updateWavePrivacy(waveId, privacy, groupId);')]);
+  assert.deepEqual([got.told, got.other], [undefined, true]);
+});
+test('[012] a server that was still being sent a broadcast when it ended is told so', T, async (t) => {
+  const near = await ally(t), other = await ally(t); let answer; other.slow = new Promise(r => { answer = r; });
+  const s = await startServer(t, { near, other, seed: (db) => { const w = both(db); db.removeWaveFederationNode(w, 'other.example'); return w; } });
+  const tk = (await s.login('ann')).token;
+  s.api('POST', `/api/waves/${s.seeded}/broadcast`, { token: tk, body: { everyone: true } }).catch(() => {});
+  await arrives(other, 'wave_broadcast');
+  assert.equal((await ENDINGS['as an admin does'](s, tk)).status, 200);
+  answer(); await arrives(other, 'wave_broadcast', 2); await s.settle();
+  assert.deepEqual(other.of('wave_broadcast').map(p => p.audience), ['everyone', 'people']);
+  assert.deepEqual(servers(s, s.seeded), ['near.example']);
+});
+test('[012] a wave with people elsewhere, made a broadcast in its settings, goes to every server', T, async (t) => {
+  const near = await ally(t), other = await ally(t);
+  const s = await startServer(t, { near, other, seed: (db) => { const w = sharedWave()(db); db.db.prepare("UPDATE users SET role = 'admin', is_admin = 1 WHERE id = 'ann'").run(); return w; } });
+  assert.equal((await s.api('PUT', `/api/waves/${s.seeded}`, { token: (await s.login('ann')).token, body: { privacy: 'crossServer' } })).status, 200);
+  await arrives(other, 'wave_broadcast'); await s.settle();
+  assert.deepEqual(servers(s, s.seeded).sort(), ['near.example', 'other.example']);
+});
+const encryptedToAll = async (t, patch = []) => {
+  const s = await startServer(t, { patch, seed: (db) => { const w = sharedWave({ encrypted: true })(db); db.db.prepare("UPDATE users SET role = 'admin', is_admin = 1 WHERE id = 'ann'").run(); return w; } });
+  const r = await s.api('PUT', `/api/waves/${s.seeded}`, { token: (await s.login('ann')).token, body: { privacy: 'crossServer' } });
+  return [r.status, r.body?.code];
+};
+test('[012] an encrypted wave can\'t be made a broadcast in its settings either', T, async (t) => {
+  assert.deepEqual(await encryptedToAll(t), [400, 'ENCRYPTED']);
+});
+test('[012] counterfactual: until the review it could', T, async (t) => {
+  assert.equal((await encryptedToAll(t, [swap('  if (changingToCrossServer && wave.encrypted) {', '  if (false) {')]))[0], 200);
 });
 
 const AWAY = { 'does not answer': (n) => { n.removal = null; }, 'answers with an error': (n) => { n.removal = { status: 500, body: { error: 'broken' } }; }, 'is too old to know how': (n) => { n.removal = { status: 404, body: {} }; } };

@@ -299,6 +299,29 @@ test('an old-format key that traces to nobody opens what it sealed, and seals no
   assert.ok((await asked(b, e => e.encryptPing('for zoe only', v.waveId))).value?.ciphertext);
 });
 
+/** Seals in each way with such a key, whose cache is cleared (a renewal) while it is being fetched. */
+const whileFetching = async (t, patch = null) => {
+  const s = await startServer(t); const v = await sealNode(s, await conversation(t, s));
+  const key = await notHers(v, { format: 1, senderUserId: null });
+  const serve = servesInstead(v, key.row, v.noStatements);
+  let b = null;
+  b = await open(t, s, (p) => { if (b && p === `/waves/${v.waveId}/key`) b.e2ee().invalidateWaveKey(v.waveId); return serve(p); }, patch);
+  const audio = await asked(b, e => e.encryptAudioChunk(new Uint8Array([1, 2, 3]).buffer, v.waveId));
+  const older = await asked(b, e => e.encryptLegacyWaveBatch(v.waveId));
+  const given = await asked(b, e => e.distributeKeyToParticipant(v.waveId, v.zoe.id));
+  return { audio, older, given };
+};
+test('nor when the key kept is cleared while it is being fetched', T, async (t) => {
+  const got = await whileFetching(t);
+  assert.deepEqual([got.audio.code, got.older.code, got.given.code], ['KEY_UNPROVEN', 'KEY_UNPROVEN', 'KEY_UNPROVEN']);
+});
+test('counterfactual: asked only of the key that is kept, it is used', T, async (t) => {
+  const got = await whileFetching(t, { name: 'asks-the-cache', file: /e2ee-context\.jsx$/, apply: (src) => swap(swap(src,
+    'if (unprovenKeysRef.current.has(waveKey)) {', 'if (entry && unprovenKeysRef.current.has(entry.waveKey)) {', 'unproven'),
+  '    if (entry?.waveKey !== waveKey) throw keyPending();\n    if (entry.current', '    if (entry?.current', 'dropped') });
+  assert.ok(got.audio.value?.ciphertext, got.audio.error);
+});
+
 test('replacing your keys keeps it readable, and still traces it to nobody', T, async (t) => {
   const s = await startServer(t); const v = await sealNode(s, await conversation(t, s));
   const key = await notHers(v, { format: 1, senderUserId: null });
