@@ -116,7 +116,7 @@ test('Communities across two federated nodes', async (t) => {
         }
         await new Promise(r => setTimeout(r, 50));
       }
-      return { name: selfName, url: `http://127.0.0.1:${selfPort}`, dir };
+      return { name: selfName, url: `http://127.0.0.1:${selfPort}`, dir, jwtSecret: `test-secret-federated-communities-${selfPort}` };
     };
 
     const A = await buildNode(nodeA, portA, nodeB, portB);
@@ -424,9 +424,17 @@ test('Communities across two federated nodes', async (t) => {
       const dbB = new DatabaseSQLite({ dbPath: path.join(B.dir, 'data/farhold.db') });
       dbB.db.prepare('UPDATE users SET cross_port_verified_at = ? WHERE id = ?')
         .run(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(), aliceOnB.id);
+      // A login from before refresh tokens: since v2.185.8 the only kind this
+      // route renews. The one she signed in with is renewed at
+      // /api/auth/token/refresh, and is told so.
+      const legacy = require(path.join(root, 'server/node_modules/jsonwebtoken')).sign({ userId: aliceOnB.id, handle: 'alice', jti: 'legacy' }, B.jwtSecret, { expiresIn: '7d' });
+      dbB.createSession({ userId: aliceOnB.id, tokenHash: crypto.createHash('sha256').update(legacy).digest('hex'),
+        deviceInfo: 'test', ipAddress: '127.0.0.1', expiresAt: new Date(Date.now() + 7 * 86400000).toISOString() });
       dbB.db.close();
+      const rotating = await call(B, 'POST', '/api/auth/renew', { token: aliceOnB.token, body: {} });
+      assert.deepEqual([rotating.status, rotating.body.code], [403, 'USE_REFRESH_TOKEN']);
 
-      const renewed = await call(B, 'POST', '/api/auth/renew', { token: aliceOnB.token, body: {} });
+      const renewed = await call(B, 'POST', '/api/auth/renew', { token: legacy, body: {} });
       assert.equal(renewed.status, 401, 'renewing after a home ban must fail');
       assert.equal(renewed.body.code, 'SESSION_REVOKED');
       assert.match(renewed.body.error, /no longer authorises/,

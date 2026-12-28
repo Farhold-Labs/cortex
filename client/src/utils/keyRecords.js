@@ -172,6 +172,38 @@ export function unacknowledgedChanges(records) {
     }));
 }
 
+/**
+ * Was this wrapped key made by the person it names? (v2.153.0; v2.185.8
+ * [SECURITY], NEON-009.) Judged by what this device already knows of them
+ * first, and only then by what the server says now:
+ *   - the key is one a statement of theirs names, signed by the identity on
+ *     record for them if there is one; or
+ *   - it is a key on record for them, which was checked when it was noted. So
+ *     a server that has gone, and its statements with it, takes no wave away.
+ * Nothing known of them anywhere is someone from before identities, accepted
+ * as a key lookup accepts them, unless `signed` asks for a signature. No
+ * statements from someone known to have an identity is not that: it used to be
+ * taken for it, so a server had only to leave them out.
+ * @param statements that person's checked statements ([{ identityKey, encryptionKey }])
+ */
+export function wrapperIsTheirs({ records, personId, wrapperKey, statements = [], signed = false }) {
+  const e = records?.people?.[personId];
+  const known = e?.identity ? [e.identity, e.previousIdentity].filter(Boolean) : null;
+  if (statements.some(st => st.encryptionKey === wrapperKey && (!known || known.includes(st.identityKey)))) return true;
+  if (known) return !e.unsigned && !!wrapperKey && (e.key === wrapperKey || e.previousKey === wrapperKey);
+  return !signed && statements.length === 0;
+}
+
+/**
+ * What to say of a signed ping when the server gives no statement of its
+ * author's at all (v2.185.8): 'unverifiable', with a mark, for someone whose
+ * identity this device has on record; 'unchecked', with none, for someone it
+ * knows nothing of.
+ */
+export function unprovenAuthorStatus(records, personId) {
+  return records?.people?.[personId]?.identity ? 'unverifiable' : 'unchecked';
+}
+
 const latest = (e) => [e.changedAt, e.seenAt, e.verifiedAt, e.unverifiedAt, e.renewedAt, e.unsignedAt]
   .filter(Boolean).sort().pop() || '';
 

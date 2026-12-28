@@ -170,6 +170,7 @@ async function run({ stripSharing = false, stripPlain = false } = {}) {
     const waveId = w.body.id;
     raw("UPDATE waves SET federation_state = 'origin' WHERE id = ?", waveId);
     raw("INSERT INTO wave_federation (wave_id, node_name, status) VALUES (?, 'peer.example', 'active')", waveId);
+    raw("INSERT INTO wave_remote_members (wave_id, node_name, handle, remote_user_id, joined_at) VALUES (?, 'peer.example', 'zed', 'u-zed', ?)", waveId, now);
     const r = {};
 
     // 1. Protocol 3

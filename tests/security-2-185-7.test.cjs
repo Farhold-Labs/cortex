@@ -610,7 +610,7 @@ async function boundTo(t, source) {
   return out;
 }
 test('[011] nor by inviting their address on another server', T, async (t) => {
-  assert.deepEqual(await boundTo(t, '../server/database-sqlite.js'), { peer: ['admin'], newcomer: ['Quiet'], waiting: 0, returning: ['admin', 'member'] });
+  assert.deepEqual(await boundTo(t, '../server/database-sqlite.js'), { peer: ['admin'], newcomer: ['Quiet'], waiting: 0, returning: ['admin'] });
 });
 test('[011] counterfactual: unasked, their next sign-in brings it', T, async (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-21857-src-'));
@@ -619,7 +619,7 @@ test('[011] counterfactual: unasked, their next sign-in brings it', T, async (t)
   fs.cpSync(path.join(root, 'server/lib'), path.join(temp, 'lib'), { recursive: true });
   fs.symlinkSync(path.join(root, 'server/node_modules'), path.join(temp, 'node_modules'), 'dir');
   const f = path.join(temp, 'database-sqlite.js');
-  fs.writeFileSync(f, swap("        if (existingMembership && existingMembership.state === 'active') {\n", '        if (false) {\n')(swap("\n            && canChooseRoleFor(this, invite.invited_by, userId, invite.community_id).allowed", '')(fs.readFileSync(f, 'utf8'))));
+  fs.writeFileSync(f, swap("        if (existingMembership && existingMembership.state === 'active') {\n", '        if (false) {\n')(swap('canChooseRoleFor(this, invite.invited_by, userId, invite.community_id).allowed', 'true')(fs.readFileSync(f, 'utf8'))));
   const got = await boundTo(t, f);
   assert.deepEqual([got.peer, got.returning], [['Quiet', 'admin'], ['Quiet', 'admin']]);
 });
