@@ -149,6 +149,7 @@ Cortex supports PIN-protected hidden waves (Ghost Protocol). These waves:
 
 - Don't appear in your wave list without entering a PIN
 - Cannot be proven to exist without the user's key
+- Aren't named in push notifications or emails, which say only that there is new activity (mentions, replies and reactions since v2.185.7). Reminders of a hidden wave's events do name the event
 - Provide cryptographic participation deniability — there is no way to prove a user is part of a hidden wave by examining the database
 
 ---

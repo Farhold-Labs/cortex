@@ -291,8 +291,9 @@ test('[recovery] it takes the password, the right account and a code made for th
   const code = s.sent().at(-1);
   assert.equal((await regenerate(s, cat, { mfaMethod: 'email', challengeId: his.body.challengeId, mfaCode: code })).body.code, 'CODE_SPENT', 'another person\'s');
   assert.equal((await regenerate(s, bob, { mfaMethod: 'email', challengeId: challenge(s, 'bob', 'email_disable', '424242'), mfaCode: '424242' })).body.code, 'CODE_SPENT', 'made for something else');
-  assert.equal((await regenerate(s, bob, { mfaMethod: 'totp', mfaCode: authenticator.generate(SECRET) })).status, 400, 'a method that is off');
-  assert.equal((await regenerate(s, bob, {})).status, 400);
+  // ann's, so that bob stays under the ten failures an account has (v2.185.7).
+  assert.equal((await regenerate(s, ann, { mfaMethod: 'email', challengeId: his.body.challengeId, mfaCode: code })).status, 400, 'a method that is off');
+  assert.equal((await regenerate(s, ann, {})).status, 400);
   // Five tries, then a new one is needed (the account's own count aside).
   s.sql('DELETE FROM account_lockouts');
   for (let i = 0; i < 4; i++) assert.equal((await regenerate(s, bob, { mfaMethod: 'email', challengeId: his.body.challengeId, mfaCode: otherThan(code) })).body.code, undefined);

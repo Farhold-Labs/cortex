@@ -5,6 +5,43 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.7] - 2026-12-27
+
+Three more high findings of the independent audit of 2026-12-24 (011, 015 and 019), and a check the review of v2.185.6 pointed out.
+
+### Security
+- **What is said in a wave is told only to people who can read it now** (015, high). Someone removed from a wave, or banned from its Community, went on getting a notification, a push and an email, with the wave's name and the first 100 characters, whenever anyone replied to something they once wrote there. Reactions told them too. All of it now asks whether the person can read the wave (`shouldCreateNotification()`).
+  - **A disabled or banned account is told nothing at all.** It couldn't sign in, but its phone and inbox went on getting mentions and replies. It isn't rung either: a call to it is refused as to someone who isn't a contact.
+- **A crew's wave reaches its crew, and nobody else** (015, high; found by the review of this release). Someone taken out of a crew on the crew's own page stayed on its waves' list in memory until the server restarted. Someone in a private wave that was then given to a crew without them stayed on it for good. They couldn't open the wave, but an open app went on receiving its messages, live, and its "went live" pushes.
+  - Live messages and those pushes now ask whether each person can read the wave (`waveAdmits()`), whatever list they are on.
+  - Such a person no longer counts as one of the wave's people (`waveMemberIds()`). In an encrypted wave they were also given its new keys. Changing who can see a wave now asks for a new key as well.
+  - They could bring someone else into the wave, and so into the crew. They can't now, and they can be invited back, which was refused as "already in this wave".
+  - They are told that the wave is gone, so their app closes it. Removing someone on the crew's page now does what removing them from one of its waves did.
+- **A hidden wave stays hidden in every notification** (015). Pushes about ordinary activity already said only "New activity on the cortex". Mentions, replies and reactions gave the wave's name and what was written, on the lock screen and by email. Now no push does, nor the notification the app itself pops up, and the email says only that there is new activity (`quietIfHidden()`).
+  - Reminders of events still name the event, as the calendar does.
+  - The parts of a push that a phone doesn't show no longer say who wrote. A push to the Android app passes through Google unencrypted.
+- **Guesses at a password are counted per account** (019, high). The limit on the routes that ask someone signed in for their password went by a name in the request that those routes never read, so a new name each time meant no limit. Someone holding a stolen login could go on guessing.
+  - One count now covers them all, whatever the request says and wherever it comes from: ten wrong passwords in 15 minutes, then `429`. They are confirming it's you, extending a session, signing in again within the grace period, approving a sign-in on another server, deleting the account, turning off two-factor authentication, making new recovery codes, and changing the password, which had this limit already.
+  - Reaching this limit signs nobody out, and doesn't stop them signing in. Signing in again within the grace period, and making new recovery codes, still count towards the account's own lock as well.
+  - Right passwords count towards a wider limit of 30, because checking one is slow on purpose.
+- **Signing in has a limit per address too, whatever names are tried:** ten times the limit per name, 300 in 15 minutes unless `RATE_LIMIT_LOGIN_IP_MAX` says otherwise. The same name in other capitals, or with spaces, no longer counts as another.
+  - Asking about a suspended account goes by the address, and renewing a session and joining a Community by the account. They used the same limit, with the same hole.
+- **Giving someone a Community role takes ranking above them** (011, high), as taking one away does. A channel can deny a role things, and a denial wins over everything else the person holds, so an admin could make a role that can't see the channels and give it to the owner. The owner couldn't take it off themselves.
+  - Nobody gives a role to themselves, to someone of their own rank or above, or to someone who has left. The app no longer offers it.
+  - The other ways a role arrives follow the same rule (`canChooseRoleFor()`; found by the review of this release). Adding someone who is already a member changes nothing; it gave them the member role again. An invite link lets a member in and is not used up; it gave them its role. An invitation to someone's address on another server did the same at their next sign-in. Reviewing a crew's wave makes a role for the people below you, and names the others in the wave, so everyone keeps it.
+- **No channel rule shuts an owner out.** An admin didn't need to give a role: a rule for "members", which most owners also are, did the same, and the channel was then missing from the owner's own list. Denials no longer reach a Community's owner. This also undoes any that did. Found while fixing 011; the audit didn't list it.
+- **A public event page shows only its wave's own events.** A personal event saved with a wave's id, which was possible before v2.185.5, could be opened, and answered, at that wave's public address by someone who had its id. A read-only count on all five servers found none.
+
+### Tested
+- `tests/security-2-185-7.test.cjs` runs each against a real server, reading the pushes and emails that would have left it, and again with the fix taken out, where the same checks come out the other way.
+- An older test of recovery codes makes two of its mistakes from another account, to stay under the new limit.
+- One older test, for `@everyone` in a restricted channel, takes the new check out as well: by itself it now stops the leak that test brings back.
+
+### Upgrading
+- No migration and no dependency changes.
+- New optional setting: `RATE_LIMIT_LOGIN_IP_MAX`.
+- **An invite link that carries a role gives it to people who join with it,** no longer to someone who is already a member. Give a member a role from their ⋮ menu in Manage Community.
+
 ## [2.185.6] - 2026-12-27
 
 Server moderators and admins no longer see other people's personal events, nor those of waves they can't read. Finding 025 (medium) of the independent audit of 2026-12-24, and the admin event list, which the review of v2.185.5 pointed out.

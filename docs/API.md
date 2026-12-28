@@ -120,17 +120,22 @@ curl http://localhost:3001/api/waves \
 
 ## Rate Limiting
 
-Cortex implements rate limiting to prevent abuse. Rate limits are enforced per IP address and tracked in-memory.
+Cortex implements rate limiting to prevent abuse. Rate limits are tracked in memory, per IP address or, where the table says so, per account.
 
 ### Global Rate Limits
 
 | Endpoint Category | Requests | Window | Configurable Via |
 |-------------------|----------|--------|------------------|
-| **Login** | 30 | 15 minutes | `RATE_LIMIT_LOGIN_MAX` |
+| **Login**, per IP address and name | 30 | 15 minutes | `RATE_LIMIT_LOGIN_MAX` |
+| **Login**, per IP address, any name (v2.185.7) | 300 | 15 minutes | `RATE_LIMIT_LOGIN_IP_MAX` (default: ten times the above) |
+| **Wrong passwords while signed in**, per account (v2.185.7) | 10 | 15 minutes | — |
+| **Password checks while signed in**, per account | 30 | 15 minutes | `RATE_LIMIT_LOGIN_MAX` |
 | **Registration** | 15 | 1 hour | `RATE_LIMIT_REGISTER_MAX` |
 | **General API** | 300 | 1 minute | `RATE_LIMIT_API_MAX` |
 | **GIF Search** | 30 | 1 minute | `RATE_LIMIT_GIF_MAX` |
 | **oEmbed** | 30 | 1 minute | `RATE_LIMIT_OEMBED_MAX` |
+
+**Wrong passwords while signed in** is one count for every route that asks for the password: `/api/auth/step-up`, `/api/auth/refresh`, `/api/auth/reauth`, `/api/cross-port/approve`, `/api/account/delete`, `/api/auth/mfa/totp/disable`, `/api/auth/mfa/email/disable/request`, `/api/auth/mfa/recovery/email-code`, `/api/auth/mfa/recovery/regenerate` and `/api/profile/password`. Any refused request counts, a successful one doesn't. Over it, each answers `429`; the session goes on, and signing in isn't affected. Wrong passwords at `/api/auth/reauth` and the two recovery code routes count towards the account lock as well.
 
 ### Rate Limit Headers
 
@@ -3755,7 +3760,8 @@ WebSocket connections are rate-limited per IP:
 | `VAPID_PUBLIC_KEY` | `null` | VAPID public key for push notifications |
 | `VAPID_PRIVATE_KEY` | `null` | VAPID private key for push notifications |
 | `VAPID_EMAIL` | `mailto:admin@cortex.local` | VAPID contact email |
-| `RATE_LIMIT_LOGIN_MAX` | `30` | Login requests per 15 minutes |
+| `RATE_LIMIT_LOGIN_MAX` | `30` | Login requests per 15 minutes, per IP address and name |
+| `RATE_LIMIT_LOGIN_IP_MAX` | ten times `RATE_LIMIT_LOGIN_MAX` | Login requests per 15 minutes from one IP address, whatever the names (v2.185.7) |
 | `RATE_LIMIT_REGISTER_MAX` | `15` | Registration requests per hour |
 | `RATE_LIMIT_API_MAX` | `300` | API requests per minute |
 | `RATE_LIMIT_GIF_MAX` | `30` | GIF search requests per minute |
@@ -5121,7 +5127,7 @@ A Community channel of type `voice` is a LiveKit room that always exists, named 
 
 **Channel type.** `POST /api/communities/:id/channels` accepts `type: "voice"`, and with it `stage: true` (v2.119.0). It answers 403 when `voiceChannels` is off, 503 without LiveKit, and 400 for an unknown type. A channel cannot be converted to or from voice (`PATCH` → 400), but `PATCH { stage: true|false }` switches a voice channel to or from a stage (400 for other channels or a non-boolean). Channels carry `stage` (0/1). Starting or filing a wave in a voice channel → 409.
 
-**Capabilities** (Community roles and channel overrides, deny wins):
+**Capabilities** (Community roles and channel overrides, deny wins, except that nothing is denied an owner since v2.185.7):
 
 | Capability | Allows | Default roles |
 |---|---|---|
@@ -5211,7 +5217,7 @@ What Manage Community uses beyond the routes it always had. Role grants and revo
 |---|---|---|---|
 | GET | `/api/communities/:id/members` | `member.view` | adds `q` (up to 64 characters, matched as plain text against handle and display name, so `%` and `_` are characters) and `staff=1` (only members holding a role above `member`: owner, admins, moderators). Both filter in the query, so they cover the whole membership; `total` counts the filtered set |
 | GET | `/api/communities/:id` | anyone who may discover it | adds `myRoles`: your own roles there, `[{ id, name, priority }]`, highest first, or `[]` if you are not a member |
-| PUT / DELETE | `/api/communities/:id/members/:userId/roles/:roleId` | `member.roles` | unchanged rules: you grant only roles below your own priority whose capabilities you hold, and revoke only from people below you. So an owner appoints admins, and an admin appoints moderators. Both now push `community_roles_changed` (`{ communityId }`) to the person whose roles changed, so their app re-reads its channel list |
+| PUT / DELETE | `/api/communities/:id/members/:userId/roles/:roleId` | `member.roles` | unchanged rules: you grant only roles below your own priority whose capabilities you hold, and revoke only from people below you. Since v2.185.7 you also grant only to active members below you (`403` for yourself, a peer or someone above; `404` for someone who left). The same holds however the role arrives: `POST /api/communities/:id/members` for an active member returns `200` with the membership and changes nothing, `POST /api/communities/join` by an active member returns the community without using the invite or giving its role, and a wave review's `make_role` names peers and those above in the wave instead of giving them the role. So an owner appoints admins, and an admin appoints moderators. Both now push `community_roles_changed` (`{ communityId }`) to the person whose roles changed, so their app re-reads its channel list |
 
 ## Community powers (v2.140.0)
 
