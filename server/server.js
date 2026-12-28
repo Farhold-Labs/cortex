@@ -309,7 +309,7 @@ function issueAuthCredentials(user, req, options) {
   return atomically(() => issueAuthCredentialsNow(user, req, options));
 }
 
-function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, sessionOnly = false, replaces = null, provenHash = null }) {
+function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, sessionOnly = false, replaces = null, replacesFamily = null, provenHash = null }) {
   // The account must still be allowed to sign in now, inside this transaction
   // (batch 2C, CORTEX-SEC-010): callers read it before their password or MFA
   // await, and a ban or disable landing in that wait must not be outlived by a
@@ -327,7 +327,13 @@ function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, 
   }
   const policy = getSecurityPolicy();
   // `rep`: the session this one replaces, retired only once this one is used (v2.146.1).
-  const base = { userId: user.id, handle: user.handle, ...(replaces ? { rep: hashToken(replaces) } : {}) };
+  // `repf`: and the whole login it belonged to (v2.185.8), its refresh token
+  // included. Someone who proves their password again has one login, not two.
+  const base = {
+    userId: user.id, handle: user.handle,
+    ...(replaces ? { rep: hashToken(replaces) } : {}),
+    ...(replacesFamily ? { repf: replacesFamily } : {}),
+  };
 
   if (!supportsRefresh) {
     const token = jwt.sign({ ...base, jti: crypto.randomUUID() }, JWT_SECRET, { expiresIn: sessionDuration });
@@ -339,7 +345,8 @@ function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, 
   // which is exactly what a months-long refresh token must not do. Such logins
   // get an access token and no refresh token at all.
   if (sessionOnly) {
-    const token = jwt.sign({ ...base, jti: crypto.randomUUID() }, JWT_SECRET, { expiresIn: `${policy.accessTokenMinutes}m` });
+    // `so` says so to /api/auth/renew, which extends it for a day at most (v2.185.8).
+    const token = jwt.sign({ ...base, jti: crypto.randomUUID(), so: true }, JWT_SECRET, { expiresIn: `${policy.accessTokenMinutes}m` });
     createSession(user.id, token, req);
     return { token, refreshToken: null, sessionOnly: true };
   }
@@ -6854,13 +6861,15 @@ function endLoginForReuse(record, req) {
 
 // The receipt half of the handshake, run on every authenticated request and
 // socket: the first use of an access token confirms the refresh token it came
-// with (`rt`), and retires the session it replaced (`rep`).
+// with (`rt`), and retires the session it replaced (`rep`) and, when a password
+// was proved again, the login that session was part of (`repf`, v2.185.8).
 const settledHandshakes = new Set();
 
 function settleHandshake(decoded) {
   for (const [key, act] of [
     [decoded?.rt, (id) => db.confirmRefreshToken && db.confirmRefreshToken(id)],
     [decoded?.rep, (hash) => db.revokeSessionByTokenHash && db.revokeSessionByTokenHash(hash)],
+    [decoded?.repf, (family) => db.revokeLogin && db.revokeLogin({ userId: decoded.userId, familyId: family, reason: 'replaced' })],
   ]) {
     if (typeof key !== 'string' || settledHandshakes.has(key)) continue;
     try {
@@ -7109,6 +7118,7 @@ app.post('/api/auth/refresh', authenticateToken, passwordCheckLimiter, async (re
           supportsRefresh: req.body.supportsRefresh === true,
           sessionOnly: req.body.sessionOnly === true,
           replaces: req.token || null,
+          replacesFamily: currentFamilyId(req),
           provenHash: user.passwordHash,
         });
       });
@@ -7136,15 +7146,54 @@ app.post('/api/auth/refresh', authenticateToken, passwordCheckLimiter, async (re
   }
 });
 
+// How long a login without a refresh token may go on renewing itself, counted
+// from when its password was proved (v2.185.8, NEON-008). "This session only"
+// gets a day. A long-lived token from an app that can't rotate gets what the
+// instance allows a login in all, or failing that the time an idle one is kept.
+const SESSION_ONLY_RENEW_SECS = 24 * 60 * 60;
+
+/**
+ * May this access token be renewed without a password, and for how long?
+ *
+ * Only one with no refresh token behind it. A rotating login is extended by
+ * its refresh token (/api/auth/token/refresh), where its idle and absolute
+ * ends and reuse detection apply. Until v2.185.8 its one-hour access token
+ * could be renewed here instead, again and again, by anyone who had got hold
+ * of it. A renewed token carries `sit`, when the password was proved, so the
+ * end stays where it was however often it is renewed.
+ *
+ * @returns {{ seconds, claims }|{ refuse: { status, body } }}
+ */
+function renewalTerms(decoded, familyId) {
+  if (decoded.fam?.startsWith?.('fam-') || familyId?.startsWith?.('fam-')) {
+    return { refuse: { status: 403, body: { error: 'This session is renewed with its refresh token.', code: 'USE_REFRESH_TOKEN' } } };
+  }
+  const policy = getSecurityPolicy();
+  const duration = decoded.exp - decoded.iat;
+  const since = Number.isFinite(decoded.sit) && decoded.sit < decoded.iat ? decoded.sit : decoded.iat;
+  // One issued before v2.185.8 doesn't say `so`: it is told by its length.
+  const sessionOnly = decoded.so === true || (decoded.sit === undefined && duration <= policy.accessTokenMinutes * 60);
+  const allowed = sessionOnly ? SESSION_ONLY_RENEW_SECS : (policy.sessionAbsoluteDays || policy.sessionIdleDays) * 86400;
+  const now = Math.floor(Date.now() / 1000);
+  const end = Math.min(now + duration, since + allowed);
+  // Nothing to gain: it already runs to the end of what is allowed.
+  if (since + allowed <= decoded.exp) {
+    return { refuse: { status: 403, body: { error: 'Please confirm your password to stay signed in.', code: 'PASSWORD_REQUIRED' } } };
+  }
+  return { seconds: end - now, claims: { sit: since, ...(sessionOnly ? { so: true } : {}) } };
+}
+
 // Silent session renewal — no password, active users only (v2.45.3)
-// Preserves original token duration so a 7d session stays 7d on renewal.
+// Preserves original token duration so a 7d session stays 7d on renewal, up to
+// the end renewalTerms() sets. Not for rotating logins (v2.185.8).
 app.post('/api/auth/renew', authenticateToken, renewLimiter, async (req, res) => {
   try {
     const decoded = jwt.decode(req.token);
     if (!decoded?.iat || !decoded?.exp) {
       return res.status(400).json({ error: 'Token missing timing claims' });
     }
-    const originalDurationSecs = decoded.exp - decoded.iat;
+    const early = renewalTerms(decoded, currentFamilyId(req));
+    if (early.refuse) return res.status(early.refuse.status).json(early.refuse.body);
 
     // CORTEX-COMM-003 — every renewal path asks the home node, not just the
     // rotating one.
@@ -7205,6 +7254,8 @@ app.post('/api/auth/renew', authenticateToken, renewLimiter, async (req, res) =>
         const stored = !claimed && SESSION_TRACKING_ENABLED ? (db.getSessionByTokenHash(tokenHash)?.familyId || null) : null;
         const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: claimed || stored });
         if (refusal) return { refuse: refusal };
+        const terms = renewalTerms(decoded, claimed || stored);
+        if (terms.refuse) return { refuse: terms.refuse };
         let lineage = claimed || stored;
         if (!lineage && SESSION_TRACKING_ENABLED && db.adoptSessionLineage) {
           lineage = db.adoptSessionLineage(tokenHash, `lin-${crypto.randomUUID()}`);
@@ -7215,9 +7266,9 @@ app.post('/api/auth/renew', authenticateToken, renewLimiter, async (req, res) =>
         // Tracking off (development only): no rows, nothing to share.
         if (!lineage) lineage = `lin-${crypto.randomUUID()}`;
         const token = jwt.sign(
-          { userId: req.user.userId, handle: req.user.handle, jti: crypto.randomUUID(), fam: lineage, rep: hashToken(req.token) },
+          { userId: req.user.userId, handle: req.user.handle, jti: crypto.randomUUID(), fam: lineage, rep: hashToken(req.token), ...terms.claims },
           JWT_SECRET,
-          { expiresIn: originalDurationSecs }
+          { expiresIn: terms.seconds }
         );
         createSession(req.user.userId, token, req);
         return { token };
@@ -7330,6 +7381,11 @@ app.post('/api/auth/reauth', passwordCheckLimiter, async (req, res) => {
     // that someone whose answer was lost can try again within the grace period.
     if (expiredAgo < 0) revokeSessionByToken(expiredToken);
 
+    // Review of v2.185.8: the login it is part of, by its own claim or, for a
+    // token from before those, by its row, as renewing it wrote (currentFamilyId).
+    const oldFamily = (typeof decoded.fam === 'string' && decoded.fam)
+      || (SESSION_TRACKING_ENABLED && db.getSessionByTokenHash?.(hashToken(expiredToken))?.familyId) || null;
+
     // Grace-period re-auth re-establishes a session from a password, so it
     // hands back the same credentials a fresh login would (v2.81.2). Otherwise
     // a user who let their token lapse dropped back to a legacy JWT and lost
@@ -7338,6 +7394,8 @@ app.post('/api/auth/reauth', passwordCheckLimiter, async (req, res) => {
       sessionDuration: getSessionDuration(requestedDuration),
       supportsRefresh: req.body.supportsRefresh === true,
       sessionOnly: req.body.sessionOnly === true,
+      // The login the expired token was part of ends once this one is used (v2.185.8).
+      replacesFamily: oldFamily,
       provenHash: user.passwordHash,
     });
     const newToken = creds.token;
@@ -9162,7 +9220,10 @@ app.post('/api/e2ee/keys/replace', authenticateToken, (req, res) => {
       k && typeof k.waveId === 'string' && Number.isInteger(k.keyVersion) && (k.drop === true || (
         typeof k.encryptedWaveKey === 'string' && k.encryptedWaveKey.length <= 1000
         && /^[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(k.encryptedWaveKey)
-        && k.senderPublicKey === publicKey && (k.format === 1 || k.format === 2))))) {
+        // v2.185.8: a format-1 key the device couldn't trace stays traceable
+        // to nobody, so it names a keypair of its own.
+        && (k.senderPublicKey === publicKey || (k.format === 1 && typeof k.senderPublicKey === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(k.senderPublicKey) && k.senderPublicKey.length <= 400))
+        && (k.format === 1 || k.format === 2))))) {
       return res.status(400).json({ error: 'Invalid wave keys' });
     }
     const blob = (b) => b === null || b === undefined ? null
@@ -20876,6 +20937,49 @@ function tellCopyMembershipFloor(nodeName, waveId, handle, number) {
 }
 
 /**
+ * One of the wave's servers has nobody left in it (v2.138.0): stop sending it
+ * the wave. As this server has it (v2.185.8 [SECURITY], NEON-012): a server
+ * used to stay in the wave for as long as it said someone was left there, and
+ * so went on getting everything said in it. A broadcast is for whole servers,
+ * so there it is still theirs to say.
+ */
+function dropServerWithNobodyListed(wave, nodeName, remaining) {
+  if (db.listWaveRemoteMembers(wave.id).some(m => m.node_name === nodeName)) return;
+  if (wave.federationAudience === 'everyone' && remaining !== 0) return;
+  if (remaining > 0) console.warn(`[federation] ${nodeName} counts ${Number(remaining)} still in ${wave.id}; nobody there is listed here, so it is no longer in the wave`);
+  db.removeWaveFederationNode(wave.id, nodeName);
+  announceWaveServers(wave.id);
+}
+
+/**
+ * Someone was removed from a wave of ours while their server couldn't be asked
+ * (v2.185.8). It is told once it can be; the membership is named, so a newer
+ * one, accepted meanwhile, is left alone.
+ */
+function tellCopyMemberRemoved(node, waveId, handle, membershipNumber = null) {
+  if (!FEDERATION_ENABLED || !federationMayQueue(node)) return;
+  const envelope = createFederationEnvelope(`wave-member-removed-${uuidv4()}`, 'wave_member_removed',
+    { originWaveId: waveId, handle, ...(isMembershipNumber(membershipNumber) ? { membershipNumber } : {}) });
+  sendFederation(node.nodeName, 'wave_member_removed', envelope);
+}
+
+/**
+ * May this person's server speak for them in a wave of ours? (v2.185.8
+ * [SECURITY], NEON-012.) Everyone in it from another server is listed: they
+ * accepted an invitation, or were listed when they posted, until this release.
+ * That was the hole: any server in the wave could name someone new, who was
+ * then one of its people and, in an encrypted wave, was given its keys. The
+ * listed person is known by their id on their server; a handle that now has
+ * another id is someone else. A broadcast is for whole servers.
+ */
+function remoteAuthorListed(wave, nodeName, author) {
+  if (wave.federationAudience === 'everyone') return true;
+  if (remoteWaveMember(wave.id, nodeName, author.id)) return true;
+  const byHandle = db.getWaveRemoteMember(wave.id, nodeName, author.handle);
+  return !!byHandle && !byHandle.remote_user_id;
+}
+
+/**
  * Nobody here is in this copy any more (v2.138.0): delete it, with what was
  * cached of it. A broadcast copy is everyone's and stays.
  */
@@ -22849,13 +22953,21 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // Batch 3B: "nobody is left there" is as of when it was sent. A report
         // that arrives late, after someone else there accepted, must not drop
         // their server: it is dropped only if nobody of it is listed here now.
-        const stillThere = db.listWaveRemoteMembers(ours.id).some(m => m.node_name === sourceNode.nodeName);
-        if (remaining === 0 && !stillThere) { db.removeWaveFederationNode(ours.id, sourceNode.nodeName); announceWaveServers(ours.id); }
+        dropServerWithNobodyListed(ours, sourceNode.nodeName, remaining);
         // v2.153.0: they held the key; it is renewed without them. Only if they
         // were still listed: when the owner removed them here, their server's
         // report that they left arrives after, and must not renew it again.
         if (wasListed && db.isWaveEncrypted(ours.id)) { db.markWaveRekeyNeeded(ours.id); notifyRekeyNeeded([ours.id]); }
         broadcastToWave(ours.id, { type: 'wave_updated', wave: { id: ours.id } });
+        break;
+      }
+
+      case 'wave_member_removed': {
+        // v2.185.8 (copy side): the wave's server removed one of our people
+        // while this server couldn't be asked. Only from that server, about
+        // its own wave: the copy is found by (sender, wave id).
+        const done = removeFromFederatedCopy(sourceNode, payload, { late: true });
+        if (done.status === 400) reject('malformed payload');
         break;
       }
 
@@ -23158,10 +23270,18 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           break;
         }
 
-        // v2.138.0: someone posting from a server in the wave is one of its
-        // people there. This is how travellers who joined before v2.137.0
-        // (when nobody recorded them) come to be listed.
-        if (isOriginServer && author?.handle && typeof author.handle === 'string' && !/[@\s]/.test(author.handle)) {
+        // v2.185.8 [SECURITY]: nor is someone who was never in it.
+        if (isOriginServer && !remoteAuthorListed(localWave, sourceNode.nodeName, author)) {
+          console.warn(`[federation] ${sourceNode.nodeName} sent a ping by someone not in wave ${localWave.id}: refused`);
+          reject('author is not in this wave');
+          break;
+        }
+
+        // v2.138.0: someone posting into a broadcast is listed with its people
+        // elsewhere; anyone else is listed already, and what is shown of them
+        // is brought up to date (v2.185.8).
+        if (isOriginServer && !/[@\s]/.test(author.handle)
+            && (localWave.federationAudience === 'everyone' || db.getWaveRemoteMember(localWave.id, sourceNode.nodeName, author.handle))) {
           db.addWaveRemoteMember(localWave.id, {
             nodeName: sourceNode.nodeName, handle: author.handle,
             remoteUserId: typeof author.id === 'string' ? author.id.slice(0, 100) : null,
@@ -23956,10 +24076,19 @@ function runInboxEffects(effects, type, from) {
 // The wave's own server removes someone here from its wave (v2.138.0). Only
 // the server a copy came from can: the copy is found by (sender, wave id).
 app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenticateFederationRequest, (req, res) => {
-  const sourceNode = req.federationNode;
-  const originWaveId = typeof req.body?.originWaveId === 'string' ? req.body.originWaveId : '';
-  const handle = typeof req.body?.handle === 'string' ? req.body.handle : '';
-  if (!originWaveId || !handle || /[@\s]/.test(handle)) return res.status(400).json({ error: 'originWaveId and handle required' });
+  const { status, body } = removeFromFederatedCopy(req.federationNode, req.body);
+  res.status(status).json(body);
+});
+
+/**
+ * The wave's server removed one of our people from our copy of its wave: asked
+ * directly (above), or by a message that waited for this server (v2.185.8).
+ * @returns {{ status: number, body: object }}
+ */
+function removeFromFederatedCopy(sourceNode, asked, { late = false } = {}) {
+  const originWaveId = typeof asked?.originWaveId === 'string' ? asked.originWaveId : '';
+  const handle = typeof asked?.handle === 'string' ? asked.handle : '';
+  if (!originWaveId || !handle || /[@\s]/.test(handle)) return { status: 400, body: { error: 'originWaveId and handle required' } };
   const copy = db.getWaveByOrigin(sourceNode.nodeName, originWaveId);
   const user = db.findUserByHandle(handle);
   let removed = false;
@@ -23967,10 +24096,15 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   // Review 3B round 6: the membership removed. Round 11: named by its
   // number, which this server made; one that is there but malformed is
   // refused, not taken as a removal by handle. Unnumbered, by handle.
-  if (req.body?.membershipNumber != null && !isMembershipNumber(req.body.membershipNumber)) {
-    return res.status(400).json({ error: 'Malformed membershipNumber', code: 'BAD_MEMBERSHIP_NUMBER' });
+  if (asked.membershipNumber != null && !isMembershipNumber(asked.membershipNumber)) {
+    return { status: 400, body: { error: 'Malformed membershipNumber', code: 'BAD_MEMBERSHIP_NUMBER' } };
   }
-  const named = sameUser && isMembershipNumber(req.body?.membershipNumber) ? req.body.membershipNumber : null;
+  const named = sameUser && isMembershipNumber(asked.membershipNumber) ? asked.membershipNumber : null;
+  // v2.185.8: one that waited and names no number is about a membership from
+  // before they had numbers. Someone who accepted since has one, and stays.
+  if (late && !named && sameUser && db.federatedMembershipState(sourceNode.nodeName, originWaveId, user.id).accepted_number > 0) {
+    return { status: 200, body: { ok: true, removed: false, superseded: true } };
+  }
   const state = named ? db.federatedMembershipState(sourceNode.nodeName, originWaveId, user.id) : null;
   const count = () => (copy ? participation.getWaveParticipants(copy.id).length : 0);
   // Review 3B round 6: the acceptance with that number, if its answer is
@@ -23989,9 +24123,9 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   // leave and a new acceptance (rounds 9 and 10).
   if (named && (state.accepted_number > named
       || membershipSendingAbove(membershipScope(sourceNode.nodeName, originWaveId, user.id), named))) {
-    return res.json({ ok: true, removed: false, superseded: true, remaining: count() });
+    return { status: 200, body: { ok: true, removed: false, superseded: true, remaining: count() } };
   }
-  if (!copy && !named) return res.status(404).json({ error: 'No such wave here', code: 'NO_COPY' });
+  if (!copy && !named) return { status: 404, body: { error: 'No such wave here', code: 'NO_COPY' } };
   if (copy && sameUser && participation.isParticipant(copy.id, user.id)) {
     participation.removeParticipant(copy.id, user.id);
     removed = true;
@@ -24000,7 +24134,7 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   }
   const remaining = count();
   if (copy && remaining === 0) dropEmptyFederatedCopy(copy);
-  if (!named) return res.json({ ok: true, removed, remaining });
+  if (!named) return { status: 200, body: { ok: true, removed, remaining } };
   // Review 3B round 8/11: which of their memberships this ended, so the
   // wave's server ends only those: every one made here up to now. None is
   // on its way above the one named (above), and one made after this answer
@@ -24010,8 +24144,8 @@ app.post('/api/federation/wave-members/remove', federationInboxLimiter, authenti
   // is in the wave, and the same holds.
   const endedThrough = db.federatedMembershipsThrough(sourceNode.nodeName, originWaveId, user.id);
   db.raiseFederatedMembershipState(sourceNode.nodeName, originWaveId, user.id, 'removed_through', endedThrough);
-  res.json({ ok: true, removed, remaining, endedThrough });
-});
+  return { status: 200, body: { ok: true, removed, remaining, endedThrough } };
+}
 
 /** The wave's server's invitation ids (`rinv-<uuid>`), as named in an answer or a withdrawal. */
 function isInvitationIdShape(v) {
@@ -26920,6 +27054,38 @@ function buildWaveBroadcastPayload(wave) {
   });
 }
 
+/** Is this one of the servers the wave is on? */
+function isWaveServer(waveId, nodeName) {
+  return (db.getWaveFederationNodes(waveId) || []).some(n => (n.nodeName || n.node_name || n) === nodeName);
+}
+
+/** Tells a server that a broadcast has ended: the wave's settings, and nothing said in it (v2.185.8). */
+function buildBroadcastEnded(wave) {
+  const envelope = buildWaveBroadcastPayload(wave);
+  return { ...envelope, payload: { ...envelope.payload, audience: 'people', participants: [], pings: [], ended: true } };
+}
+
+/**
+ * A broadcast is kept to its people again (v2.185.8 [SECURITY], NEON-012,
+ * review round 1). Every server that had it is told, so that it is no longer
+ * everyone's there. Those with nobody in the wave are then out of it: they
+ * used to stay, and to be sent everything said in it from then on. Called
+ * inside commitWithOutbox, before the audience is changed anywhere else.
+ * Returns a promise of what each server answered.
+ */
+function endBroadcast(waveId) {
+  db.setWaveFederationAudience(waveId, 'people');
+  const wave = db.getWave(waveId);
+  const listed = new Set(db.listWaveRemoteMembers(waveId).map(m => m.node_name));
+  const leaving = (db.getWaveFederationNodes(waveId) || []).map(n => n.nodeName || n.node_name || n).filter(name => !listed.has(name));
+  for (const name of leaving) dropServerWithNobodyListed(wave, name, 0);
+  const told = leaving.filter(name => federationMayQueue(db.getFederationNodeByName(name)))
+    .map(name => sendFederation(name, 'wave_broadcast', buildBroadcastEnded(wave)).result
+      .then(r => ({ node: name, ok: r.outcome === 'delivered', status: r.status || null, error: r.outcome === 'delivered' ? null : (r.error || r.outcome) })));
+  const kept = broadcastWaveToAlliedNodes(wave, { awaitResults: true }); // now only those with someone in it
+  return Promise.all([kept, ...told]).then(([first, ...rest]) => [...first, ...rest]);
+}
+
 /**
  * Send a wave to every active allied port.
  *
@@ -26980,11 +27146,12 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
   }
 
   const privacy = req.body.privacy;
-  const wasLocal = wave.federationState === 'local' || !wave.federationState;
   const changingToCrossServer = privacy === 'crossServer' && wave.privacy !== 'crossServer';
   // Promoting a wave: its privacy, audience and origin and the broadcast rows
   // are written together further down (CORTEX-FED-002, review round 2).
-  const promoting = FEDERATION_ENABLED && changingToCrossServer && wasLocal;
+  // v2.185.8: one that was elsewhere before too. Its servers are only those
+  // its people are on, so without this nobody else was sent the broadcast.
+  const promoting = FEDERATION_ENABLED && changingToCrossServer && wave.federationState !== 'participant';
 
   // v2.134.0: in a Community channel, who sees a wave is chosen through
   // PUT /api/waves/:id/audience, by the Community's owners and admins. A
@@ -27002,6 +27169,11 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
   // on other servers join a conversation by invitation (invite-federated).
   if (changingToCrossServer && !hasRole(db.findUserById(req.user.userId), ROLES.ADMIN)) {
     return res.status(403).json({ error: 'Only a server admin can broadcast a wave to allied servers', code: 'BROADCAST_ADMIN_ONLY' });
+  }
+  // v2.185.8 [SECURITY]: as POST /broadcast says. In a broadcast, whoever
+  // writes from another server is listed, and would be given this wave's keys.
+  if (changingToCrossServer && wave.encrypted) {
+    return res.status(400).json({ error: `An end-to-end encrypted ${T_WAVE()} cannot be broadcast`, code: 'ENCRYPTED' });
   }
 
   // v2.185.4 [SECURITY]: who can see a wave is its owner's choice. An appointed
@@ -27034,7 +27206,11 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
         return res.status(403).json({ error: 'Must be group member' });
       }
     }
-    if (!promoting) {
+    if (wave.federationState === 'origin' && wave.federationAudience === 'everyone' && !sameAudience(privacy, 'crossServer')) {
+      // v2.185.8 [SECURITY]: no longer everyone's here, so not elsewhere
+      // either. It used to stay a broadcast to every allied server.
+      commitWithOutbox(() => { db.updateWavePrivacy(waveId, privacy, groupId); endBroadcast(waveId); });
+    } else if (!promoting) {
       db.updateWavePrivacy(waveId, privacy, groupId);
       if (changingToCrossServer) db.setWaveFederationAudience(waveId, 'everyone');
     }
@@ -27191,10 +27367,13 @@ app.post('/api/waves/:id/broadcast', authenticateToken, guardAsyncRoute('broadca
   const updated = commitWithOutbox(() => {
     if (everyone && wave.privacy !== 'crossServer' && wave.privacy !== 'cross-server') db.updateWavePrivacy(waveId, 'crossServer', null);
     if (wave.federationState !== 'origin') db.setWaveAsOrigin(waveId);
-    db.setWaveFederationAudience(waveId, everyone ? 'everyone' : 'people');
-    const saved = db.getWave(waveId);
-    sending = broadcastWaveToAlliedNodes(saved, { awaitResults: true });
-    return saved;
+    if (everyone) {
+      db.setWaveFederationAudience(waveId, 'everyone');
+      sending = broadcastWaveToAlliedNodes(db.getWave(waveId), { awaitResults: true });
+    } else {
+      sending = endBroadcast(waveId);
+    }
+    return db.getWave(waveId);
   });
   const results = await sending;
   if (db.logActivity) db.logActivity(req.user.userId, everyone ? 'broadcast_wave' : 'unbroadcast_wave', 'wave', waveId, getRequestMeta(req));
@@ -27299,35 +27478,46 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
   const parsed = parseFederatedIdentifier(String(req.params.address || ''));
   if (!parsed) return res.status(400).json({ error: 'Expected handle@server' });
   const partners = db.getWaveFederationNodes(wave.id).map(n => n.nodeName);
-  if (!partners.includes(parsed.nodeName)) return res.status(404).json({ error: 'Not in this wave' });
+  const listedNow = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle);
+  if (!partners.includes(parsed.nodeName) && !listedNow) return res.status(404).json({ error: 'Not in this wave' });
   const node = db.getFederationNodeByName(parsed.nodeName);
-  if (!FEDERATION_ENABLED || !node || node.status !== 'active') {
-    return res.status(409).json({ error: `${parsed.nodeName} is no longer an allied server`, code: 'NOT_ALLIED' });
-  }
 
-  let answer;
+  // v2.185.8 [SECURITY] (NEON-012): who is in a wave of ours is for this
+  // server to say. Their server is asked first, as before; one that is down,
+  // no longer allied or answers with an error no longer stops the removal.
+  // Someone listed here is removed here, and their server is told by a
+  // message that waits for it.
+  let answer = null;
+  let why = null;
   // Review 3B round 6: which membership, so an acceptance answered late
   // there changes nothing. Round 11: by its number.
-  const listedNow = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle);
   const membershipNumber = listedNow?.membership_id && isMembershipNumber(listedNow.membership_number) ? listedNow.membership_number : null;
-  try {
-    const response = await sendSignedFederationRequest(node, 'POST', '/api/federation/wave-members/remove',
-      { originWaveId: wave.id, handle: parsed.handle, ...(membershipNumber ? { membershipNumber } : {}) });
-    answer = { status: response.status, body: await response.json().catch(() => null) };
-  } catch (err) {
-    console.warn(`[federation] removing at ${node.nodeName}: ${err.message}`);
-    return res.status(502).json({ error: `${parsed.nodeName} can't be reached right now. Try again later.`, code: 'NODE_UNREACHABLE' });
+  if (!FEDERATION_ENABLED || !node || node.status !== 'active') {
+    why = { status: 409, body: { error: `${parsed.nodeName} is no longer an allied server`, code: 'NOT_ALLIED' } };
+  } else {
+    try {
+      const response = await sendSignedFederationRequest(node, 'POST', '/api/federation/wave-members/remove',
+        { originWaveId: wave.id, handle: parsed.handle, ...(membershipNumber ? { membershipNumber } : {}) });
+      answer = { status: response.status, body: await response.json().catch(() => null) };
+      if (answer.status === 404 && !answer.body?.code) {
+        why = { status: 409, body: { error: `${parsed.nodeName} needs to update Cortex before people can be removed there`, code: 'NODE_OUTDATED' } };
+      } else if (answer.status < 200 || answer.status >= 300) {
+        why = { status: 502, body: { error: `${parsed.nodeName} did not take the removal. Try again later.`, code: 'NODE_UNREACHABLE' } };
+      }
+    } catch (err) {
+      console.warn(`[federation] removing at ${node.nodeName}: ${err.message}`);
+      why = { status: 502, body: { error: `${parsed.nodeName} can't be reached right now. Try again later.`, code: 'NODE_UNREACHABLE' } };
+    }
   }
-  if (answer.status === 404 && !answer.body?.code) {
-    return res.status(409).json({ error: `${parsed.nodeName} needs to update Cortex before people can be removed there`, code: 'NODE_OUTDATED' });
-  }
-  if (answer.status < 200 || answer.status >= 300) {
-    return res.status(502).json({ error: `${parsed.nodeName} did not take the removal. Try again later.`, code: 'NODE_UNREACHABLE' });
+  if (why) {
+    // Not one of the wave's people as this server has them: nothing to end here.
+    if (!listedNow) return res.status(why.status).json(why.body);
+    answer = null;
   }
   const changed = () => res.status(409).json({ error: `They accepted again meanwhile. Try again to remove them.`, code: 'MEMBERSHIP_CHANGED' });
   // Review 3B round 7: their server kept them, for a newer acceptance that
   // crossed this removal.
-  if (answer.body?.superseded === true) return changed();
+  if (answer?.body?.superseded === true) return changed();
   // The removal here and the notice to the wave's servers commit together (CORTEX-FED-002).
   const done = commitWithOutbox(() => {
     const member = db.getWaveRemoteMember(wave.id, parsed.nodeName, parsed.handle);
@@ -27336,7 +27526,7 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
     // stays, unless their server says it ended that one too (round 8: an
     // answer held past a newer acceptance doesn't; round 11: every one
     // numbered up to endedThrough). Unnumbered, by handle.
-    const endedThrough = isMembershipNumber(answer.body?.endedThrough) ? answer.body.endedThrough : 0;
+    const endedThrough = isMembershipNumber(answer?.body?.endedThrough) ? answer.body.endedThrough : 0;
     if (member && membershipNumber && member.membership_number !== membershipNumber
         && !(isMembershipNumber(member.membership_number) && member.membership_number <= endedThrough)) return false;
     // Batch 3B: removed stays removed, whatever arrives later in their name.
@@ -27345,14 +27535,15 @@ app.delete('/api/waves/:id/travellers/:address', authenticateToken, guardAsyncRo
       db.markWaveRekeyNeeded(wave.id); notifyRekeyNeeded([wave.id]); // v2.153.0
     }
     // Review 3B round 7: as for a leave (S7), only if nobody of it is listed here now.
-    const stillThere = db.listWaveRemoteMembers(wave.id).some(m => m.node_name === parsed.nodeName);
-    if (answer.body?.remaining === 0 && !stillThere) { db.removeWaveFederationNode(wave.id, parsed.nodeName); announceWaveServers(wave.id); }
+    dropServerWithNobodyListed(wave, parsed.nodeName, answer?.body?.remaining);
+    if (!answer) tellCopyMemberRemoved(node, wave.id, parsed.handle, membershipNumber);
     return true;
   });
   if (!done) return changed();
   broadcastToWave(wave.id, { type: 'wave_updated', wave: { id: wave.id } });
   if (db.logActivity) db.logActivity(req.user.userId, 'remove_traveller', 'wave', wave.id, getRequestMeta(req), { nodeName: parsed.nodeName });
-  res.json({ success: true, removed: !!answer.body?.removed, remainingThere: answer.body?.remaining ?? null });
+  // `pending`: removed here; their server has yet to hear of it.
+  res.json({ success: true, removed: !!answer?.body?.removed, remainingThere: answer?.body?.remaining ?? null, ...(answer ? {} : { pending: true, reason: why.body.code }) });
 }));
 
 // Invite federated participants to an existing wave
@@ -29492,6 +29683,9 @@ function waveNeedsRekey(wave) {
   if (!wave || !db.waveEncryptionState?.(wave.id)) return false;
   if (wave.federationState === 'participant') return false; // renewed at its own server (v2.153.0)
   if (db.waveRekeyNeededAt(wave.id)) return true;
+  // v2.185.8 [SECURITY] (NEON-009): and when someone's copy of the current key
+  // was wrapped by a key belonging to nobody here. Devices won't seal with it.
+  if (db.currentWaveKeyUntraced(wave.id)) return true;
   const members = waveMemberIds(wave);
   // People invited when the wave was made are given its key then; until they
   // answer they are expected to hold it. Declining makes them a former holder.
@@ -29903,6 +30097,7 @@ function forwardKeyRequest(copy, requester, versions) {
 
 /** Someone on another server who is one of this wave's people. */
 function remoteWaveMember(waveId, nodeName, userId) {
+  if (typeof userId !== 'string' || !userId) return null; // someone listed before ids were noted has none
   return db.listWaveRemoteMembers(waveId).find(m => m.node_name === nodeName && m.remote_user_id === userId) || null;
 }
 
@@ -35406,9 +35601,8 @@ function federationRowStopReason(row) {
     const waveId = inner.wave?.id;
     const wave = waveId && db.getWave(waveId);
     if (!wave) return 'the wave no longer exists here';
-    if (wave.federationAudience !== 'everyone') {
-      const joined = (db.getWaveFederationNodes(wave.id) || []).some(n => (n.nodeName || n.node_name || n) === row.targetNode);
-      if (!joined) return 'the ally is not one of the wave\'s servers';
+    if (wave.federationAudience !== 'everyone' && inner.ended !== true && !isWaveServer(wave.id, row.targetNode)) {
+      return 'the ally is not one of the wave\'s servers';
     }
   }
   return null;
@@ -35425,16 +35619,33 @@ function federationPayloadToSend(row) {
   if (row.messageType !== 'wave_broadcast') return row.payload;
   const wave = db.getWave(row.payload?.payload?.wave?.id);
   if (!wave) return row.payload; // federationRowStopReason has already cancelled it
+  // The notice that a broadcast ended goes as written, with nothing said in
+  // the wave: its server is no longer one of the wave's (v2.185.8).
+  if (row.payload.payload.ended === true && wave.federationAudience !== 'everyone' && !isWaveServer(wave.id, row.targetNode)) return row.payload;
   const fresh = buildWaveBroadcastPayload(wave);
   return { ...fresh, id: row.payload.id };
 }
 
 /** What happens here once an ally has a message (kept from the old send paths). */
-function federationDelivered(row) {
-  if (row.messageType === 'wave_broadcast') {
-    const waveId = row.payload?.payload?.wave?.id;
+function federationDelivered(row, sent) {
+  if (row.messageType !== 'wave_broadcast') return;
+  const wave = db.getWave(row.payload?.payload?.wave?.id);
+  if (!wave) return;
+  if (wave.federationAudience === 'everyone') {
     // Only once the ally actually has it (v2.83.0).
-    if (waveId && db.getWave(waveId)) db.addWaveFederationNode(waveId, row.targetNode);
+    db.addWaveFederationNode(wave.id, row.targetNode);
+    return;
+  }
+  // v2.185.8 [SECURITY] (NEON-012, review round 1): a wave kept to its people
+  // gains a server when someone there accepts an invitation, never here. Its
+  // settings go to its servers this way too, and one that was removed while it
+  // held its answer back was put in again, unlisted, and sent everything said
+  // from then on. The wave is read as it is now, not as it was when sent.
+  //
+  // If what it was just given is a broadcast that has ended meanwhile, it
+  // hasn't been told: it wasn't one of the wave's servers yet.
+  if (sent?.payload?.audience === 'everyone' && !isWaveServer(wave.id, row.targetNode)) {
+    sendFederation(row.targetNode, 'wave_broadcast', buildBroadcastEnded(wave));
   }
 }
 
@@ -35467,11 +35678,13 @@ async function deliverFederationRow(rowId) {
   let status = 0;
   let body = null;
   let error = null;
+  let sent = null;
   try {
     // The whole answer, body included, within the request's deadline and a
     // size limit: a body that stalls must not hold the queue (or outlive the
     // claim), and one that fails is no answer at all.
-    const answer = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', federationPayloadToSend(row),
+    sent = federationPayloadToSend(row);
+    const answer = await sendSignedFederationRequest(node, 'POST', '/api/federation/inbox', sent,
       { readBody: FEDERATION_ANSWER_MAX_BYTES });
     try { body = JSON.parse(answer.text); } catch { body = null; }
     status = answer.status;
@@ -35486,7 +35699,7 @@ async function deliverFederationRow(rowId) {
   try {
     if (kind === 'delivered') {
       db.finishFederationMessage(row.id, 'delivered');
-      federationDelivered(row);
+      federationDelivered(row, sent);
       return { outcome: 'delivered', status, error: null };
     }
     if (kind === 'refused') {
@@ -36245,7 +36458,7 @@ function broadcastToWave(waveId, message, excludeWs = null) {
   participation.getWaveParticipants(waveId).forEach(userId => recipients.add(userId));
 
   // For group waves, all group members
-  if (wave.privacy === 'group' && wave.groupId) {
+  if (isGroupWave(wave)) {
     db.getGroupMembers(wave.groupId).forEach(m => recipients.add(m.id));
   }
 
@@ -36468,7 +36681,7 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
   participation.getWaveParticipants(waveId).forEach(userId => recipients.add(userId));
 
   // For group waves, all group members
-  if (wave.privacy === 'group' && wave.groupId) {
+  if (isGroupWave(wave)) {
     db.getGroupMembers(wave.groupId).forEach(m => recipients.add(m.id));
   }
 

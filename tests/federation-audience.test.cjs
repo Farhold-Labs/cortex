@@ -111,9 +111,9 @@ async function run({ oldRule = false, oldTargets = false, anyWave = false } = {}
       s = s.replace(targets, 'allies;');
       // Since CORTEX-FED-002 the outbox checks the audience again when it
       // sends; remove that second check too, or this shows nothing.
-      const recheck = "    if (wave.federationAudience !== 'everyone') {";
+      const recheck = "    if (wave.federationAudience !== 'everyone' && inner.ended !== true && ";
       assert.ok(s.includes(recheck), 'counterfactual: could not find the outbox audience check');
-      s = s.replace(recheck, '    if (false) {');
+      s = s.replace(recheck, '    if (false && ');
       fs.writeFileSync(f, s);
     }
 

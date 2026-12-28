@@ -13,7 +13,7 @@
 import { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
 import * as crypto from './crypto.js';
 import { emptyKeyRecords, noteKey, acknowledgeKeyChange as ackKeyChange, unacknowledgedChanges, mergeKeyRecords,
-  markVerified, unmarkVerified, keyStanding, noteIdentity, markUnsigned } from './src/utils/keyRecords.js';
+  markVerified, unmarkVerified, keyStanding, noteIdentity, markUnsigned, wrapperIsTheirs, unprovenAuthorStatus } from './src/utils/keyRecords.js';
 import { askE2EEStatus, statesNoKeys } from './src/utils/e2eeStatus.js';
 import { refreshingFetch } from './src/utils/refreshingFetch.js';
 import { storage } from './src/utils/storage.js';
@@ -171,6 +171,8 @@ export function E2EEProvider({ children, token, API_URL }) {
   const originIdsRef = useRef(new Map());
   const remoteInfoRef = useRef(new Map());
   const checkWrapperRef = useRef(null);
+  // Wave keys that trace to nobody: they open, and never seal (v2.185.8).
+  const unprovenKeysRef = useRef(new WeakSet());
   // Signed pings (v2.151.0): pingId -> { status: 'signed'|'forged'|'replay', identityKey, authorId },
   // `${waveId}:${messageId}` -> the ping it first appeared as, and this
   // person's signing key, ready: Promise<{ privateKey, seq }|null>.
@@ -863,7 +865,19 @@ export function E2EEProvider({ children, token, API_URL }) {
   const unwrapWaveKey = useCallback(async (waveId, row, keyVersion) => {
     const [encKeyBase64, nonceBase64] = row.encryptedWaveKey.split(':');
     const senderPubKey = await crypto.importPublicKey(row.senderPublicKey);
-    if (row.format !== 2) return crypto.decryptWaveKey(encKeyBase64, nonceBase64, senderPubKey, privateKey);
+    if (row.format !== 2) {
+      // From before keys were bound (v2.153.0), and not checked at all until
+      // v2.185.8 [SECURITY] (NEON-009): a server could hand over a key of its
+      // own making as an old one, and read what was sealed with it. One made by
+      // this keypair is this person's. Any other must trace to whoever the
+      // server says wrapped it. One that doesn't still opens what was sealed
+      // with it, so no history is lost, and seals nothing (refuseStaleSeal).
+      const key = await crypto.decryptWaveKey(encKeyBase64, nonceBase64, senderPubKey, privateKey);
+      const proven = row.senderPublicKey === publicKeyBase64
+        || (!!row.senderUserId && await checkWrapperRef.current(row).then(() => true, () => false));
+      if (!proven) unprovenKeysRef.current.add(key);
+      return key;
+    }
     // v2.153.0: bound to the wave's id on its own server, and the wrapper's
     // key must be one their fingerprint signed.
     if (row.originWaveId) originIdsRef.current.set(waveId, row.originWaveId);
@@ -872,7 +886,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     const me = await getSealIdentity();
     const context = crypto.waveKeyContext(origin, keyVersion, crypto.personAddress(me.userId, me.nodeName));
     return crypto.decryptWaveKey(encKeyBase64, nonceBase64, senderPubKey, privateKey, { format: 2, context });
-  }, [privateKey, getSealIdentity]);
+  }, [privateKey, publicKeyBase64, getSealIdentity]);
 
   const getWaveKey = useCallback(async (waveId) => {
     // Check cache first
@@ -1003,10 +1017,13 @@ export function E2EEProvider({ children, token, API_URL }) {
               state.records = emptyKeyRecords();
             }
           }
-        }
+        } else { state.failed = true; }
       } catch (err) {
+        state.failed = true;
         console.warn('E2EE: key records unavailable:', err.message);
       }
+      // Not read is not empty (v2.185.8): say so, and ask again next time.
+      if (state.failed && keyRecordsRef.current === state) keyRecordsRef.current = null;
       if (keyRecordsRef.current === state) {
         setKeyChanges(unacknowledgedChanges(state.records));
         setKeyRecordsTick(t => t + 1);
@@ -1259,26 +1276,34 @@ export function E2EEProvider({ children, token, API_URL }) {
    * must be one their fingerprint signed. Someone without a fingerprint yet
    * (legacy) can't be checked and is accepted, as a key lookup would be.
    */
+  // v2.185.8 [SECURITY] (NEON-009): judged by this device's own record of them
+  // first (wrapperIsTheirs), once that record has been read. `signed`: a
+  // signature is required, whoever they are (GM keys, below).
   const wrapperChecksRef = useRef(new Map());
-  const checkWrapper = useCallback(async (row) => {
+  const checkWrapper = useCallback(async (row, { signed = false } = {}) => {
     if (!row.senderUserId) throw new Error('A bound wave key must say who wrapped it');
-    const id = `${row.senderUserId}@${row.senderNode || ''}:${row.senderPublicKey}`;
+    const id = `${row.senderUserId}@${row.senderNode || ''}:${row.senderPublicKey}${signed ? ':signed' : ''}`;
     if (!wrapperChecksRef.current.has(id)) {
-      wrapperChecksRef.current.set(id, (async () => {
-        const statements = row.senderNode ? await remoteStatements(row.senderUserId, row.senderNode) : await localStatements(row.senderUserId);
-        if (statements.size === 0) return true;
-        // Signed by the fingerprint on record for them, if there is one: a
-        // server inventing an identity for someone doesn't get past this.
-        const e = keyRecordsRef.current?.records?.people?.[row.senderNode ? `${row.senderUserId}@${row.senderNode}` : row.senderUserId];
-        const known = e?.identity ? new Set([e.identity, e.previousIdentity].filter(Boolean)) : null;
-        return [...statements.values()].some(st => st.encryptionKey === row.senderPublicKey && (!known || known.has(st.identityKey)));
-      })());
+      const check = (async () => {
+        const [state, statements] = await Promise.all([
+          loadKeyRecords(),
+          row.senderNode ? remoteStatements(row.senderUserId, row.senderNode) : localStatements(row.senderUserId),
+        ]);
+        // The record couldn't be read just now: "nothing known of them" would be a guess.
+        if (state?.failed) throw new Error("Who wrapped this wave key can't be checked just now");
+        return wrapperIsTheirs({
+          records: state?.records, personId: row.senderNode ? `${row.senderUserId}@${row.senderNode}` : row.senderUserId,
+          wrapperKey: row.senderPublicKey, statements: [...statements.values()], signed,
+        });
+      })();
+      wrapperChecksRef.current.set(id, check);
+      check.catch(() => wrapperChecksRef.current.delete(id));
     }
     if (!(await wrapperChecksRef.current.get(id))) {
       wrapperChecksRef.current.delete(id);
       throw new Error("This wave key was wrapped with a key its sender's fingerprint never signed");
     }
-  }, [remoteStatements, localStatements]);
+  }, [remoteStatements, localStatements, loadKeyRecords]);
   checkWrapperRef.current = checkWrapper;
 
   // A page of pings decrypts at once; redraw marks once for all of them.
@@ -1305,7 +1330,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     if (!v) return null;
     if (v.status === 'unchecked') return null;
     if (v.status !== 'signed') return { mark: 'warn', reason: v.status };
-    const e = keyRecordsRef.current?.records?.people?.[v.authorId];
+    const e = keyRecordsRef.current?.records?.people?.[v.personId];
     if (e?.verifiedIdentity && e.verifiedIdentity === v.identityKey) return { mark: 'verified' };
     if ((e?.verifiedIdentity && e.verifiedIdentity !== v.identityKey) || (e?.verificationLost && e.identity !== v.identityKey)) {
       return { mark: 'warn', reason: 'changed' };
@@ -1567,8 +1592,12 @@ export function E2EEProvider({ children, token, API_URL }) {
       try {
         const waveKey = await unwrapWaveKey(row.waveId, row, row.keyVersion);
         const opts = row.format === 2 ? { format: 2, context: crypto.waveKeyContext(row.originWaveId || row.waveId, row.keyVersion, address) } : {};
-        const { encryptedKey, nonce } = await crypto.encryptWaveKey(waveKey, kp.publicKey, kp.privateKey, opts);
-        waveKeys.push({ waveId: row.waveId, keyVersion: row.keyVersion, encryptedWaveKey: `${encryptedKey}:${nonce}`, senderPublicKey: newKey, format: row.format });
+        // One that traces to nobody stays that way (v2.185.8): rewrapped by a
+        // keypair used once, not by the new one, which would make it ours.
+        const once = unprovenKeysRef.current.has(waveKey) ? await crypto.generateUserKeypair() : null;
+        const { encryptedKey, nonce } = await crypto.encryptWaveKey(waveKey, kp.publicKey, (once || kp).privateKey, opts);
+        waveKeys.push({ waveId: row.waveId, keyVersion: row.keyVersion, encryptedWaveKey: `${encryptedKey}:${nonce}`,
+          senderPublicKey: once ? await crypto.exportPublicKey(once.publicKey) : newKey, format: row.format });
       } catch {
         waveKeys.push({ waveId: row.waveId, keyVersion: row.keyVersion, drop: true });
       }
@@ -1704,7 +1733,8 @@ export function E2EEProvider({ children, token, API_URL }) {
       const keys = [];
       for (const keyVersion of wanted) {
         const waveKey = await getVersionedWaveKey(waveId, keyVersion);
-        if (!waveKey) continue;
+        // v2.185.8: wrapped by us it would look like ours, so one that traces to nobody isn't passed on.
+        if (!waveKey || unprovenKeysRef.current.has(waveKey)) continue;
         keys.push({ keyVersion, encryptedWaveKey: await wrapFor(waveKey, origin, keyVersion, recipient), format: 2 });
       }
       if (keys.length === 0) {
@@ -1796,9 +1826,19 @@ export function E2EEProvider({ children, token, API_URL }) {
   // Batch 3C (K2): never seal with a version older than the wave's current
   // one: whoever the renewal removed holds it. This device was left out of
   // the renewal (no key for it yet), so it asks, as a newcomer does.
-  const refuseStaleSeal = useCallback((waveId) => {
+  const refuseStaleSeal = useCallback((waveId, waveKey) => {
     const entry = waveKeyCacheRef.current.get(waveId);
-    if (entry?.current && entry.version < entry.current) {
+    // v2.185.8: nor with a key that traces to nobody (unwrapWaveKey). The
+    // wave's owner or staff renew it; the server lists it for them. It is the
+    // key about to be used that counts, whether or not it is in the cache.
+    if (unprovenKeysRef.current.has(waveKey)) {
+      waveKeyCacheRef.current.delete(waveId); // looked at again on the next try
+      throw Object.assign(new Error("Nothing was sent: this wave's key can't be traced to anyone in it. It is replaced when its owner or a moderator next opens the app."), { code: 'KEY_UNPROVEN' });
+    }
+    // Dropped or renewed while it was being fetched: which version this one is
+    // can't be told any more. The next try fetches it again.
+    if (entry?.waveKey !== waveKey) throw keyPending();
+    if (entry.current && entry.version < entry.current) {
       if (!staleAskedRef.current.has(waveId)) {
         staleAskedRef.current.add(waveId);
         // Review 3C: a request that failed is asked again on the next try.
@@ -1823,7 +1863,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     if (!waveKey || !version) {
       throw keyPending();
     }
-    refuseStaleSeal(waveId);
+    refuseStaleSeal(waveId, waveKey);
 
     // v2.151.0: signed (format 2) when this person has a fingerprint whose
     // statement names the keys in use; otherwise format 1, as before.
@@ -1882,6 +1922,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       // v2.150.0: signed by its author's signing key, named by one of their
       // statements. A ping whose signature doesn't check is not shown.
       if (!seal.authorId) throw new Error('A format-2 ping needs its author');
+      const personId = seal.authorNode ? `${seal.authorId}@${seal.authorNode}` : seal.authorId; // as in the key record
       const me = await getSealIdentity();
       // v2.153.0: the wave's id on its own server, and someone elsewhere
       // named as their server names them in seals.
@@ -1897,7 +1938,12 @@ export function E2EEProvider({ children, token, API_URL }) {
       if (!statement) {
         const known = seal.authorNode ? await remoteStatements(seal.authorId, seal.authorNode).catch(() => new Map()) : await localStatements(seal.authorId);
         if (known.size === 0) {
-          noteVerdict(seal.pingId, { status: 'unchecked', identityKey: null, authorId: seal.authorId });
+          // v2.185.8 [SECURITY] (NEON-009): unless this device knows them to
+          // have an identity. Then their keys are being left out, and the ping
+          // says so (⚠). It is still shown: a server that has closed for good
+          // looks the same, and what its people wrote stays readable.
+          const state = await loadKeyRecords();
+          noteVerdict(seal.pingId, { status: state?.failed ? 'unverifiable' : unprovenAuthorStatus(state?.records, personId), identityKey: null, personId });
           return opened.text;
         }
       }
@@ -1909,13 +1955,13 @@ export function E2EEProvider({ children, token, API_URL }) {
       const first = signed ? (messageIdsRef.current.get(seen) || seal.pingId) : null;
       if (signed && seal.pingId) messageIdsRef.current.set(seen, first);
       const status = !signed ? 'forged' : (seal.pingId && first !== seal.pingId ? 'replay' : 'signed');
-      noteVerdict(seal.pingId, { status, identityKey: statement?.identityKey || null, authorId: seal.authorId });
+      noteVerdict(seal.pingId, { status, identityKey: statement?.identityKey || null, personId });
       if (status === 'forged') throw new Error('The signature on this ping does not check');
       if (status === 'replay') throw new Error('This ping is a copy of an earlier one');
       return opened.text;
     }
     return crypto.decryptPing(ciphertext, nonce, waveKey);
-  }, [getWaveKey, getVersionedWaveKey, requestWaveKey, getSealIdentity, statementOf, noteVerdict, remoteInfo, originOf, remoteStatements, localStatements]);
+  }, [getWaveKey, getVersionedWaveKey, requestWaveKey, getSealIdentity, statementOf, noteVerdict, remoteInfo, originOf, remoteStatements, localStatements, loadKeyRecords]);
 
   // ============ Character sheets (v2.159.0) ============
   // A sheet is sealed under the wave key like a ping, bound to the wave and the
@@ -1927,7 +1973,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     let version = waveKeyCacheRef.current.get(waveId)?.version;
     if (waveKey && !version) { waveKey = await getWaveKey(waveId); version = waveKeyCacheRef.current.get(waveId)?.version; }
     if (!waveKey || !version) throw keyPending();
-    refuseStaleSeal(waveId);
+    refuseStaleSeal(waveId, waveKey);
     const sealed = await crypto.sealSheet(text, waveKey, makeContext(await originOf(waveId)));
     return { data: sealed.data, nonce: sealed.nonce, keyVersion: version };
   }, [getWaveKey, originOf, refuseStaleSeal]);
@@ -1968,7 +2014,12 @@ export function E2EEProvider({ children, token, API_URL }) {
     for (const k of body.mine || []) {
       if (k.version === body.version && k.wrappedBy !== me.userId && !body.gms.includes(k.wrappedBy)) continue;
       try {
-        await checkWrapperRef.current?.({ senderUserId: k.wrappedBy, senderPublicKey: k.wrapperPublicKey });
+        // v2.185.8 [SECURITY] (NEON-009): signed, always. GM keys came after
+        // identities, so there is no older kind to allow for; only a copy made
+        // by this keypair needs no statement, as nobody else could have made it.
+        if (!(k.wrappedBy === me.userId && k.wrapperPublicKey === publicKeyBase64)) {
+          await checkWrapperRef.current({ senderUserId: k.wrappedBy, senderPublicKey: k.wrapperPublicKey }, { signed: true });
+        }
         const context = crypto.gmKeyContext(origin, k.version, crypto.personAddress(me.userId, me.nodeName));
         keys.set(k.version, await crypto.decryptWaveKey(k.encryptedKey, k.nonce, await crypto.importPublicKey(k.wrapperPublicKey), privateKey, { format: 2, context }));
       } catch (err) {
@@ -1978,11 +2029,16 @@ export function E2EEProvider({ children, token, API_URL }) {
     const state = { version: body.version, gms: body.gms, missing: body.missing, needsRotation: body.needsRotation, keys };
     gmKeysRef.current.set(waveId, state);
     return state;
-  }, [privateKey, fetchJSON, getSealIdentity, originOf]);
+  }, [privateKey, publicKeyBase64, fetchJSON, getSealIdentity, originOf]);
 
   // Wrap a key for each GM named; each must have a fingerprint-signed key.
   const wrapGmKeyFor = useCallback(async (waveId, version, gmKey, userIds) => {
     const origin = await originOf(waveId);
+    // Their devices accept it only from someone with a fingerprint (v2.185.8).
+    const me = await getSealIdentity();
+    if (userIds.some(id => id !== me.userId) && !(await getSigner().catch(() => null))) {
+      throw Object.assign(new Error('Set up your fingerprint first, in Settings → Security: the other GMs\' devices check it before they accept the GM key.'), { code: 'GM_NEEDS_FINGERPRINT' });
+    }
     const out = [];
     for (const userId of userIds) {
       const recipient = await recipientOf(userId);
@@ -1992,7 +2048,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       out.push({ userId, encryptedKey, nonce });
     }
     return out;
-  }, [originOf, recipientOf, privateKey]);
+  }, [originOf, recipientOf, privateKey, getSealIdentity, getSigner]);
 
   /** Make the next version for every GM (the first, or after a GM left). */
   const rotateGmKey = useCallback(async (waveId) => {
@@ -2046,6 +2102,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     if (!waveKey) {
       throw new Error('Wave key not found');
     }
+    refuseStaleSeal(waveId, waveKey);
 
     // Generate random nonce (12 bytes for AES-GCM)
     const nonce = window.crypto.getRandomValues(new Uint8Array(12));
@@ -2062,7 +2119,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     const nonceBase64 = btoa(String.fromCharCode(...nonce));
 
     return { ciphertext: ciphertextBase64, nonce: nonceBase64 };
-  }, [privateKey, getWaveKey]);
+  }, [privateKey, getWaveKey, refuseStaleSeal]);
 
   // Decrypt audio chunk for voice calls
   const decryptAudioChunk = useCallback(async (encryptedData, waveId) => {
@@ -2185,6 +2242,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       if (!waveKey) {
         throw new Error('Wave key not found - enable encryption first');
       }
+      refuseStaleSeal(waveId, waveKey);
 
       // Fetch unencrypted pings
       const res = await fetchAPI(`/waves/${waveId}/unencrypted-pings?limit=${batchSize}`);
@@ -2243,7 +2301,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       console.error('Encrypt legacy batch error:', err);
       throw err;
     }
-  }, [privateKey, getWaveKey, fetchAPI]);
+  }, [privateKey, getWaveKey, fetchAPI, refuseStaleSeal]);
 
   // ============ Key Rotation ============
   // v2.143.0: a new key whenever someone who held the current one has left.
@@ -2468,6 +2526,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     if (!waveKey) {
       throw new Error('Wave key not found - reload the wave first');
     }
+    refuseStaleSeal(waveId, waveKey);
 
     try {
       const recipient = await recipientOf(userId);
@@ -2497,7 +2556,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       console.error('Distribute key to participant error:', err);
       throw err;
     }
-  }, [privateKey, publicKeyBase64, fetchAPI, getWaveKey, recipientOf, wrapFor, originOf]);
+  }, [privateKey, publicKeyBase64, fetchAPI, getWaveKey, recipientOf, wrapFor, originOf, refuseStaleSeal]);
 
   // ============ Encrypted Contacts (v2.18.0) ============
 

@@ -174,11 +174,16 @@ if (!USE_SQLITE && SESSION_TRACKING_ENABLED) {
   'refresh issuance recheck': (s) => swap(s,
     '      const refusal = authorisationAtIssuance({ userId: current.userId, familyId: current.familyId });',
     '      const refusal = null;', 'refresh recheck'),
+  // v2.185.8 refuses to renew a rotating login here at all. Taken out, to show
+  // that the lineage behind it still holds.
+  'renew rotating refusal': (s) => swap(s,
+    "  if (decoded.fam?.startsWith?.('fam-') || familyId?.startsWith?.('fam-')) {",
+    '  if (false) {', 'renew rotating refusal'),
   // Batch 2's renewal dropped the lineage: no `fam`, no family on either row.
   'renew lineage': (s) => swap(swap(s,
     '        if (!lineage && SESSION_TRACKING_ENABLED && db.adoptSessionLineage) {', '        if (false) {', 'renew lineage row'),
-    'jti: crypto.randomUUID(), fam: lineage, rep: hashToken(req.token) },',
-    'jti: crypto.randomUUID(), rep: hashToken(req.token) },', 'renew lineage claim'),
+    'jti: crypto.randomUUID(), fam: lineage, rep: hashToken(req.token), ...terms.claims },',
+    'jti: crypto.randomUUID(), rep: hashToken(req.token), ...terms.claims },', 'renew lineage claim'),
   // Batch 2's createSession: a failed insert was logged and returned null.
   'createSession swallows': (s) => swap(swap(s,
     '  return db.createSession({\n    userId,\n    tokenHash,',
@@ -210,6 +215,8 @@ STRIP['2C renewal lineage snapshot'] = (s) => swap(s,
         const stored = !claimed && SESSION_TRACKING_ENABLED ? (db.getSessionByTokenHash(tokenHash)?.familyId || null) : null;
         const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: claimed || stored });
         if (refusal) return { refuse: refusal };
+        const terms = renewalTerms(decoded, claimed || stored);
+        if (terms.refuse) return { refuse: terms.refuse };
         let lineage = claimed || stored;
         if (!lineage && SESSION_TRACKING_ENABLED && db.adoptSessionLineage) {
           lineage = db.adoptSessionLineage(tokenHash, \`lin-\${crypto.randomUUID()}\`);
@@ -222,6 +229,7 @@ STRIP['2C renewal lineage snapshot'] = (s) => swap(s,
 `,
   `        const refusal = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: currentFamilyId(req) });
         if (refusal) return { refuse: refusal };
+        const terms = renewalTerms(decoded, currentFamilyId(req));
         const lineage = currentFamilyId(req) || \`lin-\${crypto.randomUUID()}\`;
         if (SESSION_TRACKING_ENABLED && db.setSessionFamily) db.setSessionFamily(hashToken(req.token), lineage);
 `, '2C renewal lineage snapshot');
@@ -1349,7 +1357,7 @@ test('2B: normal renewal and refresh still work, including within the offline gr
 });
 
 async function renewThenSignOut(t, strip, { rotating }) {
-  const s = await startServer(t, { strip, env: { SOCKET_REVALIDATE_MS: '600000' } });
+  const s = await startServer(t, { strip: rotating ? [...strip, 'renew rotating refusal'] : strip, env: { SOCKET_REVALIDATE_MS: '600000' } });
   const first = rotating ? await s.login('local') : { token: await legacyLogin(s, 'local'), refreshToken: null };
   const renewed = await s.api('POST', '/api/auth/renew', { token: first.token });
   assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
@@ -1391,13 +1399,14 @@ test('2B counterfactual: Batch 2 left the renewed legacy token working after the
 async function refreshWhileSessionWriteFails(t, strip) {
   const s = await startServer(t, { strip });
   const login = await s.login('local');
+  const legacy = await legacyLogin(s, 'local');
   s.fault('createSession');
   const failed = await s.refresh(login.refreshToken);
-  return { s, login, failed };
+  return { s, login, legacy, failed };
 }
 
 test('2B: when the access session cannot be written, refresh says so, changes nothing, and a retry works', T, async (t) => {
-  const { s, login, failed } = await refreshWhileSessionWriteFails(t, []);
+  const { s, login, legacy, failed } = await refreshWhileSessionWriteFails(t, []);
   assert.equal(failed.status, 503, JSON.stringify(failed.body));
   assert.equal(failed.body.code, 'SESSION_UNAVAILABLE');
   assert.equal(failed.body.token, undefined);
@@ -1408,7 +1417,7 @@ test('2B: when the access session cannot be written, refresh says so, changes no
   assert.notEqual(signIn.status, 200);
   assert.equal(signIn.body?.token, undefined);
   assert.equal(s.sideAll("SELECT COUNT(*) AS n FROM refresh_tokens WHERE user_id = 'local'")[0].n, 1, 'nor by the failed sign-in');
-  assert.equal((await s.api('POST', '/api/auth/renew', { token: login.token })).status, 503);
+  assert.equal((await s.api('POST', '/api/auth/renew', { token: legacy })).status, 503);
   s.fault('createSession', false);
   const retry = await s.refresh(login.refreshToken);
   assert.equal(retry.status, 200, 'the presented token was not spent: no reuse alarm');

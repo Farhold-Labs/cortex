@@ -286,3 +286,25 @@ Where the build settled details the text above left open, or changed them:
   id appearing under a second ping; an edit stays the same ping.
 - **The ✓ is shown only for people you verified,** and ⚠ for a different
   fingerprint from the one you verified, as designed.
+
+## What is left out (v2.185.8)
+
+Until v2.185.8 a device that was given **no statements at all** for someone
+took them for a person from before identities, and skipped the checks above,
+even with their identity on record. A server had only to leave them out
+(NEON-009 of the audit of 2026-12-24). Now the device's own record decides:
+
+| On record for them | Statements served | Wrapped wave key | Signed ping |
+| --- | --- | --- | --- |
+| an identity | naming the key, signed by it | accepted | checked |
+| an identity | none | accepted only if the key is on record too | shown, with ⚠ "can't be checked" |
+| nothing, or no identity | none | accepted (before identities) | shown, no mark |
+| the record can't be read | any | not now; asked again | shown, with ⚠ if there are none |
+
+- **GM keys** came after identities, so they always need a statement.
+- **Format-1 wrapped keys** (before v2.153.0) are judged the same way. The
+  server says who wrapped them, from the keys its people have or had; the
+  device checks it. One that traces to nobody opens what was sealed with it,
+  seals nothing and is not passed on, and `waveNeedsRekey()` asks for a new key.
+- **What this can't do:** the record is encrypted, but the server stores it. A
+  server that deletes it makes everyone new to the device again.
