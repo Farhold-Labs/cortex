@@ -5,7 +5,7 @@ import { SUCCESS, CONFIRM_DIALOG, FEDERATION, formatError } from '../../../messa
 import { useE2EE } from '../../../e2ee-context.jsx';
 import { T } from '../../config/terminology.js';
 import { PING_TTLS, ttlLabel } from '../../utils/expiry.js';
-import { pingSeal } from '../../utils/sealPing.js';
+import { removeWaveEncryption } from '../../utils/removeWaveEncryption.js';
 
 const WaveSettingsModal = ({ isOpen, onClose, wave, groups, fetchAPI, showToast, onUpdate, participants = [], showParticipants, setShowParticipants, federationEnabled, currentUserId, onFederate, isMobile, isAdmin = false, canOpenToServer = false }) => {
   const e2ee = useE2EE();
@@ -358,18 +358,6 @@ const WaveSettingsModal = ({ isOpen, onClose, wave, groups, fetchAPI, showToast,
       return;
     }
 
-    // Verify we actually hold the wave key before proceeding — if we don't,
-    // decryption will silently store ciphertext as plaintext and corrupt the wave.
-    let hasWaveKey = false;
-    try {
-      const key = await e2ee.getWaveKey(wave.id);
-      hasWaveKey = !!key;
-    } catch {}
-    if (!hasWaveKey) {
-      showToast('Your encryption key is not available yet. Wait for key redistribution to complete before decrypting.', 'error');
-      return;
-    }
-
     const confirmed = window.confirm(
       'This will permanently decrypt all messages in this wave. Encrypted content will be converted to plain text. This cannot be undone.\n\nContinue?'
     );
@@ -377,45 +365,7 @@ const WaveSettingsModal = ({ isOpen, onClose, wave, groups, fetchAPI, showToast,
 
     setDecrypting(true);
     try {
-      // Fetch all pings in the wave
-      const pingsData = await fetchAPI(`/waves/${wave.id}/pings`);
-      const pings = pingsData.pings || [];
-
-      console.log(`Decrypting ${pings.length} pings in wave ${wave.id}...`);
-
-      // Decrypt each ping
-      const decryptedPings = [];
-      for (const ping of pings) {
-        try {
-          // Check if ping is encrypted (has nonce)
-          if (ping.encrypted && ping.nonce) {
-            const decryptedContent = await e2ee.decryptPing(ping.content, ping.nonce, wave.id, ping.keyVersion, pingSeal(ping));
-            decryptedPings.push({
-              id: ping.id,
-              content: decryptedContent
-            });
-          } else {
-            // Already decrypted or not encrypted
-            decryptedPings.push({
-              id: ping.id,
-              content: ping.content
-            });
-          }
-        } catch (decryptErr) {
-          console.error(`Failed to decrypt ping ${ping.id}:`, decryptErr);
-          // If decryption fails, keep original content (might already be decrypted)
-          decryptedPings.push({
-            id: ping.id,
-            content: ping.content
-          });
-        }
-      }
-
-      // Send decrypted pings to server
-      await fetchAPI(`/waves/${wave.id}/decrypt`, {
-        method: 'POST',
-        body: { pings: decryptedPings }
-      });
+      await removeWaveEncryption({ waveId: wave.id, fetchAPI, e2ee });
 
       showToast(`${T.Wave} decrypted successfully! All messages are now unencrypted.`, 'success');
       onUpdate();

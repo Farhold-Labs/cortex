@@ -79,13 +79,18 @@ const hostOf = (value) => { try { return new URL(value).host.toLowerCase(); } ca
 /**
  * Whether the page asking is this same site. A browser sends Origin on its own
  * site's POSTs too, so "no Origin" is not the test. Sec-Fetch-Site is the
- * browser's own word for it, which a page can't set and a proxy doesn't change;
- * without it, the name the request was sent to is compared.
+ * browser's own word for it, which a page can't set and a proxy doesn't change:
+ * where it is given, it decides. Without it (an older browser) the name the
+ * request was sent to is compared, and an http page is not this site's when
+ * the request came over https.
  */
 export function isSameOrigin(origin, headers = {}) {
-  if (headers['sec-fetch-site'] === 'same-origin') return true;
+  const site = headers['sec-fetch-site'];
+  if (site && site !== 'none') return site === 'same-origin';
   const host = hostOf(origin);
-  return !!host && host === String(headers.host || '').toLowerCase();
+  if (!host || host !== String(headers.host || '').toLowerCase()) return false;
+  const cameOver = String(headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return cameOver !== 'https' || new URL(origin).protocol === 'https:';
 }
 
 /** May a page at `origin` read this server's answers? */

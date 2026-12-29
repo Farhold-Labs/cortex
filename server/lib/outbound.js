@@ -237,11 +237,12 @@ export function createOutbound(env = {}, { lookup = dns.lookup, interfaces = os.
     });
   }
 
-  function toResponse(message, { signal, maxBytes }) {
+  function toResponse(message, { method, signal, maxBytes }) {
     const headers = new Headers();
     for (let i = 0; i < message.rawHeaders.length; i += 2) headers.append(message.rawHeaders[i], message.rawHeaders[i + 1]);
     const init = { status: message.statusCode, statusText: message.statusMessage, headers };
-    if (NULL_BODY.has(message.statusCode)) { message.resume(); return new Response(null, init); }
+    // An answer to HEAD describes a body and has none.
+    if (method === 'HEAD' || NULL_BODY.has(message.statusCode)) { message.resume(); return new Response(null, init); }
     const steps = [message, decoder(headers.get('content-encoding')), maxBytes ? sizeLimit(maxBytes) : null].filter(Boolean);
     const last = steps[steps.length - 1];
     if (steps.length > 1) pipeline(steps, () => { /* the reader of `last` hears of it */ });
@@ -270,7 +271,7 @@ export function createOutbound(env = {}, { lookup = dns.lookup, interfaces = os.
       signal?.throwIfAborted();
       const message = await send(url, { method, headers: sent, body, signal });
       if (!REDIRECTS.has(message.statusCode)) {
-        try { return toResponse(message, { signal, maxBytes }); } catch (err) { message.destroy(); throw err; } // a status no Response can have
+        try { return toResponse(message, { method, signal, maxBytes }); } catch (err) { message.destroy(); throw err; } // a status no Response can have
       }
       message.destroy();
       if (redirect !== 'follow' || method !== 'GET' || !message.headers.location || hop >= 5) {

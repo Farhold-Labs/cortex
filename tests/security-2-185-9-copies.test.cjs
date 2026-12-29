@@ -7,7 +7,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { startServer, swap, T } = require('./lib/batch-2-185-9.cjs');
+const http = require('node:http');
+const { startServer, ally, swap, T } = require('./lib/batch-2-185-9.cjs');
 
 const FEDERATED = { FEDERATION_ENABLED: 'true', FEDERATION_NODE_NAME: 'host.example' };
 
@@ -31,6 +32,8 @@ const attempt = async (s, token, wave) => {
     add: await ask('POST', '/participants', { userId: 'cat' }),
     elsewhere: await ask('POST', '/invite-federated', { participants: ['@zed@other.example'] }),
     role: await ask('PUT', '/roles/bob', { role: 'moderator' }),
+    unrole: await ask('DELETE', '/roles/bob'),
+    unroleFirst: await ask('DELETE', '/roles/ann'),
     token: await ask('POST', '/tokens', { name: 'Poster' }),
     webhook: await ask('POST', '/incoming-webhooks', { name: 'Hook' }),
     encrypt: await ask('POST', '/encrypt', { keyDistribution: [] }),
@@ -38,7 +41,7 @@ const attempt = async (s, token, wave) => {
     delete: await ask('DELETE', ''),
   };
 };
-const REFUSED = { settings: 'NOT_ORIGIN', add: 'NOT_ORIGIN', elsewhere: 'NOT_ORIGIN', role: 'NOT_ORIGIN', token: 403, webhook: 403, encrypt: 'ENCRYPT_ON_ORIGIN', remove: 'NOT_ORIGIN', delete: 'NOT_ORIGIN' };
+const REFUSED = { settings: 'NOT_ORIGIN', add: 'NOT_ORIGIN', elsewhere: 'NOT_ORIGIN', role: 'NOT_ORIGIN', unrole: 'NOT_ORIGIN', unroleFirst: 'NOT_ORIGIN', token: 403, webhook: 403, encrypt: 'ENCRYPT_ON_ORIGIN', remove: 'NOT_ORIGIN', delete: 'NOT_ORIGIN' };
 const NO_ROLE_RULE = swap('  if (isWaveCopy(wave)) return null;\n', '');
 const NO_REFUSAL = swap('  if (!isWaveCopy(wave)) return false;\n', '  return false;\n');
 const NO_JOIN_RULE = swap("  if (isWaveCopy(wave)) {\n    return { status: 409,", '  if (false) {\n    return { status: 409,');
@@ -131,4 +134,165 @@ const publish = async (s) => {
 test('[013] another server\'s conversation is not published here; its broadcast can be', T, async (t) => {
   assert.deepEqual(await publish(await startServer(t, { seed: seedCopy() })), { offered: false, portal: 409 });
   assert.deepEqual(await publish(await startServer(t, { seed: seedCopy({ audience: 'everyone' }) })), { offered: true, portal: 200 });
+});
+
+// ------------------------------------------------- a broadcast that ends
+
+/** near.example's broadcast, on the portal here, with a bot and a webhook. */
+const published = (peer, hookUrl) => (db) => {
+  peer.add(db);
+  const seeded = seedCopy({ audience: 'everyone' })(db);
+  db.addWaveToPortal(seeded.copy, null, 'adm');
+  db.addWaveToPortal(seeded.own, null, 'adm');
+  const bot = db.createBot({ name: 'Reader', description: '', ownerUserId: 'adm', apiKeyHash: crypto.createHash('sha256').update('bot_a-key').digest('hex'), webhookSecret: 'x' });
+  db.grantBotPermission(bot.id, seeded.copy, 'adm');
+  db.createWaveWebhook({ waveId: seeded.copy, name: 'Out', url: hookUrl, createdBy: 'adm' });
+  return seeded;
+};
+/** What someone outside the wave gets of it here. */
+const outside = async (s, heard, words) => {
+  const said = await s.api('POST', '/api/pings', { token: await s.login('bob'), body: { wave_id: s.seeded.copy, content: words } });
+  assert.ok([200, 201].includes(said.status), said.text);
+  await new Promise(r => setTimeout(r, 400));
+  const bot = { token: 'bot_a-key' };
+  return {
+    portal: (await s.api('GET', `/api/public/portal/${s.seeded.copy}/messages`)).status,
+    listed: (await s.api('GET', '/api/public/portal')).body.waves.some(w => w.waveId === s.seeded.copy),
+    webhook: heard.filter(b => b.includes(words)).length,
+    botReads: (await s.api('GET', `/api/bot/waves/${s.seeded.copy}`, bot)).status,
+    botLists: (await s.api('GET', '/api/bot/waves', bot)).body.waves.length,
+    botPosts: (await s.api('POST', '/api/bot/ping', { ...bot, body: { waveId: s.seeded.copy, content: 'beep' } })).status < 300,
+  };
+};
+const OPEN = { portal: 200, listed: true, webhook: 1, botReads: 200, botLists: 1, botPosts: true };
+const broadcastServer = async (t, patch) => {
+  const heard = [];
+  const hook = http.createServer((req, res) => { let b = ''; req.on('data', d => { b += d; }).on('end', () => { heard.push(b); res.end('ok'); }); });
+  await new Promise(r => hook.listen(0, '127.0.0.1', r));
+  t.after(() => { hook.closeAllConnections(); hook.close(); });
+  const peer = ally();
+  const s = await startServer(t, { seed: published(peer, `http://127.0.0.1:${hook.address().port}/`), extra: FEDERATED, patch });
+  const before = await outside(s, heard, 'said-before');
+  const ended = await peer.send(s, 'wave_broadcast', { wave: { id: 'wave-there', title: 'Theirs' }, audience: 'people', participants: [], pings: [], ended: true });
+  assert.equal(ended.status, 200, ended.text);
+  assert.equal(s.sql('SELECT federation_audience a FROM waves WHERE id = ?', s.seeded.copy)[0].a, 'people');
+  return { s, before, after: await outside(s, heard, 'said-after') };
+};
+test('[013] when its broadcast ends, a copy leaves the portal here, and its bots and webhooks stop', T, async (t) => {
+  const { s, before, after } = await broadcastServer(t);
+  assert.deepEqual(before, OPEN);
+  assert.deepEqual(after, { portal: 404, listed: false, webhook: 0, botReads: 403, botLists: 0, botPosts: false });
+  assert.equal((await s.api('GET', `/api/public/portal/${s.seeded.own}/messages`)).status, 200, 'a wave of ours stays');
+});
+const NEVER_KEPT = (src) => {
+  assert.match(src, /^const KEPT_COPY = .*$/m, 'counterfactual no longer matches');
+  return src.replace(/^const KEPT_COPY = .*$/m, "const KEPT_COPY = '0';");
+};
+test('[013] counterfactual: they all go on', T, async (t) => {
+  assert.deepEqual((await broadcastServer(t, { 'database-sqlite.js': [NEVER_KEPT] })).after, OPEN);
+});
+test('[013] a conversation published before this version comes off the portal at the next start', T, async (t) => {
+  const seed = (db) => { const seeded = seedCopy()(db); db.addWaveToPortal(seeded.copy, null, 'adm'); db.addWaveToPortal(seeded.own, null, 'adm'); return seeded; };
+  const s = await startServer(t, { seed });
+  assert.deepEqual(s.sql('SELECT wave_id FROM portal_waves').map(r => r.wave_id), [s.seeded.own]);
+});
+
+// ------------------------------------------------- taking encryption off
+
+const SEALED = 'c2VhbGVk';
+/** Sealed waves: near.example's copy, ann's own, and cat's, with a ping each; and a plain ping of cat's. */
+const sealedWaves = (more = () => {}) => (db) => {
+  const seeded = seedCopy()(db);
+  seeded.other = db.createWave({ title: 'Cats', createdBy: 'cat', participants: [], privacy: 'private' }).id;
+  const ping = (waveId, authorId, encrypted = true) => db.createPing({ waveId, authorId, content: encrypted ? SEALED : 'plain', ...(encrypted ? { encrypted: true, nonce: 'bm9uY2U=', keyVersion: 2, format: 2 } : {}) }).id;
+  seeded.pings = { copy: ping(seeded.copy, 'ann'), own: [ping(seeded.own, 'ann'), ping(seeded.own, 'bob')], other: ping(seeded.other, 'cat'), plain: ping(seeded.other, 'cat', false) };
+  for (const id of [seeded.copy, seeded.own, seeded.other]) {
+    db.db.prepare('UPDATE waves SET encrypted = 1 WHERE id = ?').run(id);
+    db.createWaveKeyMetadata(id);
+    db.setWaveKeyVersion(id, 2);
+    for (const v of [1, 2]) for (const u of ['ann', 'bob']) db.createWaveEncryptionKey(id, u, 'a2V5', 'cHVi', v);
+  }
+  more(db, seeded);
+  return seeded;
+};
+const state = (s, id) => ({
+  encrypted: s.sql('SELECT encrypted e FROM waves WHERE id = ?', id)[0].e,
+  keys: s.sql('SELECT COUNT(*) c FROM wave_encryption_keys WHERE wave_id = ?', id)[0].c,
+  pings: s.sql('SELECT content, encrypted, nonce, format FROM pings WHERE wave_id = ? ORDER BY rowid', id),
+});
+const decrypt = async (s, who, wave, pings) => { const r = await s.api('POST', `/api/waves/${wave}/decrypt`, { token: await s.login(who), body: { pings } }); return r.body?.code || r.status; };
+const textFor = (ids, content = 'opened') => ids.map(id => ({ id, content }));
+
+test('[013] only its owner, on its own server, takes a wave\'s encryption off', T, async (t) => {
+  const s = await startServer(t, { seed: sealedWaves() });
+  const { copy, own, other, pings } = s.seeded;
+  const before = [copy, own, other].map(id => state(s, id));
+  for (const who of ['ann', 'bob', 'adm']) assert.equal(await decrypt(s, who, copy, textFor([pings.copy])), 'NOT_ORIGIN', who);
+  assert.equal(await decrypt(s, 'cat', copy, textFor([pings.copy])), 403);
+  assert.equal(await decrypt(s, 'bob', own, textFor(pings.own)), 403, 'someone in it');
+  assert.equal(await decrypt(s, 'adm', own, textFor(pings.own)), 403, 'an admin in it');
+  assert.deepEqual([copy, own, other].map(id => state(s, id)), before);
+});
+
+test('[013] taking it off opens that wave\'s sealed pings and no others, cleaned, and it can be sealed again', T, async (t) => {
+  const s = await startServer(t, { seed: sealedWaves() });
+  const { own, other, pings } = s.seeded;
+  const before = state(s, other);
+  const said = [{ id: pings.own[0], content: 'one <h1>two</h1>' }, { id: pings.own[1], content: 'three' }, { id: pings.other, content: 'no' }, { id: pings.plain, content: 'no' }, null, { id: 7 }];
+  assert.equal(await decrypt(s, 'ann', own, said), 200);
+  const plain = (content) => ({ content, encrypted: 0, nonce: null, format: 1 });
+  assert.deepEqual(state(s, own), { encrypted: 0, keys: 0, pings: [plain('one two'), plain('three')] });
+  assert.deepEqual(state(s, other), before, 'another wave is as it was');
+  const again = await s.api('POST', `/api/waves/${own}/encrypt`, { token: await s.login('ann'), body: { keyDistribution: [{ userId: 'ann', encryptedWaveKey: 'bmV3', senderPublicKey: 'cHVi' }] } });
+  assert.equal(again.status, 200, again.text);
+  assert.equal(s.sql('SELECT current_key_version v FROM wave_key_metadata WHERE wave_id = ?', own)[0].v, 1, 'with the version its new keys have');
+});
+
+test('[013] nothing changes when something sealed would be lost, or people elsewhere hold it', T, async (t) => {
+  const cases = {
+    DECRYPT_INCOMPLETE: [(p) => textFor(p.own.slice(0, 1)), () => {}],
+    sheet: [(p) => textFor(p.own), (db, seeded) => db.db.prepare("INSERT INTO character_sheets (id, wave_id, owner_id, system, visibility, version, data, encrypted, nonce, key_version, created_at, updated_at) VALUES ('sh', ?, 'ann', 'x', 'table', 1, 'c2VhbGVk', 1, 'bg==', 2, '2026-01-01', '2026-01-01')").run(seeded.own)],
+    DECRYPT_SHARED: [(p) => textFor(p.own), (db, seeded) => { ally().add(db); db.addWaveFederationNode(seeded.own, 'near.example'); }],
+  };
+  await Promise.all(Object.entries(cases).map(async ([want, [say, more]]) => {
+    const s = await startServer(t, { seed: sealedWaves(more) });
+    const before = state(s, s.seeded.own);
+    assert.equal(await decrypt(s, 'ann', s.seeded.own, say(s.seeded.pings)), want === 'sheet' ? 'DECRYPT_INCOMPLETE' : want, want);
+    assert.deepEqual(state(s, s.seeded.own), before, want);
+  }));
+});
+
+test('[013] counterfactual: without the checks, a member takes it off on a copy', T, async (t) => {
+  const s = await startServer(t, { seed: sealedWaves(), patch: { 'server.js': [
+    swap("  if (refuseOnCopy(wave, req.user.userId, 'Only its own server can change its encryption.', res)) return;\n", ''),
+    swap("  if (!isWaveOwner(wave, req.user.userId)) {\n    return res.status(403).json({ error: `Only the owner of the ${T_WAVE()} can remove", "  if (false) {\n    return res.status(403).json({ error: `Only the owner of the ${T_WAVE()} can remove"),
+  ] } });
+  assert.equal(await decrypt(s, 'bob', s.seeded.copy, textFor([s.seeded.pings.copy])), 200);
+  assert.deepEqual([state(s, s.seeded.copy).encrypted, state(s, s.seeded.copy).keys], [0, 0]);
+});
+
+// The app's half: every page is read, and one ping it can't open stops it.
+const remove = async ({ count, cannotOpen = null }) => {
+  const { removeWaveEncryption } = await import('../client/src/utils/removeWaveEncryption.js');
+  const all = Array.from({ length: count }, (_, i) => ({ id: `p${i}`, content: `s${i}`, nonce: 'n', encrypted: true, keyVersion: 1 }));
+  let sent = null;
+  const fetchAPI = async (url, options) => {
+    if (options?.method === 'POST') { sent = options.body.pings; return {}; }
+    const q = new URL(url, 'http://x').searchParams;
+    const end = q.get('before') ? all.findIndex(p => p.id === q.get('before')) : all.length;
+    const start = Math.max(0, end - Number(q.get('limit')));
+    return { pings: all.slice(start, end), hasMore: start > 0 };
+  };
+  const e2ee = { getWaveKey: async () => 'k', decryptPing: async (content) => { if (content === cannotOpen) throw new Error('no'); return content.replace('s', 't'); } };
+  let error = null;
+  await removeWaveEncryption({ waveId: 'w', fetchAPI, e2ee }).catch(e => { error = e.message; });
+  return { sent, error };
+};
+test('[013] the app opens the whole wave before asking, and stops at a ping it can\'t open', async () => {
+  const { sent } = await remove({ count: 250 });
+  assert.deepEqual([sent.length, new Set(sent.map(p => p.id)).size, sent.every(p => p.content.startsWith('t'))], [250, 250, true]);
+  assert.equal((await remove({ count: 0 })).sent.length, 0);
+  const stopped = await remove({ count: 250, cannotOpen: 's3' });
+  assert.equal(stopped.sent, null);
+  assert.match(stopped.error, /Nothing was changed/);
 });

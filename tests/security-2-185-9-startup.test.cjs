@@ -60,6 +60,15 @@ test('[020] who may read answers, and where an http request is sent on to', asyn
   assert.equal(ask('https://other.example'), false);
   assert.equal(ask('https://other.example', { headers: { host: 'cortex.example', 'sec-fetch-site': 'cross-site' } }), false);
   assert.equal(ask('null'), false);
+  // An http page of the same name is another site: the browser says so, or the
+  // way the request came does.
+  const at = (origin, headers) => ask(origin, { headers: { host: 'cortex.example', ...headers } });
+  for (const site of ['same-site', 'cross-site']) for (const origin of ['http://cortex.example', 'https://cortex.example']) assert.equal(at(origin, { 'sec-fetch-site': site }), false, `${origin} ${site}`);
+  assert.equal(at('http://cortex.example', { 'x-forwarded-proto': 'https' }), false);
+  assert.equal(at('http://cortex.example', { 'x-forwarded-proto': 'https, http' }), false);
+  assert.equal(at('https://cortex.example', { 'x-forwarded-proto': 'https' }), true);
+  assert.equal(at('http://cortex.example', {}), true, 'a server reached over plain http');
+  assert.equal(at('http://cortex.example', { 'x-forwarded-proto': 'http' }), true);
   assert.equal(ask('https://other.example', { strict: false }), false, 'CORS_STRICT_MODE=false is for development');
   assert.equal(ask('https://other.example', { allowedOrigins: ['https://other.example'] }), true);
   assert.equal(ask('https://cortex.example', { allowedOrigins: ['https://other.example'] }), false, 'a list is the whole list');
@@ -121,6 +130,8 @@ test('[020] with neither NODE_ENV nor ALLOWED_ORIGINS, only this site\'s own pag
   const got = await foreign(s);
   assert.deepEqual([got.theirs, got.ours, got.none], [[403, null], [200, true], 200]);
   assert.ok(!/server\.js|node_modules/.test(got.text), 'and no stack is shown');
+  const plain = await s.api('GET', '/api/health', { headers: { Origin: `http://${s.host}`, 'X-Forwarded-Proto': 'https' } });
+  assert.deepEqual([plain.status, plain.headers.get('access-control-allow-origin')], [403, null], 'its http page, on an https server');
   // As a browser signs in on this site: a POST, which says its origin.
   const login = await s.api('POST', '/api/auth/login', { headers: { Origin: `http://${s.host}` }, body: { handle: 'ann', password: 'Audit-Fixes-3!' } });
   assert.equal(login.status, 200);

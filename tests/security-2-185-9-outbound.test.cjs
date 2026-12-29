@@ -101,6 +101,7 @@ test('[018] otherwise it answers as fetch() does', async (t) => {
   assert.deepEqual(await (await out.fetch(`${to.base}/echo`, { method: 'POST', headers: { 'Content-Type': 'text/x' }, body: 'é' })).json(), { method: 'POST', body: 'é', type: 'text/x', length: '2' });
   assert.equal(await (await out.fetch(`${to.base}/gzip`)).text(), 'hello');
   assert.equal((await out.fetch(`${to.base}/empty`)).status, 204);
+  assert.equal(await (await out.fetch(`${to.base}/gzip`, { method: 'HEAD' })).text(), '', 'an answer to HEAD has no body, whatever it says');
   assert.equal((await out.fetch(`${to.base}/on`, { redirect: 'follow' })).status, 200);
   await assert.rejects((await out.fetch(`${to.base}/gzip`, { maxBytes: 3 })).text(), { code: 'UND_ERR_RES_EXCEEDED_MAX_SIZE' });
   await assert.rejects((await out.fetch(`${to.base}/stalls`, { signal: AbortSignal.timeout(200) })).text(), { name: 'TimeoutError' });

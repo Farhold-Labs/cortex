@@ -30,6 +30,7 @@ import { mediaEmbedHtml } from '../../utils/embed.js';
 import MessageComposer from '../compose/MessageComposer.jsx';
 import { T } from '../../config/terminology.js';
 import { sealPing, pingSeal } from '../../utils/sealPing.js';
+import { removeWaveEncryption } from '../../utils/removeWaveEncryption.js';
 import { parseRollCommand, rollFallback } from '../../utils/diceCommand.js';
 import { rememberRoll } from '../../utils/rolls.js';
 import { DiceTray, TableSettingsModal, RollLogModal } from '../ttrpg/TtrpgModals.jsx';
@@ -1532,45 +1533,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
 
     setDecryptingWave(true);
     try {
-      // Fetch all pings in the wave
-      const pingsData = await fetchAPI(`/waves/${wave.id}/pings`);
-      const pings = pingsData.pings || [];
-
-      console.log(`Decrypting ${pings.length} pings in wave ${wave.id}...`);
-
-      // Decrypt each ping
-      const decryptedPings = [];
-      for (const ping of pings) {
-        try {
-          // Check if ping is encrypted (has nonce)
-          if (ping.encrypted && ping.nonce) {
-            const decryptedContent = await e2ee.decryptPing(ping.content, ping.nonce, wave.id, ping.keyVersion, pingSeal(ping));
-            decryptedPings.push({
-              id: ping.id,
-              content: decryptedContent
-            });
-          } else {
-            // Already decrypted or not encrypted
-            decryptedPings.push({
-              id: ping.id,
-              content: ping.content
-            });
-          }
-        } catch (decryptErr) {
-          console.error(`Failed to decrypt ping ${ping.id}:`, decryptErr);
-          // If decryption fails, keep original content (might already be decrypted)
-          decryptedPings.push({
-            id: ping.id,
-            content: ping.content
-          });
-        }
-      }
-
-      // Send decrypted pings to server
-      await fetchAPI(`/waves/${wave.id}/decrypt`, {
-        method: 'POST',
-        body: { pings: decryptedPings }
-      });
+      await removeWaveEncryption({ waveId: wave.id, fetchAPI, e2ee });
 
       showToast(`${T.Wave} decrypted successfully! All messages are now unencrypted.`, 'success');
       await loadWave(true);
@@ -2166,8 +2129,8 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                     <span>{waveData.is_hidden ? GHOST_PROTOCOL.revealWave : GHOST_PROTOCOL.hideWave}</span>
                   </div>
 
-                  {/* Decrypt (if encrypted) */}
-                  {waveData.encrypted && (
+                  {/* Decrypt (if encrypted): its owner's to do, on its own server */}
+                  {waveData.encrypted && isOwner && (
                     <div
                       onClick={() => {
                         if (!decryptingWave) {

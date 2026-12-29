@@ -2685,7 +2685,7 @@ class Database {
       this.waveNotificationSettings = this.loadFile(DATA_FILES.waveNotificationSettings, { settings: [] });
       console.log('📂 Loaded data from separated files');
     } else {
-      if (process.env.SEED_DEMO_DATA === 'true') {
+      if (process.env.SEED_DEMO_DATA === 'true' && DEVELOPMENT_SERVER) {
         this.seedDemoData();
       } else {
         this.initEmpty();
@@ -16709,6 +16709,8 @@ async function sendWebhookRequest(webhook, payload) {
     });
 
     clearTimeout(timeout);
+    // Only the status is of use; unread, the answer would hold its connection open.
+    response.body?.cancel().catch(() => {});
 
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}: ${response.statusText}`);
@@ -16730,6 +16732,7 @@ async function sendWebhookRequest(webhook, payload) {
  */
 async function triggerWaveWebhooks(waveId, message, wave) {
   try {
+    if (db.isKeptCopy(waveId)) return; // another server's conversation (v2.185.9)
     const webhooks = db.getEnabledWaveWebhooks(waveId);
     if (!webhooks || webhooks.length === 0) return;
 
@@ -23079,6 +23082,8 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           break;
         }
         if (localWave && localWave.federationAudience !== broadcastAudience) {
+          // Kept to its people from now on, it also comes off the portal here
+          // (v2.185.9, unpublishKeptCopies); bots and webhooks stop with it.
           db.setWaveFederationAudience(localWave.id, broadcastAudience);
           localWave = db.getWave(localWave.id);
         }
@@ -28378,61 +28383,42 @@ app.delete('/api/themes/:id/install', authenticateToken, (req, res) => {
   }
 });
 
-// Decrypt wave - Convert encrypted wave to unencrypted
-app.post('/api/waves/:id/decrypt', authenticateToken, async (req, res) => {
+// Take a wave's encryption off, for good. The owner's device opened the pings
+// and sends their text.
+//
+// v2.185.9 [SECURITY] (review round 1): this asked only whether the person was
+// in the wave, wrote whatever text it was sent into whatever ping it was told,
+// in any wave on the server, and threw the keys away without looking at what
+// they still sealed. Now it is the owner's, on the wave's own server; only
+// this wave's sealed pings change, cleaned like any plain one; and it is all
+// of them or nothing.
+app.post('/api/waves/:id/decrypt', authenticateToken, (req, res) => {
   const waveId = sanitizeInput(req.params.id);
-  const { pings } = req.body;
-
-  if (!Array.isArray(pings)) {
-    return res.status(400).json({ error: 'pings array required' });
-  }
+  const { pings } = req.body || {};
+  if (!Array.isArray(pings)) return res.status(400).json({ error: 'pings array required' });
 
   const wave = db.getWave(waveId);
-  if (!wave) {
-    return res.status(404).json({ error: 'Wave not found' });
+  if (!wave) return res.status(404).json({ error: 'Wave not found' });
+  if (refuseOnCopy(wave, req.user.userId, 'Only its own server can change its encryption.', res)) return;
+  if (!isWaveOwner(wave, req.user.userId)) {
+    return res.status(403).json({ error: `Only the owner of the ${T_WAVE()} can remove its encryption` });
   }
-
-  // Verify user is a participant
-  const participants = db.getWaveParticipants(waveId);
-  const isParticipant = participants.some(p => p.id === req.user.userId);
-  if (!isParticipant) {
-    return res.status(403).json({ error: 'Must be a participant to decrypt wave' });
-  }
-
-  if (!wave.encrypted) {
-    return res.status(400).json({ error: 'Wave is not encrypted' });
+  if (!wave.encrypted) return res.status(400).json({ error: 'Wave is not encrypted' });
+  // Their servers hold it encrypted, and would go on refusing plain text.
+  if (db.getWaveFederationNodes(waveId).length) {
+    return res.status(409).json({ error: `People on other servers are in this ${T_WAVE()}, so its encryption stays on`, code: 'DECRYPT_SHARED' });
   }
 
   try {
-    console.log(`🔓 Decrypting wave ${waveId} with ${pings.length} pings...`);
-
-    // Update wave to be unencrypted
-    db.db.prepare('UPDATE waves SET encrypted = 0 WHERE id = ?').run(waveId);
-
-    // Update all ping contents (table is called 'pings' in production)
-    const updateStmt = db.db.prepare('UPDATE pings SET content = ? WHERE id = ?');
-    for (const ping of pings) {
-      if (ping.id && ping.content !== undefined) {
-        updateStmt.run(ping.content, ping.id);
-      }
+    const { missing, sheets } = db.decryptWave(waveId, pings);
+    if (sheets) {
+      return res.status(409).json({ error: 'The game sheets and documents in it are sealed with its key and would be lost, so its encryption stays on', code: 'DECRYPT_INCOMPLETE' });
     }
-
-    // Delete wave encryption keys (no longer needed)
-    db.db.prepare('DELETE FROM wave_encryption_keys WHERE wave_id = ?').run(waveId);
-
-    console.log(`✅ Wave ${waveId} decrypted successfully`);
-
-    // Broadcast wave update to all participants
-    broadcastToWave(waveId, {
-      type: 'wave_updated',
-      data: { ...wave, encrypted: false }
-    });
-
-    // Log activity
-    if (db.logActivity) {
-      db.logActivity(req.user.userId, 'decrypt_wave', 'wave', waveId, getRequestMeta(req));
+    if (missing) {
+      return res.status(409).json({ error: `Nothing was changed: ${missing} of its messages could not be opened, and would be lost. Someone you blocked or muted may have written them.`, code: 'DECRYPT_INCOMPLETE', missing });
     }
-
+    broadcastToWave(waveId, { type: 'wave_updated', data: { ...wave, encrypted: false } });
+    if (db.logActivity) db.logActivity(req.user.userId, 'decrypt_wave', 'wave', waveId, getRequestMeta(req));
     res.json({ success: true, message: 'Wave decrypted successfully' });
   } catch (error) {
     console.error('Error decrypting wave:', error);
@@ -28560,6 +28546,7 @@ app.delete('/api/waves/:id/roles/:userId', authenticateToken, (req, res) => {
 
   const wave = db.getWave(waveId);
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
+  if (refuseOnCopy(wave, req.user.userId, 'Its staff are chosen there.', res)) return;
   if (!canManageWave(wave, req.user.userId)) {
     return res.status(403).json({ error: 'Only the wave owner or a wave admin can remove roles' });
   }
@@ -36802,7 +36789,6 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
 }
 
 // ============ Start Server ============
-const demoEnabled = process.env.SEED_DEMO_DATA === 'true';
 // Bind host. Defaults to all interfaces (0.0.0.0) so a reverse proxy on another
 // host can reach it (dev/QA). Set HOST=127.0.0.1 where nginx runs on the same
 // box (e.g. the prod VPS, via its pm2 ecosystem env) to keep the port private.

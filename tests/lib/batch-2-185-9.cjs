@@ -87,4 +87,27 @@ async function startServer(t, { patch = {}, env = null, extra = {}, seed, users 
   };
 }
 
-module.exports = { startServer, swap, swapAll, SECRET, PASSWORD, T, root };
+/** An allied server that signs what it sends, as the inbox expects. `add(db)` seeds it. */
+function ally(name = 'near.example') {
+  const pair = () => crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const keys = pair();
+  return {
+    add: (db) => {
+      const ours = pair();
+      db.setServerIdentity({ nodeName: 'host.example', publicKey: ours.publicKey, privateKey: ours.privateKey });
+      db.db.prepare("INSERT INTO federation_nodes (id, node_name, base_url, public_key, status, created_at) VALUES (?, ?, 'http://127.0.0.1:9', ?, 'active', ?)")
+        .run(`fed-${name}`, name, keys.publicKey, new Date().toISOString());
+    },
+    send: async (s, type, payload) => {
+      const inbox = '/api/federation/inbox';
+      const body = { id: `env-${crypto.randomUUID()}`, type, payload };
+      const digest = `SHA-256=${crypto.createHash('sha256').update(JSON.stringify(body)).digest('base64')}`;
+      const date = new Date().toUTCString();
+      const signature = crypto.sign('RSA-SHA256', Buffer.from(`(request-target): post ${inbox}\nhost: ${s.host}\ndate: ${date}\ndigest: ${digest}`), keys.privateKey).toString('base64');
+      return s.api('POST', inbox, { body, headers: { Date: date, Digest: digest,
+        Signature: `keyId="https://${name}/api/federation/identity#main-key",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="${signature}"` } });
+    },
+  };
+}
+
+module.exports = { startServer, ally, swap, swapAll, SECRET, PASSWORD, T, root };
