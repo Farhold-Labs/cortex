@@ -105,7 +105,9 @@ const WaveSettingsModal = ({ isOpen, onClose, wave, groups, fetchAPI, showToast,
   const [newIncomingName, setNewIncomingName] = useState('');
   const [revealedWebhookUrl, setRevealedWebhookUrl] = useState(null); // { id, url }
 
-  const isWaveCreator = wave?.createdBy === currentUserId || wave?.creatorId === currentUserId;
+  // Nobody here owns a copy of another server's wave (v2.185.9).
+  const isWaveCreator = wave?.federationState !== 'participant'
+    && (wave?.createdBy === currentUserId || wave?.creatorId === currentUserId);
 
   useEffect(() => {
     if (wave) {

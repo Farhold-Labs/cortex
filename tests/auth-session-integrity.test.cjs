@@ -1156,7 +1156,7 @@ test('2B: the owner\'s preflight reports the effective result and never prints a
     });
     return { code: r.status, out: r.stdout + r.stderr };
   };
-  const decoy = 'JWT_SECRET=SYNTHETIC-DECOY-SECRET-0000\nEMAIL_ENCRYPTION_KEY=SYNTHETIC-DECOY-KEY-1111\n';
+  const decoy = 'JWT_SECRET=SYNTHETIC-DECOY-SECRET-0000-LONG-ENOUGH\nEMAIL_ENCRYPTION_KEY=' + 'c0de'.repeat(16) + '\n';
   const good = run(`${decoy}NODE_ENV=production\nUSE_SQLITE=true\n`);
   assert.equal(good.code, 0, good.out);
   assert.match(good.out, /PASS/);
@@ -1169,13 +1169,13 @@ test('2B: the owner\'s preflight reports the effective result and never prints a
     const r = run(bad);
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /FAIL/);
-    assert.ok(!/SYNTHETIC/.test(r.out), 'no configuration value is printed');
+    assert.ok(!/SYNTHETIC|c0dec0de/.test(r.out), 'no configuration value is printed');
   }
   // A variable the process already has wins over .env, as it does for the
   // server under dotenv: the check reads the same effective value.
   const inherited = run(`${decoy}NODE_ENV=production\nUSE_SQLITE=true\n`, { SESSION_TRACKING_ENABLED: 'false' });
   assert.equal(inherited.code, 1, inherited.out);
-  assert.ok(!/SYNTHETIC/.test(inherited.out));
+  assert.ok(!/SYNTHETIC|c0dec0de/.test(inherited.out));
 });
 
 // ---------------------------------------------------------------------------
@@ -1974,7 +1974,7 @@ function preflightCase(t, { dotenv = null, files = {}, env = {}, args = [] }) {
   return { dir, serverDir, run, reference, current: () => run(path.join(root, 'tools/check-session-config.mjs')) };
 }
 
-const DECOY = 'JWT_SECRET=SYNTHETIC-DECOY-SECRET-0000\n';
+const DECOY = 'JWT_SECRET=SYNTHETIC-DECOY-SECRET-0000-LONG-ENOUGH\n';
 const GOOD = `${DECOY}NODE_ENV=production\nUSE_SQLITE=true\n`;
 const JSON_PROD = `${DECOY}NODE_ENV=production\nUSE_SQLITE=false\n`;
 

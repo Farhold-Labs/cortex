@@ -27,8 +27,10 @@ const os = require('node:os');
 test('SEED_DEMO_DATA produces a usable node', async (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-seed-'));
   const previous = process.env.SEED_DEMO_DATA;
+  const previousEnv = process.env.NODE_ENV;
   try {
     process.env.SEED_DEMO_DATA = 'true';
+    process.env.NODE_ENV = 'test'; // it seeds nowhere else (v2.185.9)
     const { DatabaseSQLite } = await import('../server/database-sqlite.js');
     const db = new DatabaseSQLite({ dbPath: path.join(temp, 'seeded.db') });
 
@@ -73,6 +75,8 @@ test('SEED_DEMO_DATA produces a usable node', async (t) => {
 
     db.db.close();
   } finally {
+    if (previousEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousEnv;
     if (previous === undefined) delete process.env.SEED_DEMO_DATA;
     else process.env.SEED_DEMO_DATA = previous;
     fs.rmSync(temp, { recursive: true, force: true });

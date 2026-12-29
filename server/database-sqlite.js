@@ -20,6 +20,7 @@ import sanitizeHtml from 'sanitize-html';
 import crypto from 'crypto';
 import { canInviteConferRole, canChooseRoleFor, canDiscoverChannel, effectiveCapabilities } from './lib/communities/authorize.js';
 import { CAPS as COMMUNITY_CAPS } from './lib/communities/limits.js';
+import { isDevelopmentEnvironment } from './lib/storage-policy.js';
 
 /** Shared with the HTTP admission paths — see lib/communities/limits.js. */
 const COMMUNITY_MEMBER_CAP = COMMUNITY_CAPS.membersPerCommunity;
@@ -512,7 +513,7 @@ export class DatabaseSQLite {
         this.db.close();
         throw new Error('DB_ENCRYPTION_KEY is set but database encryption could not be enabled', { cause: err });
       }
-    } else if (process.env.NODE_ENV === 'production' && process.env.REQUIRE_DB_ENCRYPTION === 'true') {
+    } else if (process.env.REQUIRE_DB_ENCRYPTION === 'true') {
       console.error('FATAL: REQUIRE_DB_ENCRYPTION is true but DB_ENCRYPTION_KEY is not set');
       process.exit(1);
     }
@@ -535,7 +536,9 @@ export class DatabaseSQLite {
       this.applySchemaUpdates();
 
       // Seed demo data if configured
-      if (process.env.SEED_DEMO_DATA === 'true') {
+      // v2.185.9 [SECURITY]: never but on a development or test server. The
+      // accounts, an admin's among them, have a password printed in the README.
+      if (process.env.SEED_DEMO_DATA === 'true' && isDevelopmentEnvironment(process.env)) {
         this.seedDemoData();
       }
     } else {

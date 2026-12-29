@@ -16,13 +16,14 @@
 
 import crypto from 'crypto';
 import { reportDecryptHealth } from './field-crypto-health.js';
+import { isDevelopmentEnvironment } from './storage-policy.js';
 
 // Encryption key from environment
 const PARTICIPATION_KEY = process.env.WAVE_PARTICIPATION_KEY || null;
 
 // Warn if encryption is not configured
 if (!PARTICIPATION_KEY) {
-  if (process.env.NODE_ENV === 'production') {
+  if (!isDevelopmentEnvironment(process.env)) {
     console.error('⚠️  WARNING: WAVE_PARTICIPATION_KEY not set - participation data will be stored in plaintext');
   } else {
     console.log('ℹ️  Wave participation encryption disabled (set WAVE_PARTICIPATION_KEY to enable)');

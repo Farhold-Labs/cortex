@@ -5,6 +5,48 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.9] - 2026-12-28
+
+Three more high findings of the independent audit of 2026-12-24 (013, 018 and 020).
+
+### Security
+- **A wave from another server belongs to its owner there** (013, high). This server keeps a copy for the people here who accepted an invitation, and recorded whoever accepted first as the copy's creator. That person was then treated as its owner. They could open it to others here, invite further servers into it, change its settings, or delete it from under everyone else here, and nobody on its own server had a say.
+  - Nobody here has a role in a copy now, whoever is recorded (`getWaveRole()`), and the routes that change one say whose it is (409 `NOT_ORIGIN`, `refuseOnCopy()`). That holds for this server's own staff as well.
+  - To bring someone into it, ask its owner there to invite them by their full address. An invitation made here before this version can't be accepted, and posting links and incoming webhooks made for a copy no longer work.
+  - Another server's conversation can't be put on the public portal, nor given to a bot or a webhook. A broadcast still can: it is everyone's already.
+  - Everyone in a copy can leave it, and the app offers that to the first one too, who never saw the button. It no longer shows them the owner's controls.
+- **This server connects only where it should** (018, high). An allied server, a Jellyfin or Plex server, a webhook, a news feed and a browser's push service all have addresses that somebody gave. The server went wherever they led, including to itself, to its owner's home network and to the address where cloud providers hand out credentials.
+  - All of these now go through `server/lib/outbound.js`. It decides on the address actually connected to, so a name that changes its answer gains nothing, and a redirect is refused or checked again.
+  - Public addresses work as before. This machine and private networks have to be listed by the operator in `OUTBOUND_ALLOWED_PRIVATE`. Link-local, multicast and reserved addresses are never connected to.
+  - Adding a media server answers the same whether the address was refused or silent, so it can't be used to look around.
+  - A webhook's address must be https. Plain http used to pass for any name with "localhost" in it.
+  - Checks of media servers end after 15 seconds, and a feed after 10 MB.
+- **A server that isn't told what it is counts as a production one, everywhere** (020, high). That was already the rule for storage. The other start-up checks went on asking whether `NODE_ENV` says production, so without that line they all stood aside. They share one answer now (`server/lib/startup-policy.js`). Unless `NODE_ENV` is exactly `development` or `test`:
+  - The server doesn't start without a `JWT_SECRET`, with an example value from Cortex's own files, or with one shorter than 32 characters. Whoever knows the secret can sign in as anyone.
+  - With no `ALLOWED_ORIGINS`, only this server's own pages are answered. Any site was.
+  - Demo accounts are never made; their password is in the README.
+  - `ENFORCE_HTTPS` works, and sends people only to a name this server is known by.
+  - An error answer never contains the program's own code locations.
+- **An encryption key of the wrong shape stops the server** (020). It used to start, and store in plain text what the key was for. So does `REQUIRE_DB_ENCRYPTION=true` without a key, whatever `NODE_ENV` says.
+
+### Changed
+- `tools/check-session-config.mjs` checks all of this without starting the server or printing a value.
+
+### Fixed
+- The deployment guide showed a `JWT_SECRET` line that a `.env` file takes literally, as a short, guessable text.
+
+### Tested
+- `tests/security-2-185-9-copies.test.cjs`, `-outbound.test.cjs` and `-startup.test.cjs` run each against a real server, and again with the fix taken out, where the same checks come out the other way.
+- The news feeds in use and the identity pages of all five servers load through the new check under production rules.
+- Read-only counts on all five servers: no copy has a posting link, webhook, bot, portal entry or pending invitation.
+- An older test that takes out one rule about copies now takes out the new one behind it, too, and the demo accounts' test says that it is a test.
+
+### Upgrading
+- No migration and no dependency changes.
+- **Run `node tools/check-session-config.mjs` before restarting.** If it says `JWT_SECRET` is refused, the server won't start until that is replaced. Everyone then signs in again, and Jellyfin and Plex are connected again.
+- **If a media server, ally, webhook or feed is on your own network**, list its address in `OUTBOUND_ALLOWED_PRIVATE` (see `server/.env.example`).
+- If people use the server at more than one address, set `ALLOWED_ORIGINS`.
+
 ## [2.185.8] - 2026-12-28
 
 Three more high findings of the independent audit of 2026-12-24 (008, 009 and 012), and two points from the review of v2.185.7.
