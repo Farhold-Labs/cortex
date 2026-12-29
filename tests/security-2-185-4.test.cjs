@@ -379,7 +379,7 @@ test('[010] an appointment ends with being in the wave', T, async (t) => {
 
 test('[010] counterfactual: without the access check, someone removed still decides', T, async (t) => {
   const s = await startServer(t, { seed: seedWaves, patch: [
-    swap('  if (!canAccessWaveFromCache(wave.id, userId)) return null;\n  if (wave.createdBy === userId)', '  if (wave.createdBy === userId)'),
+    swap('  if (!canAccessWaveFromCache(wave.id, userId)) return null;\n  // v2.185.9', '  // v2.185.9'),
     swap('    endWaveAppointments([waveId], userId);\n', ''),
     swap("  if (!canAccessWaveFromCache(ping.waveId, req.user.userId)) return res.status(403).json({ error: 'Not authorized' });\n", ''),
   ] });
@@ -470,7 +470,7 @@ for (const [how, leave] of Object.entries({
 }
 
 test('[010] counterfactual: without the access check, a banned maker deletes the wave', T, async (t) => {
-  const s = await startServer(t, { patch: [swap('  if (!canAccessWaveFromCache(wave.id, userId)) return null;\n  if (wave.createdBy === userId)', '  if (wave.createdBy === userId)')] });
+  const s = await startServer(t, { patch: [swap('  if (!canAccessWaveFromCache(wave.id, userId)) return null;\n  // v2.185.9', '  // v2.185.9')] });
   const tk = { ann: await s.login('ann'), bob: await s.login('bob') };
   const w = await channelWave(s, tk);
   assert.equal((await s.api('POST', `/api/communities/${w.community}/bans`, { token: tk.ann, body: { userId: 'bob' } })).status, 201);

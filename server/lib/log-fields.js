@@ -133,6 +133,8 @@ const FAILURE_BY_CODE = new Map([
   ['ERR_TLS_CERT_ALTNAME_INVALID', 'TLS certificate refused'],
   ['ERR_INVALID_URL', 'invalid URL'],
   ['UND_ERR_RES_EXCEEDED_MAX_SIZE', 'response too large'],
+  ['OUTBOUND_BLOCKED', 'the address is one this server does not connect to'],
+  ['OUTBOUND_REDIRECT', 'too many redirects'],
 ]);
 const FAILURE_BY_NAME = new Map([
   ['TimeoutError', 'timed out'],

@@ -20,6 +20,7 @@ import sanitizeHtml from 'sanitize-html';
 import crypto from 'crypto';
 import { canInviteConferRole, canChooseRoleFor, canDiscoverChannel, effectiveCapabilities } from './lib/communities/authorize.js';
 import { CAPS as COMMUNITY_CAPS } from './lib/communities/limits.js';
+import { isDevelopmentEnvironment } from './lib/storage-policy.js';
 
 /** Shared with the HTTP admission paths — see lib/communities/limits.js. */
 const COMMUNITY_MEMBER_CAP = COMMUNITY_CAPS.membersPerCommunity;
@@ -356,6 +357,9 @@ function sanitizeMessage(content) {
   return sanitizeHtml(content, sanitizeMessageOptions).trim().slice(0, 10000);
 }
 
+/** SQL: is wave `w` a copy kept to its people? See isKeptCopy(). */
+const KEPT_COPY = "COALESCE(w.federation_state, '') = 'participant' AND COALESCE(w.federation_audience, '') != 'everyone'";
+
 function detectAndEmbedMedia(content) {
   const urlRegex = /(?<!["'>])(https?:\/\/[^\s<]+)(?![^<]*>|[^<>]*<\/)/gi;
   const imageExtensions = /\.(jpg|jpeg|png|gif|webp|svg)(\?[^\s]*)?$/i;
@@ -512,7 +516,7 @@ export class DatabaseSQLite {
         this.db.close();
         throw new Error('DB_ENCRYPTION_KEY is set but database encryption could not be enabled', { cause: err });
       }
-    } else if (process.env.NODE_ENV === 'production' && process.env.REQUIRE_DB_ENCRYPTION === 'true') {
+    } else if (process.env.REQUIRE_DB_ENCRYPTION === 'true') {
       console.error('FATAL: REQUIRE_DB_ENCRYPTION is true but DB_ENCRYPTION_KEY is not set');
       process.exit(1);
     }
@@ -535,7 +539,9 @@ export class DatabaseSQLite {
       this.applySchemaUpdates();
 
       // Seed demo data if configured
-      if (process.env.SEED_DEMO_DATA === 'true') {
+      // v2.185.9 [SECURITY]: never but on a development or test server. The
+      // accounts, an admin's among them, have a password printed in the README.
+      if (process.env.SEED_DEMO_DATA === 'true' && isDevelopmentEnvironment(process.env)) {
         this.seedDemoData();
       }
     } else {
@@ -548,6 +554,7 @@ export class DatabaseSQLite {
     this.prepareStatements();
 
     this.backfillFederationAudience();
+    this.unpublishKeptCopies();
     this.backfillKeyVersions();
 
     if (this._channelAudienceMigrationDue) {
@@ -585,8 +592,26 @@ export class DatabaseSQLite {
   }
 
   setWaveFederationAudience(waveId, audience) {
-    this.db.prepare('UPDATE waves SET federation_audience = ? WHERE id = ?')
-      .run(audience === 'everyone' ? 'everyone' : 'people', waveId);
+    this.db.transaction(() => {
+      this.db.prepare('UPDATE waves SET federation_audience = ? WHERE id = ?')
+        .run(audience === 'everyone' ? 'everyone' : 'people', waveId);
+      this.unpublishKeptCopies();
+    })();
+  }
+
+  /**
+   * A copy of another server's conversation, kept to its people there
+   * (v2.185.9 [SECURITY], NEON-013). Its messages go to nobody else from here:
+   * not to a bot, a webhook or the portal, whenever those were set up. A
+   * broadcast is everyone's, so its copy may have them, until it ends.
+   */
+  isKeptCopy(waveId) {
+    return !!this.db.prepare(`SELECT 1 FROM waves w WHERE w.id = ? AND ${KEPT_COPY}`).get(waveId);
+  }
+
+  /** Takes such copies off the public portal. Whenever an audience changes, and at every start. */
+  unpublishKeptCopies() {
+    return this.db.prepare(`DELETE FROM portal_waves WHERE wave_id IN (SELECT w.id FROM waves w WHERE ${KEPT_COPY})`).run().changes;
   }
 
   applySchemaUpdates() {
@@ -15237,6 +15262,43 @@ export class DatabaseSQLite {
   // v2.155.0: the same for a ping of someone on another server held here,
   // only a plain one of this wave (format 1: whoever re-encrypts it is not
   // its author, so it can't be signed).
+  /**
+   * Take a wave's encryption off (v2.185.9). `opened` is [{ id, content }]: the
+   * text of its sealed pings, which only this wave's are taken from. All or
+   * nothing: once the keys are gone, whatever is still sealed is lost.
+   * Answers { missing } (sealed pings not in `opened`) and { sheets } (table
+   * documents sealed with the wave's key); with either, nothing changed.
+   */
+  decryptWave(waveId, opened) {
+    return this.db.transaction(() => {
+      const sheets = this.db.prepare(`
+        SELECT (SELECT COUNT(*) FROM character_sheets WHERE wave_id = ? AND encrypted = 1)
+             + (SELECT COUNT(*) FROM table_docs WHERE wave_id = ? AND encrypted = 1 AND key_scope = 'wave') AS n
+      `).get(waveId, waveId).n;
+      const text = new Map(opened.filter(p => typeof p?.id === 'string' && typeof p.content === 'string').map(p => [p.id, p.content]));
+      const now = new Date().toISOString();
+      // One already due to expire is about to be erased, and nobody is given it.
+      const sealed = ['pings', 'remote_pings'].flatMap(table => this.db.prepare(`
+        SELECT id FROM ${table} WHERE wave_id = ? AND encrypted = 1 AND deleted = 0 AND (expires_at IS NULL OR expires_at > ?)
+      `).all(waveId, now).map(r => ({ table, id: r.id })));
+      const missing = sealed.filter(p => !text.has(p.id)).length;
+      if (missing || sheets) return { missing, sheets };
+
+      for (const { table, id } of sealed) {
+        // As any ping sent as plain text (createPing). Format 1 again, or
+        // encrypting the wave later would leave it marked as signed.
+        this.db.prepare(`UPDATE ${table} SET content = ?, encrypted = 0, nonce = NULL, format = 1 WHERE id = ? AND wave_id = ?`)
+          .run(detectAndEmbedMedia(sanitizeMessage(text.get(id))), id, waveId);
+      }
+      // The version count goes with the keys: encrypting it again starts at 1.
+      for (const table of ['wave_encryption_keys', 'bot_wave_keys', 'wave_key_requests', 'wave_key_versions', 'wave_key_metadata']) {
+        this.db.prepare(`DELETE FROM ${table} WHERE wave_id = ?`).run(waveId);
+      }
+      this.setWaveEncryptionState(waveId, 0);
+      return { missing: 0, sheets: 0 };
+    })();
+  }
+
   encryptRemotePingContent(pingId, encryptedContent, nonce, keyVersion, waveId) {
     return this.db.prepare(`
       UPDATE remote_pings
@@ -15418,7 +15480,7 @@ export class DatabaseSQLite {
       SELECT can_post, can_read FROM bot_permissions WHERE bot_id = ? AND wave_id = ?
     `).get(botId, waveId);
 
-    if (!perm) return false;
+    if (!perm || this.isKeptCopy(waveId)) return false;
     if (requirePost) return perm.can_post === 1;
     return perm.can_read === 1;
   }
@@ -15446,7 +15508,7 @@ export class DatabaseSQLite {
       FROM waves w
       INNER JOIN bot_permissions bp ON w.id = bp.wave_id
       LEFT JOIN pings p ON w.id = p.wave_id AND p.deleted = 0
-      WHERE bp.bot_id = ? AND bp.can_read = 1
+      WHERE bp.bot_id = ? AND bp.can_read = 1 AND NOT (${KEPT_COPY})
       GROUP BY w.id
       ORDER BY w.updated_at DESC
     `).all(botId);

@@ -17,13 +17,14 @@
 
 import crypto from 'crypto';
 import { reportDecryptHealth } from './field-crypto-health.js';
+import { isDevelopmentEnvironment } from './storage-policy.js';
 
 // Encryption key from environment
 const MEMBERSHIP_KEY = process.env.CREW_MEMBERSHIP_KEY || null;
 
 // Warn if encryption is not configured
 if (!MEMBERSHIP_KEY) {
-  if (process.env.NODE_ENV === 'production') {
+  if (!isDevelopmentEnvironment(process.env)) {
     console.error('WARNING: CREW_MEMBERSHIP_KEY not set - crew membership data will be stored in plaintext');
   } else {
     console.log('Crew membership encryption disabled (set CREW_MEMBERSHIP_KEY to enable)');

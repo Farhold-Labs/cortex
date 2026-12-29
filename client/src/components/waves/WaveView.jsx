@@ -30,6 +30,7 @@ import { mediaEmbedHtml } from '../../utils/embed.js';
 import MessageComposer from '../compose/MessageComposer.jsx';
 import { T } from '../../config/terminology.js';
 import { sealPing, pingSeal } from '../../utils/sealPing.js';
+import { removeWaveEncryption } from '../../utils/removeWaveEncryption.js';
 import { parseRollCommand, rollFallback } from '../../utils/diceCommand.js';
 import { rememberRoll } from '../../utils/rolls.js';
 import { DiceTray, TableSettingsModal, RollLogModal } from '../ttrpg/TtrpgModals.jsx';
@@ -611,8 +612,14 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
     return () => { cancelled = true; };
   }, [isAnnouncementWave, annWave.id, fetchAPI]);
 
+  // Whether this wave is the reader's own to run. A copy of another server's
+  // wave is nobody's here: its createdBy is only whoever accepted first
+  // (v2.185.9), and the server refuses them everything an owner may do.
+  const isCopy = annWave.federationState === 'participant';
+  const isOwner = !!currentUser?.id && annWave.createdBy === currentUser.id && !isCopy;
+
   const canPostHere = !isAnnouncementWave
-    || annWave.createdBy === currentUser?.id
+    || isOwner
     || !!myWaveRole
     || canAccess(currentUser, 'moderator');
   const repliesAllowed = annWave.allowReplies !== false;
@@ -1526,45 +1533,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
 
     setDecryptingWave(true);
     try {
-      // Fetch all pings in the wave
-      const pingsData = await fetchAPI(`/waves/${wave.id}/pings`);
-      const pings = pingsData.pings || [];
-
-      console.log(`Decrypting ${pings.length} pings in wave ${wave.id}...`);
-
-      // Decrypt each ping
-      const decryptedPings = [];
-      for (const ping of pings) {
-        try {
-          // Check if ping is encrypted (has nonce)
-          if (ping.encrypted && ping.nonce) {
-            const decryptedContent = await e2ee.decryptPing(ping.content, ping.nonce, wave.id, ping.keyVersion, pingSeal(ping));
-            decryptedPings.push({
-              id: ping.id,
-              content: decryptedContent
-            });
-          } else {
-            // Already decrypted or not encrypted
-            decryptedPings.push({
-              id: ping.id,
-              content: ping.content
-            });
-          }
-        } catch (decryptErr) {
-          console.error(`Failed to decrypt ping ${ping.id}:`, decryptErr);
-          // If decryption fails, keep original content (might already be decrypted)
-          decryptedPings.push({
-            id: ping.id,
-            content: ping.content
-          });
-        }
-      }
-
-      // Send decrypted pings to server
-      await fetchAPI(`/waves/${wave.id}/decrypt`, {
-        method: 'POST',
-        body: { pings: decryptedPings }
-      });
+      await removeWaveEncryption({ waveId: wave.id, fetchAPI, e2ee });
 
       showToast(`${T.Wave} decrypted successfully! All messages are now unencrypted.`, 'success');
       await loadWave(true);
@@ -1868,20 +1837,20 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           ) : waveData.topic ? (
             <div
               onClick={() => {
-                if (waveData.createdBy === currentUser?.id) {
+                if (isOwner) {
                   setTopicDraft(waveData.topic || '');
                   setEditingTopic(true);
                 }
               }}
               style={{
                 color: 'var(--text-muted)', fontSize: '0.75rem', fontStyle: 'italic',
-                cursor: waveData.createdBy === currentUser?.id ? 'pointer' : 'default',
+                cursor: isOwner ? 'pointer' : 'default',
               }}
-              title={waveData.createdBy === currentUser?.id ? 'Click to edit topic' : ''}
+              title={isOwner ? 'Click to edit topic' : ''}
             >
               {waveData.topic}
             </div>
-          ) : waveData.createdBy === currentUser?.id && !isMobile ? (
+          ) : isOwner && !isMobile ? (
             // On a phone an empty "+ Set topic" cost the title a second line (v2.168.1); it's in the ⋮ menu there.
             <div
               onClick={() => { setTopicDraft(''); setEditingTopic(true); }}
@@ -1991,7 +1960,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                     </div>
                   )}
 
-                  {isMobile && waveData.createdBy === currentUser?.id && !waveData.topic && (
+                  {isMobile && isOwner && !waveData.topic && (
                     <div
                       onClick={() => { setShowWaveMenu(false); setTopicDraft(''); setEditingTopic(true); }}
                       style={{ padding: '10px 14px', cursor: 'pointer', fontSize: '0.85rem', color: 'var(--text-secondary)', background: 'transparent', display: 'flex', alignItems: 'center', gap: '8px' }}
@@ -2160,8 +2129,8 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                     <span>{waveData.is_hidden ? GHOST_PROTOCOL.revealWave : GHOST_PROTOCOL.hideWave}</span>
                   </div>
 
-                  {/* Decrypt (if encrypted) */}
-                  {waveData.encrypted && (
+                  {/* Decrypt (if encrypted): its owner's to do, on its own server */}
+                  {waveData.encrypted && isOwner && (
                     <div
                       onClick={() => {
                         if (!decryptingWave) {
@@ -2415,8 +2384,9 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
               >✕</button>
             </div>
             <div style={{ display: 'flex', gap: '8px' }}>
-              {/* Invite button - only for private waves by creator, or any wave by participants */}
-              {((waveData?.privacy === 'private' && waveData?.createdBy === currentUser?.id) ||
+              {/* Invite button - only for private waves by creator, or any wave by participants.
+                  Into another server's wave, only its owner there invites (v2.185.9). */}
+              {!isCopy && ((waveData?.privacy === 'private' && isOwner) ||
                 (waveData?.privacy !== 'private' && participants.some(p => p.id === currentUser?.id))) && (
                 <button
                   onClick={() => setShowInviteModal(true)}
@@ -2435,7 +2405,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                 </button>
               )}
               {/* Leave button for non-creators */}
-              {waveData?.createdBy !== currentUser?.id && participants.some(p => p.id === currentUser?.id) && (
+              {!isOwner && participants.some(p => p.id === currentUser?.id) && (
                 <button
                   onClick={async () => {
                     if (await askConfirm(CONFIRM_DIALOG.leaveWaveAsk(waveData?.title || wave.title || ''))) {
@@ -2480,7 +2450,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                 </div>
               </div>
               <span style={{ padding: '2px 6px', border: '1px solid var(--border-primary)', fontSize: '0.6rem', color: 'var(--text-dim)', fontFamily: 'monospace' }}>INVITED</span>
-              {(inv.invitedBy === currentUser?.id || waveData?.createdBy === currentUser?.id) && (
+              {(inv.invitedBy === currentUser?.id || isOwner) && (
                 <button
                   onClick={async () => {
                     try {
@@ -2517,7 +2487,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                 </div>
               </div>
               <span style={{ padding: '2px 6px', border: '1px solid var(--accent-teal)', fontSize: '0.6rem', color: 'var(--accent-teal)', fontFamily: 'monospace' }}>◇ TRAVELER</span>
-              {(waveData?.createdBy === currentUser?.id || waveData?.can_edit) && (
+              {(isOwner || waveData?.can_edit) && (
                 <button
                   onClick={async () => {
                     try {
@@ -2720,7 +2690,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                             padding: isMobile ? '12px' : '8px 12px',
                             background: 'transparent',
                             border: 'none',
-                            borderBottom: waveData?.createdBy === currentUser?.id ? '1px solid var(--border-subtle)' : 'none',
+                            borderBottom: isOwner ? '1px solid var(--border-subtle)' : 'none',
                             color: userBlocked ? 'var(--accent-green)' : 'var(--accent-orange)',
                             cursor: 'pointer',
                             fontFamily: 'monospace',
@@ -2731,7 +2701,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                           {userBlocked ? '✓ UNBLOCK' : '⊘ BLOCK'}
                         </button>
                         {/* Remove from wave - only for wave creator */}
-                        {waveData?.createdBy === currentUser?.id && (
+                        {isOwner && (
                           <button
                             onClick={async () => {
                               if (await askConfirm(CONFIRM_DIALOG.removeParticipantAsk(p.name, waveData?.title || wave.title || ''))) {
@@ -2837,7 +2807,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           progress={encryptionStatus.progress || 0}
           participantsWithE2EE={encryptionStatus.readyCount || 0}
           totalParticipants={encryptionStatus.totalParticipants || 0}
-          onContinue={waveData?.createdBy === currentUser?.id && e2ee.isUnlocked ? handleContinueEncryption : undefined}
+          onContinue={isOwner && e2ee.isUnlocked ? handleContinueEncryption : undefined}
           isContinuing={isEncryptingBatch}
         />
       )}
