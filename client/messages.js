@@ -404,6 +404,8 @@ export const GHOST_PROTOCOL = {
   pinSet: "Ghost Protocol activated",
   pinChanged: "Ghost Protocol codes updated",
   pinIncorrect: "Wrong codes, try again",
+  forgotPin: "Forgot it? Set a new one",
+  newPinReason: "Confirm it's you before setting a new Ghost Protocol PIN.",
   noHiddenWaves: "Nothing hidden in the black",
   exit: "EXIT GHOST PROTOCOL",
   hideWave: "Go Dark",
@@ -492,7 +494,7 @@ export const KEY_FINGERPRINT = {
   replaceKeysHint: 'New encryption keys under the same fingerprint: for a stolen password or an exposed key. Change your password first if it was stolen.',
   password: 'Password that unlocks your encryption',
   replaceKeysGo: 'REPLACE KEYS',
-  keysReplaced: (dropped) => `Your keys were replaced. Your fingerprint is the same.${dropped ? ` ${dropped} ${T.wave} key(s) couldn't be carried over and will be asked for again.` : ''}`,
+  keysReplaced: (dropped, gmDropped = 0) => `Your keys were replaced. Your fingerprint is the same.${dropped ? ` ${dropped} ${T.wave} key(s) couldn't be carried over and will be asked for again.` : ''}${gmDropped ? ` ${gmDropped} GM key(s) couldn't be opened, so they weren't carried over; another GM at that table can share theirs.` : ''}`,
   replaceIdentity: 'REPLACE MY FINGERPRINT',
   replaceIdentityAsk: {
     title: 'Replace your fingerprint?',

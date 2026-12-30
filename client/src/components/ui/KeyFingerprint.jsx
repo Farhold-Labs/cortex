@@ -223,7 +223,7 @@ function MyIdentity({ e2ee }) {
               onClick={() => run(async () => {
                 const r = await e2ee.replaceKeys({ password, recoveryKey: recovery.trim() });
                 setPassword(''); setRecovery(''); setReplacing(false);
-                setDone(K.keysReplaced(r?.dropped || 0));
+                setDone(K.keysReplaced(r?.dropped || 0, r?.gmDropped || 0));
               })}>{busy ? '…' : K.replaceKeysGo}</button>
             <button type="button" disabled={busy} style={buttonStyle('--border-primary', busy)} onClick={() => { setReplacing(false); setPassword(''); setRecovery(''); }}>{K.cancel}</button>
           </div>

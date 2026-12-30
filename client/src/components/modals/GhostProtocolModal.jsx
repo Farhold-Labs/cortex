@@ -30,7 +30,8 @@ const GhostProtocolModal = ({ isOpen, onClose, onVerified, fetchAPI, showToast, 
     setLoading(true);
     try {
       const pinHash = await hashPin(pin);
-      await fetchAPI('/user/ghost-pin', { method: 'POST', body: { pinHash } });
+      // Asks for the password when there was a PIN, or something is hidden already.
+      await fetchAPI('/user/ghost-pin', { method: 'POST', body: { pinHash }, stepUpReason: GHOST_PROTOCOL.newPinReason });
       showToast(GHOST_PROTOCOL.pinSet, 'success');
       setIsSettingPin(false);
       setPin('');
@@ -57,7 +58,7 @@ const GhostProtocolModal = ({ isOpen, onClose, onVerified, fetchAPI, showToast, 
         onClose();
       }
     } catch (err) {
-      showToast(GHOST_PROTOCOL.pinIncorrect, 'error');
+      showToast(err.data?.verified === false ? GHOST_PROTOCOL.pinIncorrect : (err.message || GHOST_PROTOCOL.pinIncorrect), 'error');
       setPin('');
     } finally {
       setLoading(false);
@@ -178,6 +179,15 @@ const GhostProtocolModal = ({ isOpen, onClose, onVerified, fetchAPI, showToast, 
           >
             {loading ? 'VERIFYING...' : (isSettingPin ? 'ACTIVATE' : 'VERIFY')}
           </button>
+          {!isSettingPin && (
+            <button
+              onClick={() => { setPin(''); setIsSettingPin(true); }}
+              disabled={loading}
+              style={{ ...buttonStyle, background: 'transparent', border: 'none', color: 'var(--text-secondary)', fontWeight: 400 }}
+            >
+              {GHOST_PROTOCOL.forgotPin}
+            </button>
+          )}
           <button
             onClick={onClose}
             style={{

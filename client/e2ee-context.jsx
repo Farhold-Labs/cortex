@@ -1585,7 +1585,7 @@ export function E2EEProvider({ children, token, API_URL }) {
 
     // Every wave key you hold, rewrapped for the new keypair. One that won't
     // open is dropped; a member's device gives it again on request.
-    const { keys: rows } = await fetchJSON('/e2ee/wave-keys');
+    const { keys: rows, gmKeys: gmRows = [] } = await fetchJSON('/e2ee/wave-keys');
     const address = crypto.personAddress(me.userId, me.nodeName);
     const waveKeys = [];
     for (const row of rows) {
@@ -1605,6 +1605,33 @@ export function E2EEProvider({ children, token, API_URL }) {
 
     // Your record of keys seen and your contacts are sealed to the keypair too.
     const state = await loadKeyRecords();
+    // Not read is not empty: going on would leave it sealed to the old key.
+    if (state?.failed) throw new Error("Your record of keys can't be read just now. Nothing was changed; try again.");
+
+    // Every GM key too (v2.185.10): only the GMs hold them, so for a sole GM
+    // there is nobody to ask again. One is dropped only if this device couldn't
+    // use it anyway; a check that can't be made just now stops here, with
+    // nothing changed.
+    const gmKeys = [];
+    const askedOf = new Set();
+    for (const row of gmRows) {
+      try {
+        const own = row.wrappedBy === me.userId && row.wrapperPublicKey === publicKeyBase64;
+        if (!own && !askedOf.has(row.wrappedBy)) {
+          const res = await fetchAPI(`/e2ee/keys/user/${encodeURIComponent(row.wrappedBy)}/statements`);
+          if (!res.ok && res.status !== 404) throw Object.assign(new Error("A GM key can't be checked just now. Nothing was changed; try again."), { stop: true });
+          askedOf.add(row.wrappedBy);
+        }
+        if (!own) await checkWrapperRef.current({ senderUserId: row.wrappedBy, senderPublicKey: row.wrapperPublicKey }, { signed: true });
+        const context = crypto.gmKeyContext(await originOf(row.waveId), row.version, address);
+        const gmKey = await crypto.decryptWaveKey(row.encryptedKey, row.nonce, await crypto.importPublicKey(row.wrapperPublicKey), privateKey, { format: 2, context });
+        gmKeys.push({ waveId: row.waveId, version: row.version, ...(await crypto.encryptWaveKey(gmKey, kp.publicKey, kp.privateKey, { format: 2, context })) });
+      } catch (err) {
+        if (err.stop) throw err;
+        console.warn(`GM key version ${row.version} for ${row.waveId} can't be carried over:`, err.message);
+        gmKeys.push({ waveId: row.waveId, version: row.version, drop: true });
+      }
+    }
     await keyRecordsSaveRef.current;
     const keyRecords = state && state.version > 0
       ? { ...(await crypto.encryptKeyRecords(state.records, kp.privateKey, kp.publicKey)), expectedVersion: state.version }
@@ -1626,7 +1653,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     await fetchJSON('/e2ee/keys/replace', {
       method: 'POST',
       body: JSON.stringify({
-        publicKey: newKey, encryptedPrivateKey, salt, recovery, waveKeys, keyRecords, contacts,
+        publicKey: newKey, encryptedPrivateKey, salt, recovery, waveKeys, gmKeys, keyRecords, contacts,
         signingKey, encryptedSigningKey: await crypto.wrapSigningKey(signing.privateKey, kp.privateKey, kp.publicKey, me.userId),
         statement: { seq, issuedAt, signature },
       }),
@@ -1644,8 +1671,8 @@ export function E2EEProvider({ children, token, API_URL }) {
     setPublicKey(kp.publicKey);
     setPublicKeyBase64(newKey);
     await saveToSessionCache(kp.privateKey, newKey);
-    return { success: true, dropped: waveKeys.filter(k => k.drop).length };
-  }, [privateKey, publicKey, publicKeyBase64, fetchJSON, openIdentity, getSealIdentity, unwrapWaveKey, loadKeyRecords, saveToSessionCache]);
+    return { success: true, dropped: waveKeys.filter(k => k.drop).length, gmDropped: gmKeys.filter(k => k.drop).length };
+  }, [privateKey, publicKey, publicKeyBase64, fetchAPI, fetchJSON, openIdentity, getSealIdentity, originOf, unwrapWaveKey, loadKeyRecords, saveToSessionCache]);
 
   // Regenerate recovery key (requires unlocked E2EE). Since v2.150.0 the new
   // key must wrap your identity too, which only the current one opens.
@@ -2026,7 +2053,7 @@ export function E2EEProvider({ children, token, API_URL }) {
         console.warn(`GM key version ${k.version} for ${waveId} can't be used:`, err.message);
       }
     }
-    const state = { version: body.version, gms: body.gms, missing: body.missing, needsRotation: body.needsRotation, keys };
+    const state = { version: body.version, gms: body.gms, missing: body.missing, needsRotation: body.needsRotation, lost: !!body.lost, keys };
     gmKeysRef.current.set(waveId, state);
     return state;
   }, [privateKey, publicKeyBase64, fetchJSON, getSealIdentity, originOf]);
