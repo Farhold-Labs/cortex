@@ -165,6 +165,7 @@ export function E2EEProvider({ children, token, API_URL }) {
   const sealIdentityRef = useRef(null);
   // Statements of ping authors, checked once each (v2.150.0): userId -> Promise<Map seq -> statement>.
   const statementsRef = useRef(new Map());
+  const statementsReadRef = useRef(new Map()); // when each was asked for
   // Across servers (v2.153.0): a wave's id on its own server, by local id;
   // people elsewhere, by `${userId}@${node}` -> Promise<info|null>; and the
   // wrapper check, defined below the lookups it uses.
@@ -1165,7 +1166,8 @@ export function E2EEProvider({ children, token, API_URL }) {
   const originOf = useCallback(async (waveId) => {
     if (originIdsRef.current.has(waveId)) return originIdsRef.current.get(waveId);
     const res = await fetchAPI(`/waves/${waveId}/keys/all`);
-    const origin = res.ok ? ((await res.json()).originWaveId || waveId) : waveId;
+    if (!res.ok) return waveId; // not remembered: it may be a server that is busy just now
+    const origin = (await res.json()).originWaveId || waveId;
     originIdsRef.current.set(waveId, origin);
     return origin;
   }, [fetchAPI]);
@@ -1240,30 +1242,38 @@ export function E2EEProvider({ children, token, API_URL }) {
   }, [remoteInfo]);
 
   /**
+   * Ask for a local person's statements now, and remember them checked. Fails
+   * if they can't be had just now, and then nothing is remembered: "none" and
+   * "not answered" are different things (v2.185.10).
+   */
+  const loadStatements = useCallback((userId) => {
+    const p = (async () => {
+      const res = await fetchAPI(`/e2ee/keys/user/${encodeURIComponent(userId)}/statements`);
+      if (!res.ok) throw Object.assign(new Error(`Someone's key statements can't be read just now (${res.status})`), { refused: true });
+      const checked = new Map();
+      for (const st of (await res.json()).statements || []) {
+        if (await crypto.verifyKeyStatement(st.identityKey, userId, st)) checked.set(st.seq, st);
+      }
+      return checked;
+    })();
+    statementsRef.current.set(userId, p);
+    statementsReadRef.current.set(userId, Date.now());
+    p.catch(() => { if (statementsRef.current.get(userId) === p) statementsRef.current.delete(userId); });
+    return p;
+  }, [fetchAPI]);
+
+  /**
    * One of someone's statements, by seq, checked against the identity that
    * signed it (v2.150.0). Pings carry the seq they were signed under, so a
    * ping from before someone replaced their keys still checks.
    */
   const statementOf = useCallback(async (userId, seq, nodeName = null) => {
     if (nodeName) return (await remoteStatements(userId, nodeName)).get(seq) || null;
-    const load = () => {
-      const p = (async () => {
-        const res = await fetchAPI(`/e2ee/keys/user/${encodeURIComponent(userId)}/statements`);
-        if (!res.ok) return new Map();
-        const checked = new Map();
-        for (const st of (await res.json()).statements || []) {
-          if (await crypto.verifyKeyStatement(st.identityKey, userId, st)) checked.set(st.seq, st);
-        }
-        return checked;
-      })();
-      statementsRef.current.set(userId, p);
-      p.catch(() => statementsRef.current.delete(userId));
-      return p;
-    };
+    const load = () => loadStatements(userId).catch((err) => { if (err.refused) return new Map(); throw err; });
     let found = (await (statementsRef.current.get(userId) || load())).get(seq);
     if (!found) found = (await load()).get(seq); // a statement made since
     return found || null;
-  }, [fetchAPI, remoteStatements]);
+  }, [loadStatements, remoteStatements]);
 
   /** A local person's checked statements, all of them (v2.153.0). */
   const localStatements = useCallback(async (userId) => {
@@ -1291,10 +1301,15 @@ export function E2EEProvider({ children, token, API_URL }) {
         ]);
         // The record couldn't be read just now: "nothing known of them" would be a guess.
         if (state?.failed) throw new Error("Who wrapped this wave key can't be checked just now");
-        return wrapperIsTheirs({
+        const theirs = (list) => wrapperIsTheirs({
           records: state?.records, personId: row.senderNode ? `${row.senderUserId}@${row.senderNode}` : row.senderUserId,
-          wrapperKey: row.senderPublicKey, statements: [...statements.values()], signed,
+          wrapperKey: row.senderPublicKey, statements: [...list.values()], signed,
         });
+        if (theirs(statements)) return true;
+        // They may have replaced their keys since theirs were read (v2.185.10);
+        // asked again, but not for every key that fails.
+        if (row.senderNode || Date.now() - (statementsReadRef.current.get(row.senderUserId) || 0) < 10000) return false;
+        return theirs(await loadStatements(row.senderUserId));
       })();
       wrapperChecksRef.current.set(id, check);
       check.catch(() => wrapperChecksRef.current.delete(id));
@@ -1303,7 +1318,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       wrapperChecksRef.current.delete(id);
       throw new Error("This wave key was wrapped with a key its sender's fingerprint never signed");
     }
-  }, [remoteStatements, localStatements, loadKeyRecords]);
+  }, [remoteStatements, localStatements, loadStatements, loadKeyRecords]);
   checkWrapperRef.current = checkWrapper;
 
   // A page of pings decrypts at once; redraw marks once for all of them.
@@ -1566,9 +1581,11 @@ export function E2EEProvider({ children, token, API_URL }) {
    * identity, so your fingerprint and everyone's verification stay. Needs the
    * password that unlocks encryption (it wraps the new key) and the recovery
    * key (it opens the identity, and wraps the new key too). Everything sealed
-   * to the old keypair is re-sealed and sent in the same request.
+   * to the old keypair is re-sealed and sent in the same request. A GM key
+   * this device can't check or open is left behind only if `leaveOut` says
+   * so; without it, that fails with GM_KEYS_UNCHECKED and changes nothing.
    */
-  const replaceKeys = useCallback(async ({ password, recoveryKey }) => {
+  const replaceKeys = useCallback(async ({ password, recoveryKey, leaveOut = false }) => {
     if (!privateKey || !publicKey) throw new Error('E2EE not unlocked');
     const mine = await fetchJSON('/e2ee/keys/me');
     if (mine.publicKey !== publicKeyBase64) throw new Error('Your keys changed on another device. Lock and unlock encryption first.');
@@ -1587,6 +1604,26 @@ export function E2EEProvider({ children, token, API_URL }) {
     // open is dropped; a member's device gives it again on request.
     const { keys: rows, gmKeys: gmRows = [] } = await fetchJSON('/e2ee/wave-keys');
     const address = crypto.personAddress(me.userId, me.nodeName);
+    // What the keys are judged by is read first, afresh (v2.185.10): whatever
+    // can't be had just now stops here, with nothing changed. From there on, a
+    // key that fails fails for good, and not because of a lost connection.
+    const notNow = (what) => new Error(`${what} can't be read just now. Nothing was changed; try again.`);
+    if ((await loadKeyRecords())?.failed) throw notNow('Your record of keys');
+    const wrappers = new Map();
+    for (const r of rows) if (r.senderUserId) wrappers.set(`${r.senderUserId}@${r.senderNode || ''}`, [r.senderUserId, r.senderNode || null]);
+    for (const r of gmRows) wrappers.set(`${r.wrappedBy}@`, [r.wrappedBy, null]);
+    const toRead = [...wrappers.values()];
+    await Promise.all(Array.from({ length: 6 }, async () => {
+      for (let w = toRead.shift(); w; w = toRead.shift()) {
+        const [userId, node] = w;
+        // Another server that has gone doesn't stop it: that answers null, and
+        // this device's record of its people stands in (wrapperIsTheirs).
+        if (node) { await remoteInfo(userId, node, { fresh: true }).catch(() => { throw notNow('What your keys are checked against'); }); continue; }
+        const known = await loadStatements(userId).catch(() => null);
+        if (!known || (userId === me.userId && !known.size)) throw notNow('What your keys are checked against');
+      }
+    }));
+    wrapperChecksRef.current.clear();
     const waveKeys = [];
     for (const row of rows) {
       try {
@@ -1609,28 +1646,24 @@ export function E2EEProvider({ children, token, API_URL }) {
     if (state?.failed) throw new Error("Your record of keys can't be read just now. Nothing was changed; try again.");
 
     // Every GM key too (v2.185.10): only the GMs hold them, so for a sole GM
-    // there is nobody to ask again. One is dropped only if this device couldn't
-    // use it anyway; a check that can't be made just now stops here, with
-    // nothing changed.
+    // there is nobody to ask again. This device never decides alone to leave
+    // one behind: a server that kept back a statement could make it.
     const gmKeys = [];
-    const askedOf = new Set();
     for (const row of gmRows) {
       try {
         const own = row.wrappedBy === me.userId && row.wrapperPublicKey === publicKeyBase64;
-        if (!own && !askedOf.has(row.wrappedBy)) {
-          const res = await fetchAPI(`/e2ee/keys/user/${encodeURIComponent(row.wrappedBy)}/statements`);
-          if (!res.ok && res.status !== 404) throw Object.assign(new Error("A GM key can't be checked just now. Nothing was changed; try again."), { stop: true });
-          askedOf.add(row.wrappedBy);
-        }
         if (!own) await checkWrapperRef.current({ senderUserId: row.wrappedBy, senderPublicKey: row.wrapperPublicKey }, { signed: true });
-        const context = crypto.gmKeyContext(await originOf(row.waveId), row.version, address);
+        const context = crypto.gmKeyContext(row.originWaveId || row.waveId, row.version, address);
         const gmKey = await crypto.decryptWaveKey(row.encryptedKey, row.nonce, await crypto.importPublicKey(row.wrapperPublicKey), privateKey, { format: 2, context });
         gmKeys.push({ waveId: row.waveId, version: row.version, ...(await crypto.encryptWaveKey(gmKey, kp.publicKey, kp.privateKey, { format: 2, context })) });
       } catch (err) {
-        if (err.stop) throw err;
         console.warn(`GM key version ${row.version} for ${row.waveId} can't be carried over:`, err.message);
         gmKeys.push({ waveId: row.waveId, version: row.version, drop: true });
       }
+    }
+    const unchecked = gmKeys.filter(k => k.drop).length;
+    if (unchecked && !leaveOut) {
+      throw Object.assign(new Error(`${unchecked} GM key(s) can't be checked or opened. Nothing was changed.`), { code: 'GM_KEYS_UNCHECKED', count: unchecked });
     }
     await keyRecordsSaveRef.current;
     const keyRecords = state && state.version > 0
@@ -1672,7 +1705,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     setPublicKeyBase64(newKey);
     await saveToSessionCache(kp.privateKey, newKey);
     return { success: true, dropped: waveKeys.filter(k => k.drop).length, gmDropped: gmKeys.filter(k => k.drop).length };
-  }, [privateKey, publicKey, publicKeyBase64, fetchAPI, fetchJSON, openIdentity, getSealIdentity, originOf, unwrapWaveKey, loadKeyRecords, saveToSessionCache]);
+  }, [privateKey, publicKey, publicKeyBase64, fetchJSON, openIdentity, getSealIdentity, remoteInfo, loadStatements, unwrapWaveKey, loadKeyRecords, saveToSessionCache]);
 
   // Regenerate recovery key (requires unlocked E2EE). Since v2.150.0 the new
   // key must wrap your identity too, which only the current one opens.

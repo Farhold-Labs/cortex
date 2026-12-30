@@ -572,7 +572,7 @@ The server tells people apart by address when it counts new connections, and rec
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 ```
 
-The template had it everywhere but `/ws` until v2.185.10; add it if your site file is older. The server takes the address the nearest proxy saw. With more than one proxy in front (a CDN before nginx, say), set `TRUST_PROXY` in `server/.env` to how many there are, or everyone behind the outer one looks the same.
+The template had it everywhere but `/ws` until v2.185.10; add it if your site file is older. The server takes the address the nearest proxy saw. With more than one proxy in front (a CDN before nginx, say), set `TRUST_PROXY` in `server/.env` to how many there are, or everyone behind the outer one looks the same. One address may open 60 live connections a minute; for a large office or school behind one address, raise `WS_CONNECTIONS_PER_MINUTE`.
 
 ### Restarts
 

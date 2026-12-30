@@ -61,32 +61,46 @@ test('counterfactual: without a listener the server stops', T, async (t) => {
 // Counting sockets
 
 /** Twelve sockets, each claiming an address of its own before the proxy's. How many were let in? */
-async function admitted(s, header) {
-  const all = Array.from({ length: 12 }, (_, i) => socket(s, { from: header(i) }));
+async function admitted(s, header, count = 12) {
+  const all = Array.from({ length: count }, (_, i) => socket(s, { from: header(i) }));
   const ended = await Promise.all(all.map(async x => Promise.race([x.closed, sleep(700).then(() => null)])));
   all.forEach(x => x.ws.terminate());
   assert.ok(ended.every(e => e === null || e.code === 1013), JSON.stringify(ended));
   return ended.filter(e => e === null).length;
 }
+const TEN = { WS_CONNECTIONS_PER_MINUTE: '10' };
 test('sockets are counted by the address the proxy saw', T, async (t) => {
-  const s = await startServer(t);
+  const s = await startServer(t, { extra: TEN });
   assert.equal(await admitted(s, i => `198.51.100.${i}, 203.0.113.7`), 10, 'one address, whatever it says it is');
   assert.equal(await admitted(s, i => `203.0.113.${100 + i}`), 12, 'twelve people are twelve');
   assert.equal(await admitted(s, i => `2001:db8:1:1::${i + 1}`), 10, 'an IPv6 subscriber is one');
 });
 test('a proxy that passes no address on: everyone shares a larger number, and the log says why', T, async (t) => {
-  const s = await startServer(t);
+  const s = await startServer(t, { extra: TEN });
   assert.equal(await admitted(s, () => undefined), 12);
   assert.equal(s.output().split('A socket arrived without X-Forwarded-For').length, 2, 'said once');
   assert.equal(await admitted(s, () => '203.0.113.7'), 10, 'one that names it is still held to ten');
 });
 test('without a proxy, an address is its own', T, async (t) => {
-  const s = await startServer(t, { extra: { TRUST_PROXY: '0' } });
+  const s = await startServer(t, { extra: { ...TEN, TRUST_PROXY: '0' } });
   assert.equal(await admitted(s, i => `198.51.100.${i}`), 10, 'the header means nothing');
   assert.doesNotMatch(s.output(), /A socket arrived without/);
 });
+test('unless told otherwise, a household comes back together', T, async (t) => {
+  const s = await startServer(t);
+  assert.equal(await admitted(s, () => '203.0.113.7', 40), 40);
+  assert.equal(await admitted(s, () => '203.0.113.7', 40), 20, 'sixty a minute');
+});
+test('the app spreads out its attempts, and waits longer when told to try later', async () => {
+  const src = require('node:fs').readFileSync(path.join(root, 'client/src/hooks/useWebSocket.js'), 'utf8');
+  const from = src.indexOf('const RECONNECT_DELAY_MS'); const to = src.indexOf('// ============ WEBSOCKET HOOK');
+  const { reconnectDelay } = await import(`data:text/javascript,${encodeURIComponent(src.slice(from, to))}`);
+  assert.deepEqual([reconnectDelay(0, 0), reconnectDelay(0, 1)], [1500, 3000]);
+  assert.deepEqual([1, 2, 3, 4, 5, 50].map(n => reconnectDelay(n, 1)), [6000, 12000, 24000, 48000, 60000, 60000]);
+  assert.match(src, /event\?\.code === 1013\) refusals \+= 1;/); assert.match(src, /'auth_success'\) \{\n\s+refusals = 0;/);
+});
 test('counterfactual: by the first address, each is somebody else', T, async (t) => {
-  const s = await startServer(t, { patch: { 'server.js': [swap("wsConnections.hit(addressKey(from)", "wsConnections.hit(req.headers['x-forwarded-for'].split(',')[0]")] } });
+  const s = await startServer(t, { extra: TEN, patch: { 'server.js': [swap("wsConnections.hit(addressKey(from)", "wsConnections.hit(req.headers['x-forwarded-for'].split(',')[0]")] } });
   assert.equal(await admitted(s, i => `198.51.100.${i}, 203.0.113.7`), 12);
 });
 test('what is kept of an address is the proxy\'s, too', T, async (t) => {
@@ -97,7 +111,7 @@ test('what is kept of an address is the proxy\'s, too', T, async (t) => {
   assert.ok(kept.length >= 2 && kept.every(ip => ip.startsWith('203.0.113.')), kept.join());
 });
 test('TRUST_PROXY says who the proxies are, and nonsense stops the server', T, async (t) => {
-  const direct = await startServer(t, { extra: { TRUST_PROXY: '0' } });
+  const direct = await startServer(t, { extra: { ...TEN, TRUST_PROXY: '0' } });
   assert.equal(await admitted(direct, i => `203.0.113.${i}`), 10, 'reached directly: the header is nobody\'s');
   const two = await startServer(t, { extra: { TRUST_PROXY: '2' } });
   assert.equal(await admitted(two, i => `198.51.100.1, 203.0.113.${i}, 10.0.0.1`), 12);
@@ -272,3 +286,34 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     assert.doesNotMatch(s.output(), /closing the database:|Uncaught/);
   });
 }
+
+// ---------------------------------------------------------------------------
+// A recording that can't be read (review round 2)
+
+/** Two recordings: one good, one the server may not read. */
+function recordings(s) {
+  const fs = require('node:fs'); const dir = path.join(s.dir, 'uploads/media'); fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'good-1.mp4'), '0123456789'); fs.writeFileSync(path.join(dir, 'bad-2.mp4'), 'x'); fs.chmodSync(path.join(dir, 'bad-2.mp4'), 0);
+}
+const notRoot = process.getuid?.() === 0 ? { ...T, skip: 'root can read anything' } : T;
+test('one that can\'t be read is an error, and nothing else stops', notRoot, async (t) => {
+  const s = await startServer(t); recordings(s); const token = await s.login('ann');
+  const get = (name, range) => s.api('GET', `/api/media/${name}`, { token, headers: range ? { Range: range } : {} });
+  assert.equal((await get('bad-2.mp4')).status, 500); assert.equal((await get('bad-2.mp4', 'bytes=0-0')).status, 500);
+  assert.equal((await get('gone-3.mp4')).status, 404);
+  const whole = await get('good-1.mp4');
+  assert.deepEqual([whole.status, whole.text, whole.headers.get('content-type'), whole.headers.get('accept-ranges'), whole.headers.get('cache-control')], [200, '0123456789', 'video/mp4', 'bytes', 'private, no-cache']);
+  const part = async (range) => { const r = await get('good-1.mp4', range); return [r.status, r.text, r.headers.get('content-range')]; };
+  assert.deepEqual(await part('bytes=2-4'), [206, '234', 'bytes 2-4/10']);
+  assert.deepEqual(await part('bytes=7-'), [206, '789', 'bytes 7-9/10']);
+  assert.deepEqual(await part('bytes=-3'), [206, '789', 'bytes 7-9/10']);
+  assert.deepEqual(await part('bytes=7-99'), [206, '789', 'bytes 7-9/10']);
+  assert.equal((await part('bytes=50-60'))[0], 416); assert.ok([200, 416].includes((await part('bytes=5-2'))[0]));
+  assert.ok(await alive(s)); assert.doesNotMatch(s.output(), /Uncaught/);
+});
+test('counterfactual: read by hand, it stopped the server', notRoot, async (t) => {
+  const s = await startServer(t, { patch: { 'server.js': [swap("    res.sendFile(filename, {", "    if (filename) return fs.createReadStream(filepath).pipe(res);\n    res.sendFile(filename, {")] } });
+  recordings(s); const token = await s.login('ann');
+  await s.api('GET', '/api/media/bad-2.mp4', { token }).catch(() => null);
+  await until(async () => !(await alive(s)), 5000, 'the server to stop');
+});

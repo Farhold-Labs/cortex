@@ -494,6 +494,11 @@ export const KEY_FINGERPRINT = {
   replaceKeysHint: 'New encryption keys under the same fingerprint: for a stolen password or an exposed key. Change your password first if it was stolen.',
   password: 'Password that unlocks your encryption',
   replaceKeysGo: 'REPLACE KEYS',
+  leaveGmKeysAsk: (count) => ({
+    title: 'Leave GM keys behind?',
+    message: `${count} of your GM keys can't be checked or opened on this device. If you go on, you can't open the GM documents they protect, unless another GM at that table shares the key again. If you are the only GM there, those documents are lost.\n\nNothing has been changed yet. Trying again later may work.`,
+    confirmLabel: 'LEAVE THEM',
+  }),
   keysReplaced: (dropped, gmDropped = 0) => `Your keys were replaced. Your fingerprint is the same.${dropped ? ` ${dropped} ${T.wave} key(s) couldn't be carried over and will be asked for again.` : ''}${gmDropped ? ` ${gmDropped} GM key(s) couldn't be opened, so they weren't carried over; another GM at that table can share theirs.` : ''}`,
   replaceIdentity: 'REPLACE MY FINGERPRINT',
   replaceIdentityAsk: {

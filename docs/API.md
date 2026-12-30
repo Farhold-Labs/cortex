@@ -609,7 +609,7 @@ New recovery codes (signed in):
 
 Download all personal data as JSON (GDPR data export).
 
-**Authentication:** Required
+**Authentication:** Required, with a step-up proof (`X-Step-Up-Token`, else 401 `STEP_UP_REQUIRED`) since v2.185.10: it holds everything the person wrote, hidden waves included.
 
 **Rate Limit:** 5 requests per hour
 
@@ -2391,7 +2391,7 @@ Add or remove a reaction (emoji) to a ping.
 | POST | `/api/user/ghost-verify` | `{ pinHash }`. Opens hidden waves for this login, until 5 minutes after they were last used. 403 for a wrong PIN; 10 wrong ones in 15 minutes, per account, then 429 (v2.185.10) |
 | GET | `/api/user/ghost-status` | `{ hasPin, isVerified }` |
 
-Since v2.185.10 every route under `/api/waves/:id` and `/api/pings/:id` answers 403 `GHOST_LOCKED` for a wave the caller has hidden, from a login that hasn't entered the PIN. The exceptions are its key routes, which the app uses in the background. Its live updates aren't sent to that login either.
+Since v2.185.10 a request that names a wave the caller has hidden (in its address, `waveId`/`wave_id` in its query or body, or by one of its pings, events, broadcasts, watch parties or webhooks) answers 403 `GHOST_LOCKED` from a login that hasn't entered the PIN. The exceptions are its key routes, which the app uses in the background. Lists that go across waves (calendar, search, video feed, active calls and watch parties, notifications, Community reports) leave it out or leave its name out, and its live updates aren't sent to that login. The calendar feed (`feed.ics`) always leaves it out.
 
 ### Search Endpoint
 

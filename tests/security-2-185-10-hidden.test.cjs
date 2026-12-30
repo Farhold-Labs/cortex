@@ -5,6 +5,7 @@
 // server, for a wave ann has hidden:
 //   - nothing of it is given to a login that hasn't entered the PIN: not by its
 //     id, its messages, search, the video feed, the archive or a live update;
+//     Nor by anything else that belongs to it, reading or writing (round 2);
 //   - the PIN can't be guessed at will, replaced without the old one or the
 //     password, or read back;
 //   - entering it opens hidden waves for that login only, while they are used.
@@ -79,6 +80,100 @@ test('counterfactual: with the check at the list only, all of it is', T, async (
     swap('    if (result.waveId !== opened && isHiddenFor(req.user.userId, result.waveId)) return false;\n', ''),
     swap('{ skipWave: (id) => isHiddenFor(userId, id) }', '{}')] } });
   assert.deepEqual(await given(v), { opens: true, messages: true, pings: true, one: true, search: true, feed: true });
+});
+
+// ---------------------------------------------------------------------------
+// Everything else a wave has an address by, or is named in (review round 2)
+
+const day = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+const RANGE = `from=${day(0)}&to=${day(60)}`;
+const seedMore = (db) => {
+  const ids = seed(db);
+  const own = { hidden: ids.hidden, open: ids.open };
+  for (const [k, waveId] of Object.entries(own)) {
+    db.createPing({ waveId, authorId: 'ann', content: `ann wrote in ${k}` });
+    ids[`${k}Event`] = db.createEvent({ title: `Meet in ${k}`, eventDate: day(9), createdBy: 'bob', scope: 'wave', waveId, rsvpEnabled: true }).id;
+    ids[`${k}Broadcast`] = db.createBroadcast({ waveId, title: `Live in ${k}`, createdBy: 'bob' }).id;
+    ids[`${k}Webhook`] = db.createWaveWebhook({ waveId, name: k, url: 'https://hooks.example.test/x', createdBy: 'ann' }).id;
+    ids[`${k}Hook`] = db.createIncomingWebhook(waveId, 'ann', k).id;
+    db.createWatchParty({ waveId, hostUserId: 'bob', connectionId: 'c', itemId: 'i', mediaTitle: `Film in ${k}`, mediaType: 'Movie' });
+    db.createNotification({ userId: 'ann', type: 'reply', waveId, actorId: 'bob', title: `bob in ${k}`, body: `words in ${k}`, preview: `more in ${k}` });
+  }
+  db.updateInstanceConfig({ features: { broadcasts: true } }, 'adm');
+  db.db.prepare("INSERT INTO calendar_feed_tokens (id, user_id, token_hash, created_at) VALUES ('f', 'ann', ?, ?)").run(hash('feed-token-for-ann'), day(0));
+  return ids;
+};
+/** What a login of ann's gets of `k` ('hidden' or 'open') by every other way: { name: whether it does }. */
+async function otherWays(v, k, token = v.ann) {
+  const s = v.s; const wave = v[k]; const event = v[`${k}Event`];
+  const says = (r) => r.status < 300 && r.text.includes(`in ${k}`);
+  const get = async (p) => says(await s.api('GET', p, { token }));
+  const done = async (method, p, body) => { const r = await s.api(method, p, { token, body }); assert.notEqual(r.status, 404, p); return r.body?.code !== 'GHOST_LOCKED'; };
+  return {
+    calendar: await get(`/api/events?${RANGE}`), waveEvents: await get(`/api/events/wave/${wave}`), event: await get(`/api/events/${event}`),
+    ics: (await s.api('GET', `/api/events/${event}/ics`, { token })).status === 200,
+    rsvp: await done('POST', `/api/events/${event}/rsvp`, { status: 'yes' }),
+    newEvent: await done('POST', '/api/events', { title: 'x', eventDate: day(3), scope: 'wave', waveId: wave }),
+    parties: await get('/api/jellyfin/watch-parties/active'), party: await get(`/api/watch-parties/${wave}`),
+    broadcast: await done('GET', `/api/broadcasts/${v[`${k}Broadcast`]}`),
+    webhook: await done('PUT', `/api/webhooks/${v[`${k}Webhook`]}`, { name: 'y' }),
+    writeList: await done('POST', '/api/pings', { wave_id: [wave], content: 'posted' }),
+    notices: await get('/api/notifications'),
+    share: await (async () => { const r = await s.api('GET', `/api/share/${v[`${k}Ping`]}`, { token }); return r.text.includes(k === 'open' ? 'Open one' : 'Hidden one'); })(),
+    hook: await done('DELETE', `/api/incoming-webhooks/${v[`${k}Hook`]}`),
+    write: await done('POST', '/api/pings', { wave_id: wave, content: 'posted' }), writeOld: await done('POST', '/api/messages', { thread_id: wave, wave_id: wave, content: 'posted' }),
+  };
+}
+const every = (o, value) => assert.deepEqual(o, Object.fromEntries(Object.keys(o).map(n => [n, value])));
+const more = async (t, patch) => {
+  const s = await startServer(t, { seed: seedMore, ...(patch ? { patch } : {}) });
+  const v = { ...s.seeded, s, ann: await s.login('ann') };
+  assert.equal((await s.api('POST', '/api/user/ghost-pin', { token: v.ann, body: { pinHash: PIN } })).status, 200);
+  assert.equal((await s.api('POST', `/api/waves/${v.hidden}/hide`, { token: v.ann, body: { hidden: true } })).status, 200);
+  return v;
+};
+test('nor by anything of the wave that has an address of its own, or a list across waves', T, async (t) => {
+  const v = await more(t);
+  every(await otherWays(v, 'open'), true);
+  every(await otherWays(v, 'hidden'), false);
+  const feed = await v.s.api('GET', '/api/events/feed.ics?token=feed-token-for-ann');
+  assert.deepEqual([feed.text.includes('Meet in open'), feed.text.includes('Meet in hidden')], [true, false]);
+  // With the PIN, all of it, but for the shared link's name, which the wave itself then gives.
+  assert.equal((await v.s.api('POST', '/api/user/ghost-verify', { token: v.ann, body: { pinHash: PIN } })).status, 200);
+  every({ ...(await otherWays(v, 'hidden')), share: true }, true);
+  // bob, who hid nothing, noticed nothing.
+  assert.equal((await v.s.api('GET', `/api/events/${v.hiddenEvent}`, { token: await v.s.login('bob') })).status, 200);
+});
+test('counterfactual: by the wave\'s own routes only, all of it is given', T, async (t) => {
+  const v = await more(t, { 'server.js': [
+    swap("  if (typeof route !== 'string' || WAVE_KEY_ROUTE.test(route) || route.startsWith('/api/e2ee/')) return false;", '  if (!WAVE_ROUTE.test(String(route)) && !PING_ROUTE.test(String(route))) return false;'),
+    swap('  return isHiddenFor(req.user.userId, waveId) && !ghostUnlocks.isOpen(loginOf(req));', '  return false;'),
+    swap('  const quiet = !isPublic && isHiddenFor(signedInViewer(req), wave.id);', '  const quiet = false;')] });
+  every(await otherWays(v, 'hidden'), true);
+});
+
+test('an export of everything takes the password', T, async (t) => {
+  const v = await more(t); const get = (headers) => v.s.api('GET', '/api/account/export', { token: v.ann, headers });
+  for (let i = 0; i < 7; i++) { const r = await get(); assert.deepEqual([r.status, r.body.code], [401, 'STEP_UP_REQUIRED']); assert.ok(!r.text.includes('Hidden one')); }
+  const proof = (await v.s.api('POST', '/api/auth/step-up', { token: v.ann, body: { password: PASSWORD } })).body.stepUpToken;
+  const r = await get({ 'X-Step-Up-Token': proof });
+  assert.equal(r.status, 200, 'and being asked doesn\'t use up the few an hour');
+  assert.ok(r.text.includes('ann wrote in hidden'), 'then it is all there');
+});
+test('counterfactual: one click gave it', T, async (t) => {
+  const v = await more(t, { 'server.js': [swap("'/api/account/export', authenticateToken, requireStepUp,", "'/api/account/export', authenticateToken,")] });
+  assert.ok((await v.s.api('GET', '/api/account/export', { token: v.ann })).text.includes('ann wrote in hidden'));
+});
+
+test('an admin\'s lists don\'t name one the admin has hidden', T, async (t) => {
+  const s = await startServer(t, { seed: (db) => ({ id: db.createWave({ title: 'Hidden one', createdBy: 'adm', participants: ['bob'], privacy: 'private' }).id }) });
+  const adm = await s.login('adm'); const names = async () => (await s.api('GET', '/api/admin/portal/waves', { token: adm })).text.includes('Hidden one');
+  assert.equal(await names(), true);
+  await s.api('POST', '/api/user/ghost-pin', { token: adm, body: { pinHash: PIN } });
+  assert.equal((await s.api('POST', `/api/waves/${s.seeded.id}/hide`, { token: adm, body: { hidden: true } })).status, 200);
+  assert.equal(await names(), false);
+  await s.api('POST', '/api/user/ghost-verify', { token: adm, body: { pinHash: PIN } });
+  assert.equal(await names(), true);
 });
 
 test('the PIN opens them for that login, and only while used', T, async (t) => {

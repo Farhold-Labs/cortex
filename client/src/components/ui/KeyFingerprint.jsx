@@ -221,7 +221,11 @@ function MyIdentity({ e2ee }) {
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
             <button type="button" disabled={busy || !password || !recovery.trim()} style={buttonStyle('--accent-teal', busy)}
               onClick={() => run(async () => {
-                const r = await e2ee.replaceKeys({ password, recoveryKey: recovery.trim() });
+                const go = (leaveOut) => e2ee.replaceKeys({ password, recoveryKey: recovery.trim(), leaveOut });
+                const r = await go(false).catch(async (err) => {
+                  if (err.code !== 'GM_KEYS_UNCHECKED' || !(await askConfirm(K.leaveGmKeysAsk(err.count)))) throw err;
+                  return go(true);
+                });
                 setPassword(''); setRecovery(''); setReplacing(false);
                 setDone(K.keysReplaced(r?.dropped || 0, r?.gmDropped || 0));
               })}>{busy ? '…' : K.replaceKeysGo}</button>

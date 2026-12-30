@@ -14,32 +14,36 @@ The last four high findings of the independent audit of 2026-12-24 (021 to 024),
 - **People are counted by the address the proxy saw** (021, high). The limit on new sockets went by the first address in `X-Forwarded-For`, which is whatever the client wrote there, and so did the addresses in the activity log and the list of signed-in devices. The counts were kept in a map that never got smaller.
   - `requestAddress()` reads the list from the trusted end, by the same setting Express uses. `TRUST_PROXY` says how many proxies there are, or which; the default, 1, is right behind nginx alone. An IPv6 subscriber counts as one address.
   - Counts are kept for 10,000 addresses at most (`lib/rate-windows.js`).
-  - **Check your nginx site file:** `location /ws` needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, like `/api`. The template left it out. Without it everyone counts as one address, so they share a larger number (200 a minute instead of 10), and the log says so once.
+  - **Check your nginx site file:** `location /ws` needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, like `/api`. The template left it out. Without it everyone counts as one address, so they share a larger number (at least 200 a minute), and the log says so once.
   - A socket that hasn't signed in after 15 seconds is closed. The app signs in at once.
+  - One address may open 60 a minute (it was 10; `WS_CONNECTIONS_PER_MINUTE`), so a household or an office comes back together after a restart. The app spreads its attempts out, and waits longer each time it is told to try later. It tried again every 3 seconds.
 - **A passing fault no longer stops the server, and a restart is orderly** (022, high). A database that was locked for a moment, in the wrong one of some twenty repeating jobs, ended the process.
   - Repeating jobs go through `jobs.every()` (`lib/process-life.js`): a run that fails is logged and the next one comes. The check of signed-in sockets does each person on their own, so one failure doesn't leave the others unchecked.
   - A push notification that can't be sent never throws at whoever sent it.
+  - A recording that can't be read answers with an error. Reading it was watched by nobody, so it stopped the server. A range that makes no sense is refused before the answer begins.
   - A request handler that fails after waiting for something answers 500. In Express 4 it left the request hanging and could stop the process. All routes are covered where they are registered.
   - Asked to stop, the server takes nothing new, tells the apps to come back, lets what is under way finish for a second, and closes the database. PM2 allows 1.6.
 - **The PIN of hidden waves protects them** (023, high). It was asked for by the list of hidden waves and nothing else. A hidden wave could be opened by its id, and turned up in search and in the video feed.
-  - Every route about a wave or a ping asks now, in `authenticateToken`, so a new one can't forget to. The app asks for the PIN when a hidden wave is opened from a notification. Its live updates go only to a login that has entered it.
+  - Every request that names a hidden wave asks now, in `authenticateToken`, so a new route can't forget to: by the wave, or by one of its pings, events, broadcasts, watch parties or webhooks, reading or writing. Lists across waves leave it or its name out: the calendar and its feed, active calls, notifications, Community reports and the admin panels. The app asks for the PIN when a hidden wave is opened from a notification. Its live updates go only to a login that has entered it.
   - Entering the PIN opens hidden waves on that device only, while they are in use and for 5 minutes after. It used to count for the account on every device.
+  - Exporting your data takes your password. One click at an unlocked device gave everything you ever wrote, hidden waves included.
   - Ten wrong PINs in 15 minutes, per account, is the limit. There was none.
   - The PIN is stored as a salted scrypt hash and no longer sent to the app with the settings. PINs already set are converted at start, and work as before.
   - A new PIN takes the old one or the password. Anyone at an unlocked device could set their own. "Forgot it? Set a new one" is new in the app.
-- **What a copy of the database shows is described as it is** (023). `docs/PRIVACY.md` and the README said that who is in which wave, crew memberships and push addresses can't be read from it, and that hidden waves are "cryptographically deniable". The encrypted copies exist, but the plain rows are still written beside them. The documents say so now, and that encrypting the whole database is what protects them. The storage itself is unchanged.
+- **What a copy of the database shows is described as it is** (023). `docs/PRIVACY.md` and the README said that who is in which wave, crew memberships and push addresses can't be read from it, and that hidden waves are "cryptographically deniable". The encrypted copies exist, but the plain rows are still written beside them. The documents, the landing page and the app's About page say so now, and that encrypting the whole database is what protects them. The storage itself is unchanged.
 - **Search leaves out what people you blocked wrote** (023).
 
 ### Fixed
-- **Replacing your encryption keys keeps your GM keys** (024, high). They were left sealed to the old keypair, so a table's only GM could never open their GM documents again. They are carried over in the same transaction as wave keys. An app from before this version, which doesn't send them, is refused, and nothing changes. If one can't be checked at that moment, or your record of keys can't be read, the replacement stops with nothing changed.
+- **Replacing your encryption keys keeps your GM keys** (024, high). They were left sealed to the old keypair, so a table's only GM could never open their GM documents again. They are carried over in the same transaction as wave keys. An app from before this version, which doesn't send them, is refused, and nothing changes. Everything the keys are checked against is read first, and if any of it can't be had just then, the replacement stops with nothing changed. A GM key that can't be checked or opened is left behind only if you say so.
+- A key shared by someone who has just replaced theirs is accepted without reloading the page. The app went by the statements it had read earlier.
 - After starting over with new keys (yourself or by an admin), another GM is offered to share the GM key again; the old copy stood in the way. A sole GM gets a new key instead of waiting for a GM who doesn't exist. It takes the next number, so documents sealed with the lost one are never mistaken for the new one's.
 - A hidden wave can be revealed again from its menu. The app was never told that a wave is hidden, so it only ever offered to hide it.
 - A hidden wave that is also archived is no longer listed in the archive.
 - The list of hidden waves stays on screen when something changes, instead of turning into the ordinary one, and is never kept on the device.
 
 ### Tested
-- `tests/security-2-185-10-service.test.cjs`, `-hidden.test.cjs` and `-gm-keys.test.cjs` run each against a real server, the last with the app's own encryption, and again with the fix taken out, where the same checks come out the other way.
-- The hidden-wave screens were driven in a real browser: hiding, setting the first PIN, the list, a tapped notification, a wrong PIN, the right one, and revealing.
+- `tests/security-2-185-10-service.test.cjs`, `-hidden.test.cjs`, `-gm-keys.test.cjs` and `-keys-kept.test.cjs` run each against a real server, the last two with the app's own encryption, and again with the fix taken out, where the same checks come out the other way.
+- The hidden-wave screens were driven in a real browser: hiding, setting the first PIN, the list, a tapped notification, a wrong PIN, the right one, revealing, and an export asking for the password.
 
 ## [2.185.9] - 2026-12-28
 

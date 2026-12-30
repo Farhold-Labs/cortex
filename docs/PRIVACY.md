@@ -148,11 +148,12 @@ Encrypting messages is table stakes. Cortex also protects the metadata around yo
 
 Cortex supports PIN-protected hidden waves (Ghost Protocol). These waves:
 
-- Don't appear in your wave list, in search, in the video feed or in your archive, and can't be opened, without entering the PIN. Until v2.185.10 only the list asked for it
+- Don't appear in your wave list, in search, in the video feed, in the calendar or in your archive, and can't be opened or written in, without entering the PIN. Until v2.185.10 only the list asked for it
 - Stay open, on the device where you entered the PIN, while you use them and for 5 minutes after
 - Have a PIN that can be tried 10 times in 15 minutes and is stored as a salted hash. Setting a new one takes the old one or your password
 - Aren't named in push notifications or emails, which say only that there is new activity (mentions, replies and reactions since v2.185.7). Reminders of a hidden wave's events do name the event
-- **Are hidden from someone looking at your app, not from the server.** The operator, or anyone with a copy of the database, can see that you are in the wave, as for any other. That you hid it is stored encrypted under the server's key. This page promised "cryptographic participation deniability" until v2.185.10; there never was any. The list of your notifications in the app can still name a hidden wave
+- **Are hidden from someone looking at your app, not from the server.** The operator, or anyone with a copy of the database, can see that you are in the wave, as for any other. That you hid it is stored encrypted under the server's key. This page promised "cryptographic participation deniability" until v2.185.10; there never was any. A group's own page still lists the group, and a picture or file from a hidden wave still opens for someone signed in as you who has its address
+- Are left out of your calendar feed (the link other calendar programs read), which can't ask for a PIN
 
 ---
 
@@ -279,12 +280,12 @@ Even with full database access, the operator cannot see:
 - Message content in encrypted waves (they don't have the keys)
 - Character sheets in encrypted waves
 - A tabletop game's GM-only notes, stat blocks and monster hit points (any wave)
-- Who is in which wave (encrypted at rest)
 - Your contact list (client-side encrypted)
-- Crew membership lists (encrypted at rest)
 - Your email address (hashed + encrypted)
 - Your exact IP address or full user-agent
-- Precise timestamps of your activity
+- Precisely when you were online or signed in (rounded). When each message was sent is stored exactly
+
+They can see who is in which wave and crew, who wrote each message, and who holds which wave's key (see Metadata Protections).
 
 ---
 
@@ -315,7 +316,7 @@ Cortex is open-source software. Each instance operator controls their own deploy
 
 ## Your Data, Your Choice
 
-- **Export your data** — use "Ship's Manifest" in account settings to download everything the server has associated with your account
+- **Export your data**: use "Ship's Manifest" in account settings to download everything the server has associated with your account. It asks for your password, because the file includes what you wrote in hidden waves
 - **Delete your account** — use "Abandon Ship" in account settings to permanently delete your account and associated data
 - **Leave waves** — you can leave any wave at any time
 - **Clear contacts** — you can clear your contact list at any time (it's client-encrypted, so the server never had it anyway)

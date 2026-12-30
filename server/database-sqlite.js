@@ -10195,9 +10195,13 @@ export class DatabaseSQLite {
 
   /** Every GM key someone holds, for rewrapping when they replace their keys. */
   getAllGmKeyRowsForUser(userId) {
-    return this.db.prepare('SELECT * FROM table_gm_keys WHERE user_id = ? ORDER BY wave_id, key_version').all(userId).map(r => ({
+    return this.db.prepare(`
+      SELECT k.*, w.federation_state, w.origin_wave_id FROM table_gm_keys k LEFT JOIN waves w ON w.id = k.wave_id
+      WHERE k.user_id = ? ORDER BY k.wave_id, k.key_version
+    `).all(userId).map(r => ({
       waveId: r.wave_id, version: r.key_version, encryptedKey: r.encrypted_key, nonce: r.nonce,
       wrappedBy: r.wrapped_by, wrapperPublicKey: r.wrapper_public_key,
+      originWaveId: r.federation_state === 'participant' && r.origin_wave_id ? r.origin_wave_id : r.wave_id,
     }));
   }
 

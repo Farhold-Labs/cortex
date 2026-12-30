@@ -6166,6 +6166,29 @@ const loginOf = (req) => loginKey(req.user.userId, currentFamilyId(req) || req.s
 const WAVE_ROUTE = /^\/api\/waves\/:(?:id|waveId)(?:\/|$)/;
 const WAVE_KEY_ROUTE = /^\/api\/waves\/:(?:id|waveId)\/(?:keys?|key-request|key-grant|key-grant-remote|participants\/keys|encryption-status)(?:\/|$)/;
 const PING_ROUTE = /^\/api\/(?:pings|messages)\/:(?:id|pingId)(?:\/|$)/;
+// Things that belong to a wave and have addresses of their own (review round 2).
+const WAVE_OF = [
+  [/^\/api\/(?:admin\/)?events\/:(?:id|eventId)(?:\/|$)/, (p) => db.getEvent?.(p.id ?? p.eventId)?.waveId],
+  [/^\/api\/broadcasts\/:id(?:\/|$)/, (p) => db.getBroadcast?.(p.id)?.wave_id],
+  [/^\/api\/watch-parties\/:id$/, (p) => db.getWatchParty?.(p.id)?.waveId],
+  [/^\/api\/webhooks\/:webhookId(?:\/|$)/, (p) => db.getWaveWebhook?.(p.webhookId)?.waveId],
+  [/^\/api\/incoming-webhooks\/:id$/, (p) => db.db?.prepare('SELECT wave_id FROM incoming_webhooks WHERE id = ?').get(p.id)?.wave_id],
+];
+
+/** Every wave a request names: in its route, its query or its body. */
+function wavesNamed(req, route) {
+  const named = [];
+  if (WAVE_ROUTE.test(route)) named.push(req.params.id ?? req.params.waveId);
+  else if (PING_ROUTE.test(route)) named.push(db.getPing?.(sanitizeInput(req.params.id ?? req.params.pingId))?.waveId);
+  if (req.params?.waveId) named.push(req.params.waveId);
+  for (const [pattern, waveOf] of WAVE_OF) if (pattern.test(route)) named.push(waveOf(req.params));
+  for (const from of [req.query, req.body]) {
+    if (!from || typeof from !== 'object') continue;
+    for (const key of ['waveId', 'wave_id', 'thread_id', 'wave']) named.push(...[].concat(from[key] ?? []).filter(id => typeof id === 'string'));
+  }
+  // As given and as the handlers clean it: whichever of the two they use.
+  return named.filter(Boolean).flatMap(id => [id, sanitizeInput(id)]);
+}
 
 /**
  * Whether this request is about a wave its person has hidden, from a login
@@ -6174,15 +6197,13 @@ const PING_ROUTE = /^\/api\/(?:pings|messages)\/:(?:id|pingId)(?:\/|$)/;
  */
 function hiddenFromLogin(req) {
   const route = req.route?.path;
-  if (typeof route !== 'string') return false;
-  let waveId = null;
-  if (WAVE_ROUTE.test(route)) {
-    if (WAVE_KEY_ROUTE.test(route)) return false;
-    waveId = sanitizeInput(req.params.id ?? req.params.waveId);
-  } else if (PING_ROUTE.test(route)) {
-    waveId = db.getPing?.(sanitizeInput(req.params.id ?? req.params.pingId))?.waveId;
-  }
-  return isHiddenFor(req.user.userId, waveId) && !ghostUnlocks.use(loginOf(req));
+  if (typeof route !== 'string' || WAVE_KEY_ROUTE.test(route) || route.startsWith('/api/e2ee/')) return false;
+  return wavesNamed(req, route).some(id => isHiddenFor(req.user.userId, id)) && !ghostUnlocks.use(loginOf(req));
+}
+
+/** For lists that go across waves: is this one hidden, and the PIN not entered? */
+function lockedFor(req, waveId) {
+  return isHiddenFor(req.user.userId, waveId) && !ghostUnlocks.isOpen(loginOf(req));
 }
 
 // ============ Bot Authentication Middleware (v2.1.0) ============
@@ -7599,7 +7620,9 @@ const accountLimiter = rateLimit({
 });
 
 // Export user data (GDPR data portability)
-app.get('/api/account/export', authenticateToken, accountLimiter, (req, res) => {
+// Everything someone ever wrote, hidden waves included, so it takes the password
+// (v2.185.10 [SECURITY]): a login left open is not enough.
+app.get('/api/account/export', authenticateToken, requireStepUp, accountLimiter, (req, res) => {
   try {
     if (!db.exportUserData) {
       return res.status(501).json({ error: 'Data export not available' });
@@ -10008,40 +10031,20 @@ app.get('/api/media/:filename', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'Media not found' });
     }
 
-    const stat = fs.statSync(filepath);
-    const fileSize = stat.size;
-
-    const range = req.headers.range;
-
-    if (range) {
-      // HTTP Range request for seeking
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      const chunkSize = (end - start) + 1;
-
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': chunkSize,
-        'Content-Type': contentType,
-      });
-
-      const stream = fs.createReadStream(filepath, { start, end });
-      stream.pipe(res);
-    } else {
-      // Full file request
-      res.writeHead(200, {
-        'Content-Length': fileSize,
-        'Content-Type': contentType,
-        'Accept-Ranges': 'bytes',
-      });
-
-      fs.createReadStream(filepath).pipe(res);
-    }
+    // Express's own file sender (v2.185.10 [SECURITY]): it judges the range
+    // before answering, and hears of a file that can't be read. Streamed by
+    // hand, one such file ended the process.
+    res.sendFile(filename, { root: MEDIA_DIR, cacheControl: false, headers: { 'Content-Type': contentType, 'Cache-Control': 'private, no-cache' } }, (err) => {
+      if (!err || err.code === 'ECONNABORTED' || res.writableEnded) return; // sent, or they stopped listening
+      if (res.headersSent) return res.destroy();
+      const status = err.status === 416 ? 416 : err.status === 404 ? 404 : 500;
+      if (status === 500) console.error('Media streaming error:', err.code || err.message);
+      res.removeHeader('Content-Type');
+      res.status(status).json({ error: status === 416 ? 'No such part of that file' : status === 404 ? 'Media not found' : 'Failed to stream media' });
+    });
   } catch (err) {
     console.error('Media streaming error:', err);
-    res.status(500).json({ error: 'Failed to stream media' });
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
   }
 });
 
@@ -10501,7 +10504,11 @@ app.get('/api/notifications', authenticateToken, (req, res) => {
     type: type || null,
     limit: parseInt(limit, 10),
     offset: parseInt(offset, 10)
-  });
+  // About a hidden wave, no more than the push said, until the PIN is entered (v2.185.10).
+  }).map(n => (lockedFor(req, n.waveId) ? {
+    ...n, ...quietIfHidden(req.user.userId, n), preview: null, waveTitle: null,
+    actorId: null, actorHandle: null, actorDisplayName: null, actorAvatar: null, actorAvatarUrl: null,
+  } : n));
 
   res.json({ notifications });
 });
@@ -12396,7 +12403,7 @@ function watchPartyView(party) {
 app.get('/api/jellyfin/watch-parties/active', authenticateToken, (req, res) => {
   try {
     const parties = db.getActiveWatchPartyWaveIds()
-      .filter(waveId => canAccessWaveFromCache(waveId, req.user.userId))
+      .filter(waveId => canAccessWaveFromCache(waveId, req.user.userId) && !lockedFor(req, waveId))
       .map(waveId => db.getActiveWatchPartyForWave(waveId))
       .filter(Boolean)
       .map(watchPartyView);
@@ -14987,7 +14994,8 @@ app.get('/api/events', authenticateToken, (req, res) => {
       ? scope.split(',').filter(s => ['server','personal','wave'].includes(s))
       : ['server', 'personal', 'wave'];
 
-    const events = db.getEventsForRange(req.user.userId, { from, to, scopes, category: category || null });
+    const events = db.getEventsForRange(req.user.userId, { from, to, scopes, category: category || null })
+      .filter(e => !lockedFor(req, e.waveId));
     res.json({ events });
   } catch (err) {
     console.error('Get events error:', err);
@@ -15035,7 +15043,8 @@ app.get('/api/events/feed.ics', (req, res) => {
       from: from.toISOString().slice(0, 10),
       to:   to.toISOString().slice(0, 10),
       scopes: ['server', 'personal', 'wave'],
-    });
+      // Another program shows this, and can't be asked for a PIN (v2.185.10).
+    }).filter(e => !isHiddenFor(user.id, e.waveId));
     const ics = buildICS(events, 'Cortex Calendar');
     res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
@@ -15930,6 +15939,7 @@ app.get('/api/admin/bots/:id', authenticateToken, (req, res) => {
       permissions = db.getBotPermissions(botId);
     }
 
+    permissions = permissions.map(p => (lockedFor(req, p.wave_id ?? p.waveId) ? { ...p, wave_title: HIDDEN_TITLE, waveTitle: undefined } : p));
     res.json({ bot: { ...bot, isTokenBot: botId.startsWith('bot-token-'), permissions } });
   } catch (err) {
     console.error('Get bot error:', err);
@@ -16504,7 +16514,7 @@ app.get('/api/admin/posting-tokens', authenticateToken, (req, res) => {
   try {
     const admin = db.findUserById(req.user.userId);
     if (!requireRole(admin, ROLES.ADMIN, res)) return;
-    const tokens = db.getAllWaveTokens();
+    const tokens = db.getAllWaveTokens().map(k => (lockedFor(req, k.wave_id ?? k.waveId) ? { ...k, wave_title: HIDDEN_TITLE } : k));
     res.json({ tokens });
   } catch (err) {
     console.error('Admin get posting tokens error:', err);
@@ -18566,7 +18576,7 @@ app.get('/api/admin/portal/waves', authenticateToken, (req, res) => {
       WHERE (encrypted = 0 OR encrypted IS NULL)
         AND (is_profile_wave IS NULL OR is_profile_wave = 0)
       ORDER BY title ASC
-    `).all().filter(w => canAccessWaveFromCache(w.id, admin.id))
+    `).all().filter(w => canAccessWaveFromCache(w.id, admin.id) && !lockedFor(req, w.id))
       .filter(w => { const full = db.getWave(w.id); return !isWaveCopy(full) || full.federationAudience === 'everyone'; });
     res.json({ waves });
   } catch (err) {
@@ -18838,6 +18848,8 @@ app.get('/api/share/:pingId', async (req, res) => {
     }
   }
 
+  // Opening it asks for the PIN; until then it has no name (v2.185.10).
+  const quiet = !isPublic && isHiddenFor(signedInViewer(req), wave.id);
   const shown = {
     id: ping.id,
     content: isPublic ? ping.content : null,
@@ -18848,10 +18860,10 @@ app.get('/api/share/:pingId', async (req, res) => {
     droplet: shown, // Legacy alias
     wave: {
       id: wave.id,
-      title: wave.title,
+      title: quiet ? '' : wave.title,
       privacy: wave.privacy,
     },
-    author: {
+    author: quiet ? null : {
       displayName: author?.displayName || author?.display_name || 'Unknown',
       handle: author?.handle,
       avatarUrl: isPublic ? (author?.avatarUrl || author?.avatar_url) : null,
@@ -25069,7 +25081,7 @@ app.get('/api/waves/active-calls', authenticateToken, (req, res) => {
   for (const room of voiceRoster.roomNames()) {
     const kind = classifyRoom(room);
     if (kind?.kind !== 'wave') continue;
-    if (!db.getWave(kind.waveId) || !canAccessWaveFromCache(kind.waveId, userId)) continue;
+    if (!db.getWave(kind.waveId) || !canAccessWaveFromCache(kind.waveId, userId) || lockedFor(req, kind.waveId)) continue;
     const participants = voiceRoster.participants(room);
     calls.push({ waveId: kind.waveId, participantCount: participants.length, participants: participants.map(p => p.identity) });
   }
@@ -26428,7 +26440,7 @@ app.get('/api/admin/livekit/rooms', authenticateToken, async (req, res) => {
       const wave = wavesById.get(room.name);
       return {
         roomName: room.name,
-        waveTitle: wave?.title || 'Unknown Wave',
+        waveTitle: lockedFor(req, room.name) ? HIDDEN_TITLE : wave?.title || 'Unknown Wave',
         numParticipants: room.numParticipants,
         creationTime: room.creationTime,
         participants: room.participants || []
@@ -34010,7 +34022,7 @@ app.get('/api/communities/:id/wave-report', authenticateToken, apiLimiter, (req,
     f.outside.forEach(id => outsideAll.add(id));
     // A wave's title, and its crew's name, only for someone who can open it.
     // Filing a wave lists it in the channel; it does not make it readable.
-    const canOpen = canAccessWaveFromCache(f.wave.id, req.user.userId);
+    const canOpen = canAccessWaveFromCache(f.wave.id, req.user.userId) && !lockedFor(req, f.wave.id);
     const crew = canOpen && f.wave.groupId ? db.getGroup?.(f.wave.groupId) : null;
     return {
       id: f.wave.id,
@@ -34960,7 +34972,7 @@ app.delete('/api/admin/communities/:id', authenticateToken, (req, res, next) => 
  * a wave's title only if they can read it, a channel's name only if they can
  * see it listed.
  */
-function auditEntryView(e, communityId, viewerId) {
+function auditEntryView(e, communityId, viewerId, locked = () => false) {
   let metadata = null;
   try { metadata = e.metadata ? JSON.parse(e.metadata) : null; } catch { metadata = null; }
   const person = (id) => {
@@ -34983,7 +34995,7 @@ function auditEntryView(e, communityId, viewerId) {
     target = { type: 'channel', id: e.target_id, name: channelName(e.target_id), gone: !exists };
   } else if (e.target_type === 'wave') {
     const wave = db.getWave(e.target_id);
-    const readable = wave && canAccessWaveFromCache(wave.id, viewerId);
+    const readable = wave && canAccessWaveFromCache(wave.id, viewerId) && !locked(wave.id);
     target = { type: 'wave', id: e.target_id, name: readable ? wave.title : null, gone: !wave };
   } else if (e.target_type === 'address') {
     target = { type: 'address', name: e.target_id };
@@ -35006,7 +35018,7 @@ app.get('/api/communities/:id/audit', authenticateToken, (req, res) => {
   // A LISTING limit truncates rather than refuses — limits should degrade, not
   // discard, which is the lesson BROADCAST_PING_LIMIT was added to record.
   const entries = db.listCommunityAudit(req.params.id, { limit: communityLimits.CAPS.auditPageSize });
-  res.json({ entries: entries.map(e => auditEntryView(e, req.params.id, req.user.userId)) });
+  res.json({ entries: entries.map(e => auditEntryView(e, req.params.id, req.user.userId, (id) => lockedFor(req, id))) });
 });
 
 // ============ Health Check ============
@@ -35086,11 +35098,13 @@ const userViewingState = new Map(); // Track which wave each user is viewing { u
 
 // New connections per address (v2.185.10 [SECURITY]: the address nginx saw, not
 // one the client wrote), in bounded memory.
-const WS_RATE_LIMIT = 10;
+// Enough for a household's or an office's tabs and phones to come back together
+// after a restart (review round 2); set it higher for a large one.
+const WS_RATE_LIMIT = Math.min(10000, Math.max(1, Math.floor(Number(process.env.WS_CONNECTIONS_PER_MINUTE)) || 60));
 const WS_RATE_WINDOW = 60 * 1000;
 // A proxy that doesn't pass addresses on makes everyone look like one person:
 // they share this many instead, and the log says what to change.
-const WS_RATE_LIMIT_UNNAMED = 200;
+const WS_RATE_LIMIT_UNNAMED = Math.max(200, WS_RATE_LIMIT);
 let warnedUnnamed = false;
 const wsConnections = new RateWindows({ maxKeys: 10000 });
 // The app signs in the moment a socket opens. One that hasn't by now is closed.
@@ -35448,7 +35462,7 @@ wss.on('connection', (ws, req) => {
         if (!partyId) return;
 
         const party = db.getActiveWatchPartyForWave(db.getWatchParty(partyId)?.waveId);
-        if (!party || party.id !== partyId || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId)) {
+        if (!party || party.id !== partyId || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId) || !maySend(ws, userId, party.waveId, message)) {
           ws.send(JSON.stringify({ type: 'watch_party_not_found', partyId }));
           return;
         }
@@ -36121,6 +36135,7 @@ function shouldCreateNotification(userId, notificationType, waveId = null) {
  * pushes, and what the app shows as the system's own notification. Mentions,
  * replies and reactions didn't (v2.185.7 [SECURITY]).
  */
+const HIDDEN_TITLE = '(hidden)'; // in lists that name a wave to its own person, before the PIN
 function isHiddenFor(userId, waveId) {
   return !!waveId && participation.getMetadata(waveId, userId)?.hidden === 1;
 }

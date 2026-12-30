@@ -10,40 +10,14 @@
 //   - starting over (a reset) lets another GM share the key again, and a sole
 //     GM make a new one, under a number of its own.
 
-const { test } = require('node:test');
+const { describe, it: test } = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
-const { T, PASSWORD, swap, startServer, browser, person, asked, APP } = require('./lib/e2ee-app.cjs');
+const { T, PASSWORD, swap, startServer } = require('./lib/e2ee-app.cjs');
+const { SECRETS, table, replace } = require('./lib/gm-table.cjs');
 
-const SECRETS = JSON.stringify({ title: 'The duke did it' });
-
-/** zoe's table with a GM note of hers; wash is a GM too if `second`, and has the key. */
-async function table(t, s, { second = false } = {}) {
-  const zoe = await person(t, s, 'zoe'); const wash = second ? await person(t, s, 'wash') : null;
-  // zoe signed up first, so she runs this server; tables are off until someone who does says otherwise.
-  const proof = (await s.api('POST', '/auth/step-up', zoe.token, { password: PASSWORD })).body.stepUpToken;
-  assert.equal((await s.api('PUT', '/admin/instance-config', zoe.token, { features: { ttrpg: true } }, { 'X-Step-Up-Token': proof })).status, 200);
-  const w = await s.api('POST', '/waves', zoe.token, { title: 'Table', privacy: 'private', participants: wash ? [wash.id] : [] });
-  assert.ok(w.status < 300, JSON.stringify(w.body)); const waveId = w.body.id;
-  if (wash) for (const i of (await s.api('GET', '/wave-invitations', wash.token)).body.invitations) await s.api('POST', `/wave-invitations/${i.id}/accept`, wash.token, {});
-  const made = await s.api('PUT', `/waves/${waveId}/table`, zoe.token, { system: 'dnd5e-2024', defaultVisibility: 'public', gms: wash ? [zoe.id, wash.id] : [zoe.id] });
-  assert.ok(made.status < 300, JSON.stringify(made.body));
-  const v = { s, zoe, wash, waveId, docId: `doc-${randomUUID()}` };
-  v.app = async (who, options = {}) => { const b = await browser(t, s, who, PASSWORD, options); await b.until(APP); return b; };
-  v.status = async (who) => (await s.api('GET', `/waves/${waveId}/table/gm-keys`, who.token)).body;
-  v.write = async (b, who, docId) => {
-    const sealed = await asked(b, e => e.encryptGmDoc(SECRETS, waveId, docId, 'note')); assert.ok(sealed.value, sealed.error);
-    const r = await s.api('POST', `/waves/${waveId}/table-docs`, who.token, { id: docId, kind: 'note', audience: 'gm', encrypted: true, keyScope: 'gm', ...sealed.value });
-    assert.ok(r.status < 300, JSON.stringify(r.body)); return sealed.value;
-  };
-  v.read = (b, d = v.doc, id = v.docId) => asked(b, e => e.decryptGmDoc(d.data, d.nonce, waveId, id, 'note', d.keyVersion));
-  const z = await v.app('zoe');
-  assert.equal((await asked(z, e => e.rotateGmKey(waveId))).value?.version, 1);
-  v.doc = await v.write(z, zoe, v.docId);
-  await z.close();
-  return v;
-}
-const replace = (v, b, who = v.zoe) => asked(b, e => e.replaceKeys({ password: PASSWORD, recoveryKey: who.recoveryKey }));
+// Side by side: each has its own server and spends most of its time waiting.
+describe('GM keys', { concurrency: 3 }, () => {
 const LEAVES_OUT = { name: 'leaves-out-gm-keys', file: /e2ee-context\.jsx$/, apply: (src) => swap(src, 'waveKeys, gmKeys, keyRecords,', 'waveKeys, keyRecords,', 'gm keys') };
 
 test('a sole GM who replaces their keys still opens their GM documents', T, async (t) => {
@@ -77,7 +51,7 @@ test('one from another GM is carried over, and a check that can\'t be made stops
   assert.deepEqual((await v.status(v.wash)).missing, []);
   const before = s.keyRow(v.wash.id);
   const down = await v.app('wash', { fault: (p) => (p === `/e2ee/keys/user/${v.zoe.id}/statements` ? { status: 503 } : undefined) });
-  assert.match((await replace(v, down, v.wash)).error, /can't be checked just now/); await down.close();
+  assert.match((await replace(v, down, v.wash)).error, /can't be read just now/); await down.close();
   assert.deepEqual(s.keyRow(v.wash.id), before);
   const b = await v.app('wash');
   assert.equal((await replace(v, b, v.wash)).value?.gmDropped, 0); await b.close();
@@ -85,8 +59,11 @@ test('one from another GM is carried over, and a check that can\'t be made stops
   // One nobody signed for can't be used, so it isn't carried over as if it were good.
   s.sql('UPDATE table_gm_keys SET wrapper_public_key = ? WHERE user_id = ?', v.zoe.publicKey.replace(/.$/, 'A'), v.wash.id);
   s.sql('UPDATE table_gm_keys SET wrapped_by = ? WHERE user_id = ?', v.zoe.id, v.wash.id);
-  const c = await v.app('wash');
-  assert.equal((await replace(v, c, v.wash)).value?.gmDropped, 1);
+  // Nor is it left behind without asking.
+  const c = await v.app('wash'); const then = s.keyRow(v.wash.id);
+  assert.equal((await replace(v, c, v.wash)).code, 'GM_KEYS_UNCHECKED');
+  assert.deepEqual(s.keyRow(v.wash.id), then);
+  assert.equal((await replace(v, c, v.wash, { leaveOut: true })).value?.gmDropped, 1);
   assert.deepEqual((await v.status(v.zoe)).missing, [v.wash.id], 'and zoe is offered to share it again');
 });
 
@@ -123,4 +100,5 @@ test('after a reset a sole GM isn\'t kept waiting: the next key has the next num
 test('the table panel makes the next key when nobody here has it', () => {
   const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '../client/src/components/ttrpg/TablePanel.jsx'), 'utf8');
   assert.match(src, /if \(s\.version === 0 \|\| s\.lost \|\|/);
+});
 });

@@ -183,7 +183,9 @@ test('character sheets against a disposable server', { timeout: 60000 }, async (
       r = await call('ann', 'PUT', url(waves.other, id), { baseVersion: 1, ...plain({ name: 'oops' }) });
       assert.equal(r.status, 400); assert.equal(r.body.code, 'ENCRYPTION_REQUIRED');
       // The account export carries the sheet as stored.
-      const exp = await call('ann', 'GET', '/api/account/export');
+      // It takes the password (v2.185.10).
+      const proof = (await call('ann', 'POST', '/api/auth/step-up', { password })).body.stepUpToken;
+      const exp = await call('ann', 'GET', '/api/account/export', null, { 'X-Step-Up-Token': proof });
       assert.equal(exp.status, 200);
       assert.ok(exp.body.characterSheets.some(x => x.id === id && x.data === body.data));
     });
