@@ -646,8 +646,8 @@ test('[admin] nor opens further one that is open already, but may close it', T, 
 });
 test('[admin] counterfactual: by rank alone, all of it opens', T, async (t) => {
   const s = await startServer(t, { seed: openable, patch: [
-    swap("  if (canAccessWaveFromCache(waveId, userId)) return false;\n  res.status(403).json({ error: `You can only ${what}", "  return false;\n  res.status(403).json({ error: `You can only ${what}"),
-    swap('.all().filter(w => canAccessWaveFromCache(w.id, admin.id));', '.all();'),
+    swap("  res.status(403).json({ error: `You can only ${what}", "  return false;\n  res.status(403).json({ error: `You can only ${what}"),
+    swap('.all().filter(w => canAccessWaveFromCache(w.id, admin.id))\n', '.all()\n'),
   ] });
   const token = await s.login('chief');
   const theirs = await openIt(s, token, s.seeded.theirs);

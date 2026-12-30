@@ -1932,6 +1932,7 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
   - `GET /api/waves/:id/participants/keys` lists everyone in the wave (crew, narrowed audience), with `publicKey` or `null`.
   - `GET /api/e2ee/key-records` → `{ encryptedData, nonce, version }` (`version` 0 and nulls if none). `PUT` `{ encryptedData, nonce, expectedVersion }` saves only over the version read (409 `KEY_RECORDS_STALE` with the stored record, to merge). The record is encrypted on the device; the server never reads it.
   - `POST /api/waves/:id/encrypt-pings` changes only plain pings of that wave.
+  - `POST /api/waves/:id/decrypt` `{ pings: [{ id, content }] }` takes a wave's encryption off for good. Since v2.185.9 it is the owner's only (403), on the wave's own server (409 `NOT_ORIGIN`), and not with people on other servers in it (409 `DECRYPT_SHARED`). `pings` must hold the text of every encrypted ping in the wave; ids from elsewhere are ignored. If any is left out, or table sheets or documents are sealed with the wave's key, it answers 409 `DECRYPT_INCOMPLETE` (with `missing`, how many) and nothing changes.
 - **Encryption format (v2.149.0, `docs/federated-e2ee/` phase 1).** Pings and wrapped wave keys carry `format`: 1 for everything written so far, 2 for one bound to its place (a ping to its wave and author, a wrapped key to its wave, version and recipient; details in `client/crypto.js`). Devices read format 2 from this release; none writes it yet.
   - `POST /api/pings`, `PUT /api/pings/:id` take `format` (1 or 2; absent is 1; anything else 400 `ENCRYPTION_REQUIRED`). An edit records the format it was sent with. Every ping payload, including `GET /api/pings/:pingId` (which adds `authorId`), returns `format`.
   - `/key/distribute`, `/key-grant` (per key, or top level with `encryptedWaveKey`), `/key/rotate` (per entry), `POST /api/waves` and `/encrypt` (per `keyDistribution` entry) take `format`; anything but 1 or 2 is 400. `GET /api/waves/:id/key` and `/keys/all` return it.
@@ -1984,6 +1985,7 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
 
 People on other servers are asked, on their own server. Nothing of the wave is sent there until one of them accepts.
 
+- **A copy of another server's wave has no owner or staff here (v2.185.9).** On a wave whose `federationState` is `participant`, `createdBy` is only whoever accepted first. `can_edit` is false, and `GET /api/waves/:id/roles` answers `{ staff: [], yourRole: null, canManage: false }`. These answer 409 `NOT_ORIGIN` to everyone, server staff included: `PUT` and `DELETE /api/waves/:id`, `POST …/participants`, `POST …/invite-federated`, `PUT …/roles/:userId`, and accepting an invitation made here. So do adding it to the portal and giving a bot or outgoing webhook access, unless it is a broadcast. Leaving it is unchanged.
 - **`POST /api/waves/:id/invite-federated`** `{ participants: ['@handle@server'] }`, the wave's creator → `{ success, wave, results: { invited, queued, refused, failed } }`. `invited`: their server has the question; `queued`: not reached yet, sent again from the queue; `refused`: someone the creator has blocked (no reason given). A crew wave's members are made participants before it becomes Verse-Wide, so nobody loses it. **`POST /api/waves`** with `@handle@server` participants does the same and lists them under `invited`/`refused`; `federatedNodes` is empty until someone accepts.
 - **`GET /api/waves/:id`** `invited` includes people elsewhere: `{ invitationId: 'rinv-…', id, handle: 'h@server', name, remote: true, invitedBy, createdAt }`. **`DELETE /api/wave-invitations/rinv-…`** withdraws one (inviter, owner or wave admin) and tells their server.
 - **`GET /api/wave-invitations`** includes invitations from other servers: `{ id: 'finv-…', kind: 'federated', waveTitle, originNode, invitedBy: { id, handle: 'h@server', displayName, avatar }, members: [], memberCount, createdAt, expiresAt }`.
@@ -3754,11 +3756,12 @@ WebSocket connections are rate-limited per IP:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3001` | Server port |
-| `JWT_SECRET` | *(required)* | Secret key for JWT signing |
+| `JWT_SECRET` | *(required)* | Secret key for JWT signing. Outside development and test: not a published example, and at least 32 characters, or the server refuses to start (v2.185.9) |
 | `JWT_EXPIRES_IN` | `7d` | JWT token expiration |
-| `ALLOWED_ORIGINS` | `null` | CORS whitelist (comma-separated) |
-| `SEED_DEMO_DATA` | `false` | Seed demo accounts on startup |
-| `NODE_ENV` | *(unset = production rules)* | Only `development` or `test` permits the two weaker modes below; anything else, or nothing, is treated as production (batch 2B) |
+| `ALLOWED_ORIGINS` | `null` | CORS whitelist (comma-separated). Empty: the server's own address only, or any on a development or test server (v2.185.9) |
+| `OUTBOUND_ALLOWED_PRIVATE` | `null` | Addresses or ranges on this machine or network, each with an optional port, that the server may connect to for allies, media servers, webhooks, feeds and push. Public ones need no entry; link-local ones can't be allowed (v2.185.9) |
+| `SEED_DEMO_DATA` | `false` | Seed demo accounts in a new database. Development and test only; ignored elsewhere (v2.185.9) |
+| `NODE_ENV` | *(unset = production rules)* | Only `development` or `test` permits the weaker modes; anything else, or nothing, is treated as production (batch 2B; since v2.185.9 for secrets, origins, https, demo accounts and private addresses too) |
 | `USE_SQLITE` | *(required: `true`)* | SQLite storage. Without it, or with any value but `true`/`false`, the server refuses to start (batch 2, 2B) |
 | `ALLOW_INSECURE_JSON_STORAGE` | `false` | Development and test only: allows the legacy JSON storage, only together with `SESSION_TRACKING_ENABLED=false`. No revocation, no ban check at sign-in. Refused in production |
 | `SESSION_TRACKING_ENABLED` | `true` | Track and revoke access sessions; mandatory in production (`false` is refused unless `NODE_ENV` is `development` or `test`). With it on, a missing or unreadable session table stops the server from starting. Check a deployment with `node tools/check-session-config.mjs` |

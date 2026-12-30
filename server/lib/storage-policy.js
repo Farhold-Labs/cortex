@@ -27,6 +27,11 @@
 
 const DEVELOPMENT_ENVIRONMENTS = new Set(['development', 'test']);
 
+/** The one test for "this is a development or test server" (shared since v2.185.9). */
+export function isDevelopmentEnvironment(env = {}) {
+  return DEVELOPMENT_ENVIRONMENTS.has(env.NODE_ENV);
+}
+
 /** '' and absent are "not set"; otherwise only the exact words count. */
 function readSwitch(raw) {
   if (raw === undefined || raw === '') return 'unset';
@@ -36,7 +41,7 @@ function readSwitch(raw) {
 }
 
 export function evaluateStoragePolicy(env = {}) {
-  const development = DEVELOPMENT_ENVIRONMENTS.has(env.NODE_ENV);
+  const development = isDevelopmentEnvironment(env);
   const useSqlite = readSwitch(env.USE_SQLITE);
   const tracking = readSwitch(env.SESSION_TRACKING_ENABLED);
   const allowJson = readSwitch(env.ALLOW_INSECURE_JSON_STORAGE);

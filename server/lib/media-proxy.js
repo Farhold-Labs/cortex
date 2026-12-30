@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { outboundFetch } from './outbound.js';
 
 export function upstreamUrl(base, resource, prefix) {
   const origin = new URL(base);
@@ -49,7 +50,7 @@ export async function proxyMedia(req, res, url, headers, { playlist } = {}) {
       }
       forwarded.Range = req.headers.range;
     }
-    const upstream = await fetch(url, { headers: forwarded, redirect: 'error', signal: abort.signal });
+    const upstream = await outboundFetch(url, { headers: forwarded, redirect: 'error', signal: abort.signal });
     resetTimeout();
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');

@@ -16,6 +16,7 @@
 
 import crypto from 'crypto';
 import { reportDecryptHealth } from './field-crypto-health.js';
+import { isDevelopmentEnvironment } from './storage-policy.js';
 import { v4 as uuidv4 } from 'uuid';
 
 // Encryption key from environment
@@ -23,7 +24,7 @@ const SUBSCRIPTION_KEY = process.env.PUSH_SUBSCRIPTION_KEY || null;
 
 // Warn if encryption is not configured
 if (!SUBSCRIPTION_KEY) {
-  if (process.env.NODE_ENV === 'production') {
+  if (!isDevelopmentEnvironment(process.env)) {
     console.error('⚠️  WARNING: PUSH_SUBSCRIPTION_KEY not set - push subscriptions will be stored in plaintext');
   } else {
     console.log('ℹ️  Push subscription encryption disabled (set PUSH_SUBSCRIPTION_KEY to enable)');

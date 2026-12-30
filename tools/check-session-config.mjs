@@ -2,6 +2,7 @@
 /**
  * Owner preflight: does this server's configuration meet the production
  * storage and session requirements? (Batch 2B, CORTEX-SEC-007 / SEC-002)
+ * And would it start with the secrets and switches it has? (v2.185.9)
  *
  *   node tools/check-session-config.mjs [path/to/server] [dotenv_config_<option>=…]
  *
@@ -10,7 +11,7 @@
  * running it elsewhere.
  *
  * It applies exactly the rule the server applies at boot
- * (server/lib/storage-policy.js) to exactly the values the server would see.
+ * (server/lib/storage-policy.js, startup-policy.js) to exactly the values the server would see.
  * The server loads its settings with `import 'dotenv/config'`, run in the
  * server directory; this does the same (batch 2D): from the server
  * directory, with the options dotenv/config itself builds, namely
@@ -28,7 +29,7 @@
  * line remain the final word.
  *
  * It prints the effective result and the names of settings that fail, never a
- * value or a file path, and reads no other setting. dotenv's own logging is
+ * value or a file path, and reports on no other setting. dotenv's own logging is
  * kept off here (it would print the file path, and in debug, setting names);
  * that changes nothing that is loaded. Exit 0 = PASS, 1 = FAIL.
  *
@@ -49,6 +50,8 @@ const repoServer = path.join(here, '..', 'server');
 
 const { evaluateStoragePolicy, meetsProductionRequirements } =
   await import(new URL('../server/lib/storage-policy.js', import.meta.url));
+const { evaluateStartupPolicy } = await import(new URL('../server/lib/startup-policy.js', import.meta.url));
+const { parseAllowedPrivate } = await import(new URL('../server/lib/outbound.js', import.meta.url));
 
 // The dotenv the server would load: its own dependencies when it has them,
 // otherwise this repository's.
@@ -66,7 +69,8 @@ const custom = ['path', 'override', 'encoding', 'DOTENV_KEY'].filter(k => k in o
 const loaded = dotenv.config({ ...options, quiet: true, debug: false });
 
 const policy = evaluateStoragePolicy(process.env);
-const pass = meetsProductionRequirements(policy);
+const startup = evaluateStartupPolicy(process.env);
+const pass = meetsProductionRequirements(policy) && startup.ok;
 
 console.log('Cortex session configuration check');
 const source = 'path' in options ? 'the file named by DOTENV_CONFIG_PATH / dotenv_config_path' : 'server/.env';
@@ -75,10 +79,15 @@ if (custom.length) console.log(`  loader options:    ${custom.join(', ')} (as th
 console.log(`  rules applied:     ${policy.rules}`);
 console.log(`  storage:           ${policy.storage === 'sqlite' ? 'SQLite' : 'legacy JSON'}`);
 console.log(`  session tracking:  ${policy.sessionTracking ? 'on' : 'OFF'}`);
-if (!policy.ok) {
+console.log(`  secrets and keys:  ${startup.ok ? 'usable' : 'REFUSED'}`);
+const local = parseAllowedPrivate(process.env.OUTBOUND_ALLOWED_PRIVATE);
+console.log(`  private addresses: ${local.entries.length} allowed${local.invalid.length ? `, ${local.invalid.length} entry(ies) can't be read` : ''}`);
+const refusals = [...policy.refusals, ...startup.refusals];
+if (refusals.length) {
   console.log('  the server would refuse to start:');
-  for (const line of policy.refusals) console.log(`    ${line.trim()}`);
+  for (const line of refusals) console.log(`    ${line.trim()}`);
 }
+for (const line of startup.warnings) console.log(`  ${line}`);
 if (policy.ok && policy.development) {
   console.log('  NODE_ENV is development or test here, which permits weaker modes; a production server must not set it.');
 }
