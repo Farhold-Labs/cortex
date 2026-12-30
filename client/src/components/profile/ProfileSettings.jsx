@@ -478,27 +478,12 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
   const handleExportData = async () => {
     setExportLoading(true);
     try {
-      const response = await fetch(`${window.API_URL || ''}/api/account/export`, {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('farhold_token')}`
-        }
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error || 'Export failed');
-      }
-
-      // Get the filename from Content-Disposition header or use default
-      const contentDisposition = response.headers.get('Content-Disposition');
-      let filename = `farhold-data-export-${user?.handle || 'user'}-${new Date().toISOString().split('T')[0]}.json`;
-      if (contentDisposition) {
-        const match = contentDisposition.match(/filename="(.+)"/);
-        if (match) filename = match[1];
-      }
+      // Asks for the password first (v2.185.10): it is everything you wrote.
+      const data = await fetchAPI('/account/export', { stepUpReason: 'The export holds everything you have written, hidden conversations included.' });
+      const filename = `cortex-data-export-${user?.handle || 'user'}-${new Date().toISOString().split('T')[0]}.json`;
 
       // Download the file
-      const blob = await response.blob();
+      const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;

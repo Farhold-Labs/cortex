@@ -5365,6 +5365,14 @@ export class DatabaseSQLite {
 
   // `clearKeys` removes preferences entirely (v2.65.0) so the user falls back to the
   // instance default — storing a value would make it a permanent override instead.
+  getAllUserPreferences() {
+    return this.db.prepare('SELECT id, preferences FROM users').all().map(r => {
+      let preferences = {};
+      try { preferences = JSON.parse(r.preferences || '{}') || {}; } catch { /* not readable, so nothing of it */ }
+      return { id: r.id, preferences };
+    });
+  }
+
   updateUserPreferences(userId, preferences, clearKeys = []) {
     const user = this.findUserById(userId);
     if (!user) return null;
@@ -7876,7 +7884,7 @@ export class DatabaseSQLite {
       if (showHidden) {
         if (hidden !== 1) continue; // Only show hidden waves in ghost mode
       } else if (showArchived) {
-        if (archived !== 1) continue; // Only show archived
+        if (archived !== 1 || hidden === 1) continue; // Only show archived, and not what is hidden (v2.185.10)
       } else {
         if (archived === 1 || hidden === 1) continue; // Exclude both
       }
@@ -8099,7 +8107,7 @@ export class DatabaseSQLite {
       if (showHidden) {
         if (hidden !== 1) continue;
       } else if (showArchived) {
-        if (archived !== 1) continue;
+        if (archived !== 1 || hidden === 1) continue;
       } else {
         if (archived === 1 || hidden === 1) continue;
       }
@@ -9564,12 +9572,10 @@ export class DatabaseSQLite {
       SELECT d.*,
              u.display_name as user_display_name, u.avatar as user_avatar, u.avatar_url as user_avatar_url, u.handle as user_handle,
              b.name as bot_name, b.id as bot_id,
-             bow.title as broken_out_to_title,
              (SELECT COUNT(*) FROM pings WHERE parent_id = d.id) as reply_count
       FROM pings d
       JOIN users u ON d.author_id = u.id
       LEFT JOIN bots b ON d.bot_id = b.id
-      LEFT JOIN waves bow ON d.broken_out_to = bow.id
       WHERE d.wave_id = ?
     `;
     const params = [waveId];
@@ -9645,7 +9651,6 @@ export class DatabaseSQLite {
         deleted_at: d.deleted_at,
         is_unread: isUnread,
         brokenOutTo: d.broken_out_to,
-        brokenOutToTitle: d.broken_out_to_title,
         isRemote: false,
         encrypted: d.encrypted === 1,
         nonce: d.nonce,
@@ -9706,7 +9711,6 @@ export class DatabaseSQLite {
       deleted_at: null,
       is_unread: false, // Remote pings don't track read status locally
       brokenOutTo: null,
-      brokenOutToTitle: null,
       isRemote: true,
       originNode: rd.originNode,
       authorNode: rd.authorNode,
@@ -9755,12 +9759,10 @@ export class DatabaseSQLite {
              d.expires_at,
              (SELECT COUNT(*) FROM pings WHERE parent_id = d.id) as reply_count,
              u.display_name as user_display_name, u.avatar as user_avatar, u.avatar_url as user_avatar_url, u.handle as user_handle,
-             b.name as bot_name, b.id as bot_id,
-             bow.title as broken_out_to_title
+             b.name as bot_name, b.id as bot_id
       FROM pings d
       JOIN users u ON d.author_id = u.id
       LEFT JOIN bots b ON d.bot_id = b.id
-      LEFT JOIN waves bow ON d.broken_out_to = bow.id
       WHERE d.wave_id = ?
     `;
     const params = [waveId];
@@ -9805,7 +9807,6 @@ export class DatabaseSQLite {
         created_at: d.created_at,
         edited_at: d.edited_at,
         brokenOutTo: d.broken_out_to,
-        brokenOutToTitle: d.broken_out_to_title,
         isRemote: false,
         encrypted: d.encrypted === 1,
         nonce: d.nonce,
@@ -9856,7 +9857,6 @@ export class DatabaseSQLite {
       created_at: rd.createdAt,
       edited_at: rd.editedAt,
       brokenOutTo: null,
-      brokenOutToTitle: null,
       isRemote: true,
       originNode: rd.originNode,
       authorNode: rd.authorNode,
@@ -10176,8 +10176,32 @@ export class DatabaseSQLite {
 
   // === The GM key (v2.162.0) ===
 
+  // The documents count too (v2.185.10): when the last copy of a key is gone,
+  // the next one must not take its number, or what is still sealed with the
+  // lost key would claim to be sealed with the new.
   gmKeyVersion(waveId) {
-    return this.db.prepare('SELECT MAX(key_version) AS v FROM table_gm_keys WHERE wave_id = ?').get(waveId).v || 0;
+    return this.db.prepare(`SELECT MAX(v) AS v FROM (
+      SELECT MAX(key_version) AS v FROM table_gm_keys WHERE wave_id = ?
+      UNION ALL SELECT MAX(key_version) FROM table_docs WHERE wave_id = ? AND key_scope = 'gm')`).get(waveId, waveId).v || 0;
+  }
+
+  /** Every GM key someone holds, for rewrapping when they replace their keys. */
+  getAllGmKeyRowsForUser(userId) {
+    return this.db.prepare(`
+      SELECT k.*, w.federation_state, w.origin_wave_id FROM table_gm_keys k LEFT JOIN waves w ON w.id = k.wave_id
+      WHERE k.user_id = ? ORDER BY k.wave_id, k.key_version
+    `).all(userId).map(r => ({
+      waveId: r.wave_id, version: r.key_version, encryptedKey: r.encrypted_key, nonce: r.nonce,
+      wrappedBy: r.wrapped_by, wrapperPublicKey: r.wrapper_public_key,
+      originWaveId: r.federation_state === 'participant' && r.origin_wave_id ? r.origin_wave_id : r.wave_id,
+    }));
+  }
+
+  /** The keypair that opens them is gone. Returns the tables they were for. */
+  deleteGmKeysFor(userId) {
+    const waveIds = this.db.prepare('SELECT DISTINCT wave_id FROM table_gm_keys WHERE user_id = ?').all(userId).map(r => r.wave_id);
+    this.db.prepare('DELETE FROM table_gm_keys WHERE user_id = ?').run(userId);
+    return waveIds;
   }
 
   gmKeyHolders(waveId, version) {
@@ -13604,7 +13628,7 @@ export class DatabaseSQLite {
         bio: user.bio,
         status: user.status,
         isAdmin: user.isAdmin,
-        preferences: user.preferences,
+        preferences: { ...user.preferences, ghostPinHash: undefined }, // the PIN is a secret, not data about them
         createdAt: user.createdAt,
         lastHandleChange: user.lastHandleChange,
         handleHistory: user.handleHistory || [],
@@ -15038,10 +15062,11 @@ export class DatabaseSQLite {
    *   recovery: { encryptedPrivateKey, recoverySalt } — the recovery key's wrap
    *   waveKeys: [{ waveId, keyVersion, encryptedWaveKey, senderPublicKey, format }]
    *     — every wave key the person holds, rewrapped for the new keypair
+   *   gmKeys: [{ waveId, version, encryptedKey, nonce }], every GM key likewise
    *   keyRecords / contacts: { encryptedData, nonce, expectedVersion } re-encrypted
    * @returns {{ ok: true, seq } | { ok: false, code }}
    */
-  applyKeyStatement(userId, { statement, signing, identity = null, keys = null, recovery = null, waveKeys = null, keyRecords = null, contacts = null }) {
+  applyKeyStatement(userId, { statement, signing, identity = null, keys = null, recovery = null, waveKeys = null, gmKeys = null, keyRecords = null, contacts = null }) {
     const now = new Date().toISOString();
     const fail = (code) => { const e = new Error(code); e.code = code; throw e; };
     try {
@@ -15061,6 +15086,17 @@ export class DatabaseSQLite {
               if (k.drop) drop.run(k.waveId, userId, k.keyVersion);
               else upd.run(k.encryptedWaveKey, k.senderPublicKey, k.format || 1, k.senderPublicKey === keys.publicKey ? userId : null, k.waveId, userId, k.keyVersion);
             }
+          }
+          // v2.185.10: all of them or nothing. They were left out, and a GM who
+          // replaced their keys could never open their GM documents again.
+          const gmHeld = this.getAllGmKeyRowsForUser(userId).map(r => `${r.waveId}:${r.version}`).sort();
+          const gmSent = (gmKeys || []).map(k => `${k.waveId}:${k.version}`).sort();
+          if (gmHeld.length !== gmSent.length || gmHeld.some((h, i) => h !== gmSent[i])) fail('GM_KEYS_CHANGED');
+          const updGm = this.db.prepare('UPDATE table_gm_keys SET encrypted_key = ?, nonce = ?, wrapped_by = ?, wrapper_public_key = ? WHERE wave_id = ? AND user_id = ? AND key_version = ?');
+          const dropGm = this.db.prepare('DELETE FROM table_gm_keys WHERE wave_id = ? AND user_id = ? AND key_version = ?');
+          for (const k of gmKeys || []) {
+            if (k.drop) dropGm.run(k.waveId, userId, k.version);
+            else updGm.run(k.encryptedKey, k.nonce, userId, keys.publicKey, k.waveId, userId, k.version);
           }
           this.db.prepare(`
             UPDATE user_encryption_keys SET public_key = ?, encrypted_private_key = ?, key_derivation_salt = ?,
@@ -16940,7 +16976,7 @@ export class DatabaseSQLite {
   // Video Feed Recommendation Algorithm (v2.10.0)
   // Scores videos based on user preferences and engagement
   // Scoring: -100 own video, +50 liked creator, +30 contact, +100 unseen, -80 watched, +random(0-30)
-  getVideoFeedForUser(userId, limit = 10, cursor = null, seed = null) {
+  getVideoFeedForUser(userId, limit = 10, cursor = null, seed = null, { skipWave = () => false } = {}) {
     limit = Math.min(Math.max(1, limit), 50);
 
     // Get blocked users for this user
@@ -17054,7 +17090,7 @@ export class DatabaseSQLite {
     // Community evaluator's; participant rows do not count (see
     // channelPublicWaveVisible).
     const channelMemo = new Map();
-    const rows = this.db.prepare(query).all(...params).filter(row =>
+    const rows = this.db.prepare(query).all(...params).filter(row => !skipWave(row.wave_id) &&
       this.channelWaveVisible({
         id: row.wave_id, privacy: row.wave_privacy, channelId: row.wave_channel_id,
         crew_id: row.wave_crew_id, review_state: row.wave_review_state,

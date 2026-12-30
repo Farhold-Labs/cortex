@@ -473,6 +473,9 @@ function MainApp({ sharePingId }) {
     }
   }, [isPopoutWindow, popoutCallWaveId, waves, selectedWave]);
 
+  // The list on screen is of hidden waves: a refresh asks for those again, and
+  // never keeps them on the device (v2.185.10; it put the ordinary list back).
+  const ghostModeRef = useRef(false);
   const loadWaves = useCallback(async () => {
     // Clear any pending debounced call
     if (loadWavesTimerRef.current) {
@@ -493,7 +496,8 @@ function MainApp({ sharePingId }) {
     // The network request starts first; the cached list fills the screen while
     // it is in flight.
     let settled = false;
-    const request = fetchAPI(`/waves?archived=${showArchived}`).finally(() => { settled = true; });
+    const ghost = ghostModeRef.current;
+    const request = fetchAPI(ghost ? '/waves?hidden=true' : `/waves?archived=${showArchived}`).finally(() => { settled = true; });
     request.catch(() => {}); // handled below; this only stops an early rejection being reported as unhandled
 
     // Show the saved list immediately, however old (v2.106.0). This used to
@@ -501,7 +505,7 @@ function MainApp({ sharePingId }) {
     // congested network it often had not — so the list waited on the network
     // anyway. Only before this view's first network load, though: a refresh of
     // a live list must never flash back to an older copy.
-    if (networkListRef.current !== showArchived) {
+    if (!ghost && networkListRef.current !== showArchived) {
       try {
         const cached = await getCachedWaveList(showArchived, user?.id);
         if (cached && cached.waves.length > 0 && !settled) {
@@ -521,8 +525,10 @@ function MainApp({ sharePingId }) {
       if (wavesWithUnread.length > 0) {
         console.log('🔄 Waves with unread:', wavesWithUnread.map(w => `"${w.title}": ${w.unread_count}`).join(', '));
       }
+      if (ghost !== ghostModeRef.current) return; // entered or left meanwhile
       setWaves(data);
       setApiConnected(true);
+      if (ghost) return;
       networkListRef.current = showArchived;
 
       // Cache the fresh data for next time (v2.10.0)
@@ -533,6 +539,13 @@ function MainApp({ sharePingId }) {
       }
     } catch (err) {
       console.error('loadWaves failed:', err);
+      if (ghost && err.code === 'GHOST_LOCKED') {
+        ghostModeRef.current = false;
+        setGhostMode(false);
+        setWaves([]);
+        loadWavesTimerRef.current = setTimeout(loadWaves, 0);
+        return;
+      }
       setApiConnected(false);
     } finally {
       loadWavesInProgressRef.current = false;
@@ -868,18 +881,38 @@ function MainApp({ sharePingId }) {
   }, [fetchAPI]);
 
   const handleGhostVerified = useCallback(async () => {
+    ghostModeRef.current = true;
     setGhostMode(true);
     try {
       const data = await fetchAPI('/waves?hidden=true');
       setWaves(data);
     } catch (err) {
       showToastMsg(formatError(`Failed to load hidden ${T.waves}`), 'error');
+      ghostModeRef.current = false;
       setGhostMode(false);
     }
   }, [fetchAPI]);
 
+  // A hidden wave was opened, or stayed open, without the PIN (v2.185.10).
+  const ghostAskRef = useRef(null);
+  useEffect(() => {
+    const ask = (e) => {
+      ghostAskRef.current = e.detail?.done || null;
+      checkGhostStatus().then(() => setShowGhostProtocol(true));
+    };
+    window.addEventListener('cortex:ghost-locked', ask);
+    return () => window.removeEventListener('cortex:ghost-locked', ask);
+  }, [checkGhostStatus]);
+  const answerGhostAsk = (opened) => {
+    const done = ghostAskRef.current;
+    ghostAskRef.current = null;
+    done?.(opened);
+    return !!done;
+  };
+
   const handleExitGhostMode = useCallback(() => {
     setGhostMode(false);
+    ghostModeRef.current = false;
     loadWaves();
   }, [loadWaves]);
 
@@ -1828,7 +1861,11 @@ function MainApp({ sharePingId }) {
       // Fetch the wave if we don't have it
       let wave = waves.find(w => w.id === waveId);
       if (!wave) {
-        wave = await fetchAPI(`/waves/${waveId}`);
+        // A hidden one is opened all the same: WaveView asks for the PIN (v2.185.10).
+        wave = await fetchAPI(`/waves/${waveId}`).catch((err) => {
+          if (err.code === 'GHOST_LOCKED') return { id: waveId, title: '' };
+          throw err;
+        });
       }
       if (wave) {
         setFocusStack([]);
@@ -3014,8 +3051,8 @@ function MainApp({ sharePingId }) {
       {showGhostProtocol && (
         <GhostProtocolModal
           isOpen={showGhostProtocol}
-          onClose={() => setShowGhostProtocol(false)}
-          onVerified={handleGhostVerified}
+          onClose={() => { setShowGhostProtocol(false); answerGhostAsk(false); }}
+          onVerified={() => { if (!answerGhostAsk(true)) handleGhostVerified(); }}
           fetchAPI={fetchAPI}
           showToast={showToastMsg}
           isMobile={isMobile}

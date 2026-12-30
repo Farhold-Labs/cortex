@@ -564,6 +564,20 @@ sudo certbot --nginx -d yourdomain.com -d www.yourdomain.com -d cortex.yourdomai
 sudo certbot renew --dry-run
 ```
 
+### Passing on people's addresses
+
+The server tells people apart by address when it counts new connections, and records addresses in the activity log and the list of signed-in devices. Every `location` that goes to the API, **`/ws` included**, needs:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+The template had it everywhere but `/ws` until v2.185.10; add it if your site file is older. The server takes the address the nearest proxy saw. With more than one proxy in front (a CDN before nginx, say), set `TRUST_PROXY` in `server/.env` to how many there are, or everyone behind the outer one looks the same. One address may open 60 live connections a minute; for a large office or school behind one address, raise `WS_CONNECTIONS_PER_MINUTE`.
+
+### Restarts
+
+On `pm2 restart` the server stops taking requests, tells every app to reconnect, gives what is under way a second to finish and closes the database (v2.185.10). That fits in PM2's default `kill_timeout` of 1.6 seconds. Other supervisors should allow at least two.
+
 ### Compressed wave reads
 
 The template compresses the wave and message read responses (`/api/waves`, `/api/waves/<id>` and `/api/waves/<id>/messages|pings`) and nothing else under `/api`. nginx compresses only `text/html` by default, and a page of a wave is tens of KB of JSON, which matters on a phone. Responses carrying session tokens or keys are deliberately left out: compressing a secret next to text an attacker can influence lets the response size leak it (BREACH). If your site file predates v2.117.2, copy that `location ~ ^/api/waves…` block from `landing/nginx.conf` above your `location /api`, keeping your own `proxy_pass` port and headers.
