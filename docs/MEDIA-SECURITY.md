@@ -50,6 +50,8 @@ Upstream access tokens are stored with AES-256-GCM under a key derived from `JWT
 
 ## Proxy behavior
 
+Cortex connects only to public addresses (v2.185.9, `server/lib/outbound.js`), checked on the address actually connected to. A media server on Cortex's own machine or network has to be listed by the operator in `OUTBOUND_ALLOWED_PRIVATE` (`server/.env.example`). Adding a connection answers `502` with the same text whether the address was refused or didn't answer.
+
 Jellyfin `/stream` returns JSON pointing at the new `/api/jellyfin/video/:connectionId/:itemId` binary proxy. A watch-party player uses that proxy with `?party=<party-id>`. Plex direct video and thumbnails also use the proxy.
 
 For HLS, Cortex rewrites playlist variant, segment, initialization-segment, and encryption-key URI references to opaque Cortex resource IDs. It registers the upstream resources itself; callers cannot submit an arbitrary upstream path. References are restricted to the configured server's transcode path, and upstream credentials are attached as server-side headers. Redirects are rejected rather than forwarding credentials elsewhere. This handles the URI forms described in [RFC 8216](https://datatracker.ietf.org/doc/html/rfc8216).

@@ -21,9 +21,11 @@
 cd server
 npm install
 npm rebuild better-sqlite3 --ignore-scripts=false  # install scripts are off (.npmrc); this one is needed
-cp .env.example .env  # Edit with your settings
+cp .env.example .env  # Edit: set JWT_SECRET, and NODE_ENV=development to try it on your own computer
 npm start
 ```
+
+The server doesn't start with the example `JWT_SECRET`. With `NODE_ENV=production` it answers only its own address and the ones in `ALLOWED_ORIGINS`, so the development client on port 3000 needs `development`.
 
 Server runs at `http://localhost:3001`
 
@@ -39,7 +41,7 @@ Client runs at `http://localhost:3000`
 
 ### 3. Login
 
-Demo accounts (password: `Demo123!`, requires `SEED_DEMO_DATA=true`):
+Demo accounts (password: `Demo123!`, requires `SEED_DEMO_DATA=true` and `NODE_ENV=development` in `server/.env`):
 - `mal` - Malcolm Reynolds (Admin)
 - `zoe`, `wash`, `kaylee`, `jayne`
 
@@ -253,11 +255,11 @@ Create `server/.env` (see `.env.example` for full list):
 ```bash
 # Required
 PORT=3001
-JWT_SECRET=your-secret-key  # Generate: node -e "console.log(require('crypto').randomBytes(64).toString('hex'))"
+JWT_SECRET=your-secret-key  # Replace it (32 characters or more). Generate: node -e "console.log(require('crypto').randomBytes(64).toString('hex'))"
 
 # Database
 USE_SQLITE=true                    # SQLite (recommended)
-SEED_DEMO_DATA=true                # Create demo accounts
+SEED_DEMO_DATA=true                # Create demo accounts (only with NODE_ENV=development)
 
 # Security
 ALLOWED_ORIGINS=https://your-domain.com

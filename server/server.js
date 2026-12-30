@@ -10,6 +10,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { AccessToken, RoomServiceClient, WebhookReceiver, TrackSource } from 'livekit-server-sdk';
 import { VoiceRoster, voiceRoomName, classifyRoom, directCallRoomName } from './lib/voice-roster.js';
 import { evaluateStoragePolicy } from './lib/storage-policy.js';
+import { evaluateStartupPolicy, jwtSecretProblem, originAllowed, httpsRedirectHost, DEVELOPMENT_JWT_SECRET } from './lib/startup-policy.js';
+import outbound, { outboundFetch, neverAnswered, UNREACHABLE_TEXT } from './lib/outbound.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
 import fs from 'fs';
@@ -129,17 +131,20 @@ if (FIREBASE_SERVICE_ACCOUNT_PATH) {
   console.warn('⚠️  FIREBASE_SERVICE_ACCOUNT_PATH not set — FCM push disabled');
 }
 
-// JWT_SECRET is REQUIRED in production - fail fast if not configured
-const JWT_SECRET_ENV = process.env.JWT_SECRET;
-if (!JWT_SECRET_ENV) {
-  if (process.env.NODE_ENV === 'production') {
-    console.error('FATAL: JWT_SECRET environment variable is required in production');
-    console.error('Generate a secure secret with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
-    process.exit(1);
-  }
-  console.warn('⚠️  WARNING: JWT_SECRET not set, using insecure default for development only');
+// Secrets and switches (v2.185.9, NEON-020): refused here, before anything is
+// opened or signed. The rules are in lib/startup-policy.js, and what counts as
+// a development or test server is storage-policy.js's one answer.
+const STARTUP_POLICY = evaluateStartupPolicy(process.env);
+const DEVELOPMENT_SERVER = STARTUP_POLICY.development;
+for (const line of STARTUP_POLICY.warnings) console.warn(line);
+if (!STARTUP_POLICY.ok) {
+  for (const line of STARTUP_POLICY.refusals) console.error(line);
+  process.exit(1);
 }
-const JWT_SECRET = JWT_SECRET_ENV || 'cortex-dev-secret-DO-NOT-USE-IN-PROD';
+if (outbound.invalidEntries.length) {
+  console.error(`⚠️  OUTBOUND_ALLOWED_PRIVATE: ${outbound.invalidEntries.length} entry(ies) can't be read and allow nothing. Use addresses or ranges, such as 192.168.1.20 or 192.168.1.0/24:8096, not names.`);
+}
+const JWT_SECRET = process.env.JWT_SECRET || DEVELOPMENT_JWT_SECRET;
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '24h'; // Default 24 hours for security
 
 // Valid session duration options (user-selectable at login)
@@ -707,6 +712,24 @@ function requireRole(user, role, res) {
  * Server-side enforcement is the real control; the client hides the composer
  * purely as a courtesy.
  */
+/** Is this our copy of a wave that belongs to another server? */
+function isWaveCopy(wave) {
+  return wave?.federationState === 'participant';
+}
+
+/**
+ * What a wave is, who is in it and whether it exists are for its own server to
+ * say (v2.185.9 [SECURITY], NEON-013), so a route that changes one of them
+ * answers here for a copy, whoever asks: server staff here have no more say in
+ * it than anyone. Returns true when it has answered.
+ */
+function refuseOnCopy(wave, userId, what, res) {
+  if (!isWaveCopy(wave)) return false;
+  if (!canAccessWaveFromCache(wave.id, userId)) res.status(403).json({ error: 'No access to this wave' });
+  else res.status(409).json({ error: `This ${T_WAVE()} belongs to ${wave.originNode || 'another server'}. ${what}`, code: 'NOT_ORIGIN' });
+  return true;
+}
+
 /**
  * v2.88.0 — per-wave roles.
  *
@@ -734,6 +757,12 @@ function requireRole(user, role, res) {
 function getWaveRole(wave, userId) {
   if (!wave || !userId) return null;
   if (!canAccessWaveFromCache(wave.id, userId)) return null;
+  // v2.185.9 [SECURITY] (NEON-013): a copy of another server's wave has its
+  // owner and staff there. `createdBy` here is only whoever accepted first (or,
+  // for a broadcast, an admin picked to stand in the column), and counting them
+  // as its owner let them open it to others here, invite further servers into
+  // it, or delete it from under everyone else.
+  if (isWaveCopy(wave)) return null;
   if (wave.createdBy === userId) return 'owner';
 
   const appointed = waveRoles.getStoredRole(wave.id, userId);
@@ -843,7 +872,12 @@ function canOpenToServer(userId) {
  * Returns true when it has answered.
  */
 function refuseUnreadWave(waveId, userId, what, res) {
-  if (canAccessWaveFromCache(waveId, userId)) return false;
+  if (canAccessWaveFromCache(waveId, userId)) {
+    // v2.185.9: nor another server's conversation, kept to its people there. A
+    // broadcast is everyone's already.
+    const wave = db.getWave(waveId);
+    return wave?.federationAudience !== 'everyone' && refuseOnCopy(wave, userId, `It can't be handed on from here.`, res);
+  }
   res.status(403).json({ error: `You can only ${what} a ${T_WAVE()} you are in`, code: 'NOT_IN_WAVE' });
   return true;
 }
@@ -1398,14 +1432,12 @@ const SESSION_MAX_AGE_DAYS = parseInt(process.env.SESSION_MAX_AGE_DAYS || '30', 
 const INVITATION_EXPIRY_DAYS = parseInt(process.env.INVITATION_EXPIRY_DAYS || '7', 10);
 
 // Validate email encryption key in production
+// (its shape was checked with the others, above).
 if (!EMAIL_ENCRYPTION_KEY) {
-  if (process.env.NODE_ENV === 'production') {
+  if (!DEVELOPMENT_SERVER) {
     console.warn('⚠️  WARNING: EMAIL_ENCRYPTION_KEY not set. Email addresses will not be encrypted.');
     console.warn('   Generate a key with: openssl rand -hex 32');
   }
-} else if (EMAIL_ENCRYPTION_KEY.length !== 64) {
-  console.error('FATAL: EMAIL_ENCRYPTION_KEY must be 32 bytes (64 hex characters)');
-  process.exit(1);
 } else {
   console.log('🔐 Email encryption enabled');
 }
@@ -2283,6 +2315,7 @@ function parseRssFeed(xml, { limit = 5 } = {}) {
 // protecting against.
 const RSS_MAX_FEEDS = 20;
 const RSS_ITEMS_PER_FEED = 5;
+const RSS_MAX_BYTES = 10 * 1024 * 1024;
 
 // Fetch news from RSS feeds
 async function fetchNewsFromRSS() {
@@ -2297,7 +2330,8 @@ async function fetchNewsFromRSS() {
   // and with a 5s timeout each the wait grew with the list.
   const perFeed = await Promise.all(sources.slice(0, RSS_MAX_FEEDS).map(async (src) => {
     try {
-      const response = await fetch(src.url, {
+      const response = await outboundFetch(src.url, {
+        redirect: 'follow', maxBytes: RSS_MAX_BYTES,
         signal: AbortSignal.timeout(5000),
         headers: { 'User-Agent': 'Cortex/2.12.0' },
       });
@@ -2651,7 +2685,7 @@ class Database {
       this.waveNotificationSettings = this.loadFile(DATA_FILES.waveNotificationSettings, { settings: [] });
       console.log('📂 Loaded data from separated files');
     } else {
-      if (process.env.SEED_DEMO_DATA === 'true') {
+      if (process.env.SEED_DEMO_DATA === 'true' && DEVELOPMENT_SERVER) {
         this.seedDemoData();
       } else {
         this.initEmpty();
@@ -5559,13 +5593,19 @@ const crewMembership = {
 
 // ============ Express App ============
 const app = express();
+// Express shows an error's stack to whoever caused it unless this says
+// production, and it takes no NODE_ENV to mean development (v2.185.9).
+if (!DEVELOPMENT_SERVER) app.set('env', 'production');
 
 // HTTPS redirect middleware (v1.18.0)
 if (ENFORCE_HTTPS) {
   app.use((req, res, next) => {
     // Check x-forwarded-proto header (set by reverse proxies like nginx)
-    if (req.headers['x-forwarded-proto'] !== 'https' && process.env.NODE_ENV === 'production') {
-      return res.redirect(301, `https://${req.headers.host}${req.url}`);
+    if (req.headers['x-forwarded-proto'] !== 'https' && !DEVELOPMENT_SERVER) {
+      const host = httpsRedirectHost(req.headers.host, [
+        FEDERATION_NODE_NAME && `https://${FEDERATION_NODE_NAME}`, ...(ALLOWED_ORIGINS || []), process.env.CLIENT_URL, process.env.BASE_URL,
+      ]);
+      return host ? res.redirect(301, `https://${host}${req.url}`) : res.status(400).json({ error: 'Use https' });
     }
     next();
   });
@@ -5612,43 +5652,21 @@ app.use(helmet({
   },
 }));
 
-// Restrictive CORS (v1.18.0)
-app.use(cors({
-  origin: (origin, callback) => {
-    // In development with CORS_STRICT_MODE=false, allow all
-    if (!CORS_STRICT_MODE && process.env.NODE_ENV !== 'production') {
-      return callback(null, true);
-    }
-
-    // In production or strict mode, require ALLOWED_ORIGINS
-    if (!ALLOWED_ORIGINS || ALLOWED_ORIGINS.length === 0) {
-      if (process.env.NODE_ENV === 'production') {
-        // In production without ALLOWED_ORIGINS, only allow same-origin
-        if (!origin) return callback(null, true);
-        return callback(new Error('CORS not allowed - set ALLOWED_ORIGINS'));
-      }
-      // Development without strict mode - allow same-origin only
-      if (!origin) return callback(null, true);
-      return callback(null, true); // Allow in development
-    }
-
-    // Check against allowed origins
-    if (!origin || ALLOWED_ORIGINS.includes(origin)) {
-      callback(null, true);
-    } else {
-      callback(new Error('CORS not allowed'));
-    }
+// Restrictive CORS (v1.18.0). v2.185.9 [SECURITY]: without ALLOWED_ORIGINS,
+// only this site's own pages, unless NODE_ENV says development or test. It used
+// to take NODE_ENV=production to refuse anyone, so a server without that line
+// let every site in, credentials and all.
+app.use(cors((req, callback) => callback(null, {
+  origin: (origin, decide) => {
+    if (originAllowed(origin, { headers: req.headers, allowedOrigins: ALLOWED_ORIGINS, strict: CORS_STRICT_MODE, development: DEVELOPMENT_SERVER })) return decide(null, true);
+    decide(Object.assign(new Error(ALLOWED_ORIGINS ? 'CORS not allowed' : 'CORS not allowed - set ALLOWED_ORIGINS'), { status: 403 }));
   },
   credentials: true,
-}));
+})));
 
-// Warn about permissive CORS in production
-if (!ALLOWED_ORIGINS && process.env.NODE_ENV === 'production') {
-  console.error('========================================');
-  console.error('⚠️  SECURITY WARNING: ALLOWED_ORIGINS not set');
-  console.error('   Set ALLOWED_ORIGINS=https://your-domain.com');
-  console.error('   for proper CORS security in production');
-  console.error('========================================');
+if (!ALLOWED_ORIGINS && !DEVELOPMENT_SERVER) {
+  console.warn('⚠️  ALLOWED_ORIGINS is not set: only pages from this server\'s own address can use it.');
+  console.warn('   If it is reached at more than one, set ALLOWED_ORIGINS=https://your-domain.com');
 }
 
 app.use(express.json({ limit: '512kb' })); // Increased from 100kb to support federation message padding (v2.28.0)
@@ -6815,7 +6833,7 @@ async function verifyCrossPortStanding(user) {
     const timer = setTimeout(() => controller.abort(), 8000);
     let data;
     try {
-      const resp = await fetch(url, { method: 'POST', headers, body, signal: controller.signal });
+      const resp = await outboundFetch(url, { method: 'POST', headers, body, signal: controller.signal });
       data = resp.ok ? await resp.json() : null;
     } finally {
       clearTimeout(timer);
@@ -10557,7 +10575,12 @@ app.post('/api/push/subscribe', authenticateToken, (req, res) => {
 
   const { subscription } = req.body;
   if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
-    console.log('❌ Invalid push subscription object:', JSON.stringify(subscription, null, 2));
+    console.log('❌ Invalid push subscription object');
+    return res.status(400).json({ error: 'Invalid subscription object' });
+  }
+  // A browser's push service, or an app's token. Where an address leads is
+  // checked when it is used (lib/outbound.js).
+  if (typeof subscription.endpoint !== 'string' || !/^(https:\/\/|fcm:)/.test(subscription.endpoint)) {
     return res.status(400).json({ error: 'Invalid subscription object' });
   }
 
@@ -10611,7 +10634,7 @@ app.post('/api/push/test', authenticateToken, async (req, res) => {
       await webpush.sendNotification({
         endpoint: sub.endpoint,
         keys: sub.keys
-      }, payload);
+      }, payload, { agent: outbound.httpsAgent });
       sent++;
     } catch (error) {
       console.error('Push notification failed:', error.statusCode);
@@ -11811,7 +11834,7 @@ function readMediaToken(stored) {
 /// Helper: Make authenticated request to Jellyfin server
 async function jellyfinRequest(serverUrl, path, accessToken, options = {}) {
   const url = new URL(path, serverUrl);
-  const response = await fetch(url.toString(), {
+  const response = await outboundFetch(url.toString(), {
     ...options,
     redirect: 'error',
     signal: AbortSignal.timeout(30000),
@@ -11937,7 +11960,8 @@ app.post('/api/jellyfin/connections', authenticateToken, jellyfinLimiter, async 
 
     if (apiKey) {
       // Direct API key - validate it works
-      const testResponse = await fetch(`${normalizedUrl}/System/Info`, {
+      const testResponse = await outboundFetch(`${normalizedUrl}/System/Info`, {
+        signal: AbortSignal.timeout(15000),
         headers: {
           'X-Emby-Token': apiKey,
         },
@@ -11952,7 +11976,8 @@ app.post('/api/jellyfin/connections', authenticateToken, jellyfinLimiter, async 
       accessToken = apiKey;
 
       // Get user list to find a user ID for library access
-      const usersResponse = await fetch(`${normalizedUrl}/Users`, {
+      const usersResponse = await outboundFetch(`${normalizedUrl}/Users`, {
+        signal: AbortSignal.timeout(15000),
         headers: {
           'X-Emby-Token': apiKey,
         },
@@ -11971,7 +11996,8 @@ app.post('/api/jellyfin/connections', authenticateToken, jellyfinLimiter, async 
       }
     } else {
       // Username/password authentication
-      const authResponse = await fetch(`${normalizedUrl}/Users/AuthenticateByName`, {
+      const authResponse = await outboundFetch(`${normalizedUrl}/Users/AuthenticateByName`, {
+        signal: AbortSignal.timeout(15000),
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -11981,8 +12007,8 @@ app.post('/api/jellyfin/connections', authenticateToken, jellyfinLimiter, async 
       });
 
       if (!authResponse.ok) {
-        const error = await authResponse.text();
-        console.error('Jellyfin auth failed:', error);
+        await authResponse.body?.cancel(); // not logged: it is whatever that address says
+        console.error('Jellyfin auth failed:', authResponse.status);
         return res.status(401).json({ error: 'Authentication failed. Check your credentials.' });
       }
 
@@ -12026,6 +12052,7 @@ app.post('/api/jellyfin/connections', authenticateToken, jellyfinLimiter, async 
       }
     });
   } catch (err) {
+    if (neverAnswered(err)) return res.status(502).json({ error: UNREACHABLE_TEXT });
     console.error('Jellyfin connection error:', err);
     res.status(500).json({ error: 'Failed to connect to Jellyfin server' });
   }
@@ -12584,7 +12611,7 @@ function getPlexHeaders(accessToken = null, clientId = PLEX_CLIENT_IDENTIFIER) {
 // Helper: Make authenticated request to Plex server
 async function plexRequest(serverUrl, path, accessToken, options = {}) {
   const url = new URL(path, serverUrl);
-  const response = await fetch(url.toString(), {
+  const response = await outboundFetch(url.toString(), {
     ...options,
     redirect: 'error',
     signal: options.signal || AbortSignal.timeout(30000),
@@ -12841,11 +12868,8 @@ app.post('/api/plex/connections', authenticateToken, plexLimiter, async (req, re
       },
     });
   } catch (err) {
-    // A fetch that never got an answer: the address is wrong or, often, a LAN
-    // address this server can't reach. Say so instead of a bare failure.
-    if (err?.name === 'TimeoutError' || err?.name === 'AbortError' || err?.message === 'fetch failed') {
-      return res.status(502).json({ error: 'Cortex could not reach that Plex address. Use an address reachable from the internet (Plex remote access), not a home-network one.' });
-    }
+    // No answer: the address is wrong or, often, one on a home network.
+    if (neverAnswered(err)) return res.status(502).json({ error: UNREACHABLE_TEXT });
     console.error('Plex connection error:', err);
     res.status(500).json({ error: 'Failed to connect to Plex server' });
   }
@@ -13151,7 +13175,7 @@ app.get('/api/plex/stream/:connectionId/:ratingKey', authenticateToken, plexLimi
         `&X-Plex-Platform=Chrome` +
         `&X-Plex-Client-Identifier=${clientId}`;
 
-      const decisionResponse = await fetch(decisionUrl, {
+      const decisionResponse = await outboundFetch(decisionUrl, {
         headers: getPlexHeaders(accessToken, clientId),
         redirect: 'error',
         signal: AbortSignal.timeout(30000),
@@ -13802,7 +13826,8 @@ app.post('/api/admin/crawl/test', authenticateToken, crawlTestLimiter, async (re
       return res.status(400).json({ error: 'feedUrl must be an http(s) URL' });
     }
     try {
-      const r = await fetch(feedUrl, {
+      const r = await outboundFetch(feedUrl, {
+        redirect: 'follow', maxBytes: RSS_MAX_BYTES,
         signal: AbortSignal.timeout(8000),
         headers: { 'User-Agent': 'Cortex/2.12.0' },
       });
@@ -13826,7 +13851,8 @@ app.post('/api/admin/crawl/test', authenticateToken, crawlTestLimiter, async (re
     } catch (err) {
       return res.json({
         ok: false,
-        detail: err.name === 'TimeoutError' ? 'Timed out after 8s' : `Could not fetch: ${err.message}`,
+        detail: err.name === 'TimeoutError' ? 'Timed out after 8s'
+          : err.code === 'OUTBOUND_BLOCKED' ? UNREACHABLE_TEXT : `Could not fetch: ${err.message}`,
       });
     }
   }
@@ -16526,6 +16552,8 @@ app.post('/api/post/:token', express.json({ limit: '50kb' }), botLimiter, (req, 
 
     const wave = db.getWave(tokenRow.wave_id);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
+    // v2.185.9: only its owner could make one, and a copy's owner isn't here.
+    if (isWaveCopy(wave)) return res.status(403).json({ error: 'Invalid token' });
 
     // Confirm creator still has access (they may have left the wave)
     const creator = db.findUserById(tokenRow.created_by);
@@ -16652,6 +16680,19 @@ function buildWebhookPayload(platform, message, wave) {
 }
 
 /**
+ * Why a webhook can't have this address, or null. Plain http only to a local
+ * address the operator allows (v2.185.9 [SECURITY], NEON-018): it used to pass
+ * for any name with "localhost" somewhere in it. Where an https one leads is
+ * checked when it is connected to (lib/outbound.js).
+ */
+function webhookUrlRefusal(url) {
+  let parsed;
+  try { parsed = new URL(url); } catch { return 'Invalid URL format'; }
+  if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && outbound.isAllowedLocal(url))) return null;
+  return 'Webhook URL must use HTTPS';
+}
+
+/**
  * Send webhook request with timeout
  */
 async function sendWebhookRequest(webhook, payload) {
@@ -16659,7 +16700,8 @@ async function sendWebhookRequest(webhook, payload) {
   const timeout = setTimeout(() => controller.abort(), 10000); // 10s timeout
 
   try {
-    const response = await fetch(webhook.url, {
+    if (webhookUrlRefusal(webhook.url)) throw new Error('Webhook URL must use HTTPS');
+    const response = await outboundFetch(webhook.url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -16667,6 +16709,8 @@ async function sendWebhookRequest(webhook, payload) {
     });
 
     clearTimeout(timeout);
+    // Only the status is of use; unread, the answer would hold its connection open.
+    response.body?.cancel().catch(() => {});
 
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}: ${response.statusText}`);
@@ -16688,6 +16732,7 @@ async function sendWebhookRequest(webhook, payload) {
  */
 async function triggerWaveWebhooks(waveId, message, wave) {
   try {
+    if (db.isKeptCopy(waveId)) return; // another server's conversation (v2.185.9)
     const webhooks = db.getEnabledWaveWebhooks(waveId);
     if (!webhooks || webhooks.length === 0) return;
 
@@ -16774,15 +16819,8 @@ app.post('/api/waves/:waveId/webhooks', authenticateToken, (req, res) => {
       return res.status(400).json({ error: 'Name and URL are required' });
     }
 
-    // Validate URL (must be HTTPS, except localhost for testing)
-    try {
-      const parsedUrl = new URL(url);
-      if (parsedUrl.protocol !== 'https:' && !parsedUrl.hostname.includes('localhost')) {
-        return res.status(400).json({ error: 'Webhook URL must use HTTPS' });
-      }
-    } catch {
-      return res.status(400).json({ error: 'Invalid URL format' });
-    }
+    const badUrl = webhookUrlRefusal(url);
+    if (badUrl) return res.status(400).json({ error: badUrl });
 
     // Limit webhooks per wave
     const existing = db.getWaveWebhooks(waveId);
@@ -16956,6 +16994,7 @@ app.post('/api/webhooks/discord/:id/:token', express.json({ limit: '50kb' }), bo
 
     const wave = db.getWave(hook.wave_id);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
+    if (isWaveCopy(wave)) return res.status(401).json({ message: '401: Unauthorized', code: 0 }); // as a posting token (v2.185.9)
 
     // Build content from Discord payload: content + embeds
     const parts = [];
@@ -17522,7 +17561,7 @@ app.post('/api/cross-port/step-up/complete', authenticateToken, async (req, res)
     const exchangeUrl = `${new URL(node.baseUrl).origin}/api/federation/cross-port/exchange`;
     const body = JSON.stringify({ code: sanitizeInput(code), guestNode: FEDERATION_NODE_NAME, requestId: request.id, nonce: request.nonce });
     const headers = createHttpSignatureFromString('POST', exchangeUrl, body, signingKeyFor(node, identity), FEDERATION_NODE_NAME);
-    const exchangeRes = await fetch(exchangeUrl, { method: 'POST', headers, body });
+    const exchangeRes = await outboundFetch(exchangeUrl, { method: 'POST', headers, body, signal: AbortSignal.timeout(15000) });
     const data = await exchangeRes.json().catch(() => ({}));
     if (!exchangeRes.ok) return res.status(400).json({ error: data.error || 'Your home server did not confirm it' });
 
@@ -17596,7 +17635,7 @@ app.post('/api/cross-port/session', async (req, res) => {
     });
     const headers = createHttpSignatureFromString('POST', exchangeUrl, body, signingKeyFor(node, identity), FEDERATION_NODE_NAME);
 
-    const exchangeRes = await fetch(exchangeUrl, { method: 'POST', headers, body });
+    const exchangeRes = await outboundFetch(exchangeUrl, { method: 'POST', headers, body, signal: AbortSignal.timeout(15000) });
     const exchangeData = await exchangeRes.json();
 
     if (!exchangeRes.ok) {
@@ -18468,7 +18507,8 @@ app.get('/api/admin/portal/waves', authenticateToken, (req, res) => {
       WHERE (encrypted = 0 OR encrypted IS NULL)
         AND (is_profile_wave IS NULL OR is_profile_wave = 0)
       ORDER BY title ASC
-    `).all().filter(w => canAccessWaveFromCache(w.id, admin.id));
+    `).all().filter(w => canAccessWaveFromCache(w.id, admin.id))
+      .filter(w => { const full = db.getWave(w.id); return !isWaveCopy(full) || full.federationAudience === 'everyone'; });
     res.json({ waves });
   } catch (err) {
     console.error('Admin portal waves list error:', err);
@@ -20358,6 +20398,9 @@ function createHttpSignature(method, url, body, privateKey, nodeName) {
 }
 
 // Create HTTP signature from an already-stringified body
+// Another server's identity page: two keys and a few names.
+const IDENTITY_MAX_BYTES = 256 * 1024;
+
 function createHttpSignatureFromString(method, url, bodyString, privateKey, nodeName) {
   const parsedUrl = new URL(url);
   const date = new Date().toUTCString();
@@ -20659,7 +20702,7 @@ async function sendSignedFederationRequest(targetNode, method, path, body = null
   const timeout = setTimeout(() => controller.abort(), 15000);
 
   try {
-    const response = await fetch(url, {
+    const response = await outboundFetch(url, {
       method,
       headers,
       body: bodyString || undefined,
@@ -21616,7 +21659,7 @@ app.post('/api/federation/key-rotation', federationInboxLimiter, authenticateFed
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
       try {
-        const r = await fetch(`${node.baseUrl.replace(/\/$/, '')}/api/federation/identity`, { signal: controller.signal, headers: { Accept: 'application/json' } });
+        const r = await outboundFetch(`${node.baseUrl.replace(/\/$/, '')}/api/federation/identity`, { signal: controller.signal, maxBytes: IDENTITY_MAX_BYTES, headers: { Accept: 'application/json' } });
         listed = r.ok ? await r.json() : null;
       } finally { clearTimeout(timer); }
     } catch { listed = null; }
@@ -21646,7 +21689,7 @@ app.post('/api/federation/key-rotation/withdraw', federationInboxLimiter,
     // must say so as well, or this is someone holding the old key.
     let listed = null;
     try {
-      const r = await fetch(`${node.baseUrl.replace(/\/$/, '')}/api/federation/identity`, { headers: { Accept: 'application/json' } });
+      const r = await outboundFetch(`${node.baseUrl.replace(/\/$/, '')}/api/federation/identity`, { signal: AbortSignal.timeout(10000), maxBytes: IDENTITY_MAX_BYTES, headers: { Accept: 'application/json' } });
       listed = r.ok ? await r.json() : null;
     } catch { listed = null; }
     if (!listed || listed.keyId !== federationKeyId(node.previousPublicKey) || listed.nextKeyId === keyId) {
@@ -21838,8 +21881,8 @@ app.post('/api/admin/federation/nodes/:id/handshake', authenticateToken, async (
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000); // 10 second timeout
 
-    const response = await fetch(identityUrl, {
-      signal: controller.signal,
+    const response = await outboundFetch(identityUrl, {
+      signal: controller.signal, maxBytes: IDENTITY_MAX_BYTES,
       headers: {
         'Accept': 'application/json',
         'User-Agent': `Cortex/${ourIdentity.nodeName}`
@@ -21957,8 +22000,8 @@ app.post('/api/admin/federation/request', authenticateToken, async (req, res) =>
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
 
-    const identityResponse = await fetch(identityUrl, {
-      signal: controller.signal,
+    const identityResponse = await outboundFetch(identityUrl, {
+      signal: controller.signal, maxBytes: IDENTITY_MAX_BYTES,
       headers: {
         'Accept': 'application/json',
         'User-Agent': `Cortex/${ourIdentity.nodeName}`
@@ -22062,7 +22105,7 @@ app.post('/api/admin/federation/request', authenticateToken, async (req, res) =>
     const controller2 = new AbortController();
     const timeout2 = setTimeout(() => controller2.abort(), 15000);
 
-    const requestResponse = await fetch(requestUrl, {
+    const requestResponse = await outboundFetch(requestUrl, {
       method: 'POST',
       signal: controller2.signal,
       headers: {
@@ -22511,8 +22554,8 @@ app.post('/api/admin/federation/requests/:id/accept', authenticateToken, async (
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
 
-    const identityResponse = await fetch(identityUrl, {
-      signal: controller.signal,
+    const identityResponse = await outboundFetch(identityUrl, {
+      signal: controller.signal, maxBytes: IDENTITY_MAX_BYTES,
       headers: {
         'Accept': 'application/json',
         'User-Agent': `Cortex/${ourIdentity.nodeName}`
@@ -23039,6 +23082,8 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           break;
         }
         if (localWave && localWave.federationAudience !== broadcastAudience) {
+          // Kept to its people from now on, it also comes off the portal here
+          // (v2.185.9, unpublishKeptCopies); bots and webhooks stop with it.
           db.setWaveFederationAudience(localWave.id, broadcastAudience);
           localWave = db.getWave(localWave.id);
         }
@@ -27130,6 +27175,7 @@ app.put('/api/waves/:id', authenticateToken, guardAsyncRoute('wave settings', as
   const waveId = sanitizeInput(req.params.id);
   let wave = db.getWave(waveId);
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
+  if (refuseOnCopy(wave, req.user.userId, 'Its settings are changed there.', res)) return;
   // v2.88.0 — wave admins (appointed, or inherited from the owning crew) may
   // change settings too, so delegating a wave no longer means handing out
   // instance-wide moderator. Deleting the wave stays owner-only, on its own route.
@@ -27555,6 +27601,7 @@ app.post('/api/waves/:id/invite-federated', authenticateToken, guardAsyncRoute('
   const waveId = sanitizeInput(req.params.id);
   const wave = db.getWave(waveId);
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
+  if (refuseOnCopy(wave, req.user.userId, 'People are invited to it by its owner there.', res)) return;
   if (!isWaveOwner(wave, req.user.userId)) {
     return res.status(403).json({ error: 'Only wave creator can invite federated participants' });
   }
@@ -27600,7 +27647,6 @@ app.post('/api/waves/:id/invite-federated', authenticateToken, guardAsyncRoute('
     // v2.153.0: only into servers that can take part.
     const notReady = await encryptedServersRefusal(federatedParticipants.map(fp => fp.nodeName));
     if (notReady) return res.status(409).json(notReady);
-    // A copy of someone else's wave can't send invitations; neither could it before.
   }
   if (!isGroupWave(wave) && wave.privacy !== 'crossServer' && wave.privacy !== 'cross-server') {
     db.updateWavePrivacy(waveId, 'crossServer', null);
@@ -27790,6 +27836,8 @@ app.delete('/api/waves/:id', authenticateToken, (req, res) => {
   const wave = db.getWave(waveId);
 
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
+  // The copy is shared by everyone here who is in it. Leaving is each one's own.
+  if (refuseOnCopy(wave, req.user.userId, 'It can only be deleted there. You can leave it instead.', res)) return;
   if (!isWaveOwner(wave, req.user.userId)) {
     return res.status(403).json({ error: 'Only wave creator can delete' });
   }
@@ -28335,61 +28383,42 @@ app.delete('/api/themes/:id/install', authenticateToken, (req, res) => {
   }
 });
 
-// Decrypt wave - Convert encrypted wave to unencrypted
-app.post('/api/waves/:id/decrypt', authenticateToken, async (req, res) => {
+// Take a wave's encryption off, for good. The owner's device opened the pings
+// and sends their text.
+//
+// v2.185.9 [SECURITY] (review round 1): this asked only whether the person was
+// in the wave, wrote whatever text it was sent into whatever ping it was told,
+// in any wave on the server, and threw the keys away without looking at what
+// they still sealed. Now it is the owner's, on the wave's own server; only
+// this wave's sealed pings change, cleaned like any plain one; and it is all
+// of them or nothing.
+app.post('/api/waves/:id/decrypt', authenticateToken, (req, res) => {
   const waveId = sanitizeInput(req.params.id);
-  const { pings } = req.body;
-
-  if (!Array.isArray(pings)) {
-    return res.status(400).json({ error: 'pings array required' });
-  }
+  const { pings } = req.body || {};
+  if (!Array.isArray(pings)) return res.status(400).json({ error: 'pings array required' });
 
   const wave = db.getWave(waveId);
-  if (!wave) {
-    return res.status(404).json({ error: 'Wave not found' });
+  if (!wave) return res.status(404).json({ error: 'Wave not found' });
+  if (refuseOnCopy(wave, req.user.userId, 'Only its own server can change its encryption.', res)) return;
+  if (!isWaveOwner(wave, req.user.userId)) {
+    return res.status(403).json({ error: `Only the owner of the ${T_WAVE()} can remove its encryption` });
   }
-
-  // Verify user is a participant
-  const participants = db.getWaveParticipants(waveId);
-  const isParticipant = participants.some(p => p.id === req.user.userId);
-  if (!isParticipant) {
-    return res.status(403).json({ error: 'Must be a participant to decrypt wave' });
-  }
-
-  if (!wave.encrypted) {
-    return res.status(400).json({ error: 'Wave is not encrypted' });
+  if (!wave.encrypted) return res.status(400).json({ error: 'Wave is not encrypted' });
+  // Their servers hold it encrypted, and would go on refusing plain text.
+  if (db.getWaveFederationNodes(waveId).length) {
+    return res.status(409).json({ error: `People on other servers are in this ${T_WAVE()}, so its encryption stays on`, code: 'DECRYPT_SHARED' });
   }
 
   try {
-    console.log(`🔓 Decrypting wave ${waveId} with ${pings.length} pings...`);
-
-    // Update wave to be unencrypted
-    db.db.prepare('UPDATE waves SET encrypted = 0 WHERE id = ?').run(waveId);
-
-    // Update all ping contents (table is called 'pings' in production)
-    const updateStmt = db.db.prepare('UPDATE pings SET content = ? WHERE id = ?');
-    for (const ping of pings) {
-      if (ping.id && ping.content !== undefined) {
-        updateStmt.run(ping.content, ping.id);
-      }
+    const { missing, sheets } = db.decryptWave(waveId, pings);
+    if (sheets) {
+      return res.status(409).json({ error: 'The game sheets and documents in it are sealed with its key and would be lost, so its encryption stays on', code: 'DECRYPT_INCOMPLETE' });
     }
-
-    // Delete wave encryption keys (no longer needed)
-    db.db.prepare('DELETE FROM wave_encryption_keys WHERE wave_id = ?').run(waveId);
-
-    console.log(`✅ Wave ${waveId} decrypted successfully`);
-
-    // Broadcast wave update to all participants
-    broadcastToWave(waveId, {
-      type: 'wave_updated',
-      data: { ...wave, encrypted: false }
-    });
-
-    // Log activity
-    if (db.logActivity) {
-      db.logActivity(req.user.userId, 'decrypt_wave', 'wave', waveId, getRequestMeta(req));
+    if (missing) {
+      return res.status(409).json({ error: `Nothing was changed: ${missing} of its messages could not be opened, and would be lost. Someone you blocked or muted may have written them.`, code: 'DECRYPT_INCOMPLETE', missing });
     }
-
+    broadcastToWave(waveId, { type: 'wave_updated', data: { ...wave, encrypted: false } });
+    if (db.logActivity) db.logActivity(req.user.userId, 'decrypt_wave', 'wave', waveId, getRequestMeta(req));
     res.json({ success: true, message: 'Wave decrypted successfully' });
   } catch (error) {
     console.error('Error decrypting wave:', error);
@@ -28411,6 +28440,7 @@ app.post('/api/waves/:id/decrypt', authenticateToken, async (req, res) => {
 // this wave" means.
 
 function waveStaffSummary(wave) {
+  if (isWaveCopy(wave)) return []; // its staff are its own server's (v2.185.9)
   const stored = waveRoles.getWaveRoles(wave.id);
   const describe = (userId, role, source) => {
     const u = db.findUserById(userId);
@@ -28455,7 +28485,7 @@ app.get('/api/waves/:id/roles', authenticateToken, (req, res) => {
   res.json({
     staff: waveStaffSummary(wave),
     yourRole: getWaveRole(wave, req.user.userId),
-    canManage: canManageWave(wave, req.user.userId),
+    canManage: !isWaveCopy(wave) && canManageWave(wave, req.user.userId),
   });
 });
 
@@ -28469,6 +28499,7 @@ app.put('/api/waves/:id/roles/:userId', authenticateToken, (req, res) => {
   if (!waveRoles.WAVE_ROLE_VALUES.includes(role)) {
     return res.status(400).json({ error: `role must be one of: ${waveRoles.WAVE_ROLE_VALUES.join(', ')}` });
   }
+  if (refuseOnCopy(wave, req.user.userId, 'Its staff are chosen there.', res)) return;
   if (!canManageWave(wave, req.user.userId)) {
     return res.status(403).json({ error: 'Only the wave owner or a wave admin can assign roles' });
   }
@@ -28515,6 +28546,7 @@ app.delete('/api/waves/:id/roles/:userId', authenticateToken, (req, res) => {
 
   const wave = db.getWave(waveId);
   if (!wave) return res.status(404).json({ error: 'Wave not found' });
+  if (refuseOnCopy(wave, req.user.userId, 'Its staff are chosen there.', res)) return;
   if (!canManageWave(wave, req.user.userId)) {
     return res.status(403).json({ error: 'Only the wave owner or a wave admin can remove roles' });
   }
@@ -28585,6 +28617,12 @@ function T_WAVES() {
 
 function waveJoinRefusal(wave, inviterId, inviteeId) {
   const NOPE = { status: 403, error: 'Cannot add this person', code: 'CANNOT_ADD' };
+  // v2.185.9 [SECURITY] (NEON-013): people join another server's wave by its
+  // owner's invitation, wherever they are. Added here, they read its history
+  // and were given its key without anyone there having a say.
+  if (isWaveCopy(wave)) {
+    return { status: 409, error: `This ${T_WAVE()} belongs to ${wave.originNode || 'another server'}. Ask its owner there to invite them by their full address, @name@server.`, code: 'NOT_ORIGIN' };
+  }
   const invitee = db.findUserById(inviteeId);
   if (!invitee) return NOPE;
   if (inviteeId === inviterId) return { status: 400, error: 'You are already in this wave', code: 'SELF' };
@@ -28716,7 +28754,7 @@ async function readAllyIdentity(node) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
     try {
-      const r = await fetch(`${node.baseUrl.replace(/\/$/, '')}/api/federation/identity`, { signal: controller.signal, headers: { Accept: 'application/json' } });
+      const r = await outboundFetch(`${node.baseUrl.replace(/\/$/, '')}/api/federation/identity`, { signal: controller.signal, maxBytes: IDENTITY_MAX_BYTES, headers: { Accept: 'application/json' } });
       return r.ok ? await r.json() : null;
     } finally { clearTimeout(timer); }
   } catch { return null; }
@@ -29348,6 +29386,7 @@ app.post('/api/waves/:id/participants', authenticateToken, inviteLimiter, async 
   if (!wave) {
     return res.status(404).json({ error: 'Wave not found' });
   }
+  if (refuseOnCopy(wave, req.user.userId, 'Ask its owner there to invite them by their full address, @name@server.', res)) return;
 
   // v2.134.0: who sees a narrowed Community wave is the Community's owners'
   // and admins' choice, and only theirs.
@@ -30499,6 +30538,12 @@ app.post('/api/waves/:id/encrypt', authenticateToken, guardAsyncRoute('POST /api
       return res.status(404).json({ error: 'Wave not found' });
     }
 
+    // A copy is someone else's wave. Before the owner check, since nobody here
+    // is its owner (v2.185.9).
+    if (isWaveCopy(wave) && canAccessWaveFromCache(waveId, req.user.userId)) {
+      return res.status(409).json({ error: `This ${T_WAVE()} belongs to ${wave.originNode}; only its own server can encrypt it`, code: 'ENCRYPT_ON_ORIGIN' });
+    }
+
     // Only wave creator can enable encryption
     if (!isWaveOwner(wave, req.user.userId)) {
       return res.status(403).json({ error: 'Only wave creator can enable encryption' });
@@ -30511,11 +30556,8 @@ app.post('/api/waves/:id/encrypt', authenticateToken, guardAsyncRoute('POST /api
 
     // v2.155.0: a wave with people on other servers may be encrypted by its
     // own server, if every server in it can take the change (protocol 4).
-    // A copy is someone else's wave; a broadcast is everyone's on every
-    // allied server, and can't be encrypted for them.
-    if (wave.federationState === 'participant') {
-      return res.status(409).json({ error: `This ${T_WAVE()} belongs to ${wave.originNode}; only its own server can encrypt it`, code: 'ENCRYPT_ON_ORIGIN' });
-    }
+    // A broadcast is everyone's on every allied server, and can't be encrypted
+    // for them.
     if (wave.federationAudience === 'everyone' && isFederatedWave(wave)) {
       return res.status(400).json({ error: `A ${T_WAVE()} broadcast to allied servers cannot be end-to-end encrypted`, code: 'ENCRYPTED' });
     }
@@ -36561,6 +36603,7 @@ async function sendPushNotification(userId, payload) {
         }, payloadString, {
           urgency: 'high',
           TTL: 86400, // 24 hours
+          agent: outbound.httpsAgent, // the address is the browser's word (v2.185.9)
         });
       } catch (error) {
         // Clean up invalid subscriptions (expired, VAPID mismatch, or endpoint issues)
@@ -36746,7 +36789,6 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
 }
 
 // ============ Start Server ============
-const demoEnabled = process.env.SEED_DEMO_DATA === 'true';
 // Bind host. Defaults to all interfaces (0.0.0.0) so a reverse proxy on another
 // host can reach it (dev/QA). Set HOST=127.0.0.1 where nginx runs on the same
 // box (e.g. the prod VPS, via its pm2 ecosystem env) to keep the port private.
@@ -36769,7 +36811,7 @@ server.listen(PORT, BIND_HOST, () => {
 ║  📝 Profiles: Change password, display name, avatar        ║
 ║  📦 Archives: Personal wave archiving                      ║
 ╠════════════════════════════════════════════════════════════╣
-║  PORT=${PORT} | JWT=${JWT_SECRET === 'cortex-default-secret-CHANGE-ME' ? '⚠️ DEFAULT' : '✅ Custom'} | CORS=${ALLOWED_ORIGINS ? '✅' : '⚠️ All'}
+║  PORT=${PORT} | JWT=${jwtSecretProblem(process.env.JWT_SECRET) ? '⚠️ INSECURE (development)' : '✅ Custom'} | CORS=${DEVELOPMENT_SERVER && (!CORS_STRICT_MODE || !ALLOWED_ORIGINS) ? '⚠️ All (development)' : ALLOWED_ORIGINS ? '✅' : '✅ Own site only'}
 ║  FEDERATION=${process.env.FEDERATION_ENABLED === 'true' ? '✅' : '❌'} | SESSIONS=${SESSION_TRACKING_ENABLED ? '✅' : '❌'} | STORAGE=${INSECURE_JSON_STORAGE ? '⚠️ JSON (insecure)' : 'SQLite'}
 ║  Server: http://localhost:${PORT}
 ╚════════════════════════════════════════════════════════════╝

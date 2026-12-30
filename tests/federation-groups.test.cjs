@@ -123,6 +123,10 @@ async function run({ anyServerRemoves = false, copyCreatorRemoves = false } = {}
       const find = "  if (wave.federationState === 'participant') {\n    if (userId !== req.user.userId) {";
       assert.ok(src.includes(find), 'counterfactual: could not find the copy rule');
       src = src.replace(find, "  if (false) {\n    if (userId !== req.user.userId) {");
+      // Since v2.185.9 a second rule stands behind it: nobody here has a role in a copy.
+      const role = '  if (isWaveCopy(wave)) return null;\n';
+      assert.ok(src.includes(role), 'counterfactual: could not find the role rule');
+      src = src.replace(role, '');
     }
     fs.writeFileSync(f, src + "\nserver.on('listening', () => console.log('FEDGROUPS_PORT=' + server.address().port));\n");
 

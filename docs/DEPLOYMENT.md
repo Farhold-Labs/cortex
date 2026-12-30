@@ -262,7 +262,7 @@ Save this key — you need it every time the server starts. Add it to your `.env
 
 - **Set the key before first run.** Starting without a key creates an unencrypted database. Encrypting an existing database requires a migration (export → re-import).
 - **Losing the key means losing the database.** Back it up separately from the data.
-- **REQUIRE_DB_ENCRYPTION=true** in production will cause the server to exit if the key is missing, preventing accidental unencrypted startup.
+- **REQUIRE_DB_ENCRYPTION=true** makes the server exit if the key is missing, preventing accidental unencrypted startup (since v2.185.9 whatever `NODE_ENV` says).
 
 ---
 
@@ -280,7 +280,7 @@ Edit `.env` with your settings:
 # Core
 PORT=3001
 NODE_ENV=production
-JWT_SECRET=$(openssl rand -hex 64)
+JWT_SECRET=<paste the output of: openssl rand -hex 64>
 USE_SQLITE=true
 
 # Domain
@@ -452,6 +452,31 @@ Verify the server starts without errors. Look for:
 🔒 Privacy: crew membership encryption enabled
 🔒 Session storage: SQLite, session tracking on, session table readable; production (NODE_ENV is not development or test) rules
 ```
+
+### Secrets, origins and private addresses (v2.185.9)
+
+A server is a development or test one only when `NODE_ENV` is exactly
+`development` or `test`. Everywhere else, including where the line is missing:
+
+- **`JWT_SECRET`** must be set, not be an example from Cortex's own files, and be
+  at least 32 characters, or the server doesn't start. Replacing it signs
+  everyone out, and Jellyfin and Plex connections have to be made again.
+- **The encryption keys** (`EMAIL_ENCRYPTION_KEY`, `WAVE_PARTICIPATION_KEY`,
+  `PUSH_SUBSCRIPTION_KEY`, `CREW_MEMBERSHIP_KEY`, `CRAWL_SECRET_KEY`), where set,
+  must be 64 hexadecimal characters. This one holds on every server.
+- **`ALLOWED_ORIGINS`**, if empty, means this server's own pages only. Set it when
+  people reach the server at more than one address.
+- **`SEED_DEMO_DATA`** is ignored: the demo accounts have a published password.
+
+The server connects to public addresses only, for everything somebody gave it the
+address of: allied servers, Jellyfin and Plex, webhooks, news feeds and push
+services. If one of those is on the same machine or network, list it in
+`OUTBOUND_ALLOWED_PRIVATE`, as addresses or ranges with an optional port
+(`192.168.1.20:8096,192.168.1.21:32400`). Anyone who may add a media server can
+then reach what is listed, so name the one address and port. Link-local
+addresses, where cloud providers answer with credentials, can't be listed.
+
+The preflight below checks these too, without starting the server.
 
 ### Storage and session requirements (batch 2B)
 
