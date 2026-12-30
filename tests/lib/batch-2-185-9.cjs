@@ -78,7 +78,7 @@ async function startServer(t, { patch = {}, env = null, extra = {}, seed, users 
   };
   const sql = (q, ...args) => { const d = new Sqlite(dbPath); try { return d.prepare(q)[/^\s*select/i.test(q) ? 'all' : 'run'](...args); } finally { d.close(); } };
   return {
-    api, sql, seeded, host, base: `http://${host}`, output: () => output,
+    api, sql, seeded, host, dir, base: `http://${host}`, output: () => output,
     login: async (handle) => {
       const r = await api('POST', '/api/auth/login', { body: { handle, password: PASSWORD } });
       assert.ok(r.body?.token, `precondition: ${handle} signs in (${r.status} ${r.text.slice(0, 200)})`);

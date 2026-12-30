@@ -78,8 +78,8 @@ const STRIP = {
     "          if (!user) {\n            ws.send(JSON.stringify({ type: 'auth_error', error: 'Account not found'",
     "          if (false) {\n            ws.send(JSON.stringify({ type: 'auth_error', error: 'Account not found'", 'missing account'),
   'SEC-004 sweep revokes': (s) => swap(s,
-    "        // client's reconnect, three seconds later, back in.\n        revokeCrossPortLogins(userId);\n",
-    "        // client's reconnect, three seconds later, back in.\n", 'sweep'),
+    "      // client's reconnect, three seconds later, back in.\n      revokeCrossPortLogins(userId);\n",
+    "      // client's reconnect, three seconds later, back in.\n", 'sweep'),
   // Batch 2B: the revocation half is in database-sqlite.js (DB_STRIP below).
   'SEC-004 admin teardown': (s) => swap(swap(s,
     "    const ended = disconnectCrossPortPeople(people);\n    if (ended) console.log(`[cross-port] ${ended} account(s) signed out: their home node is now",

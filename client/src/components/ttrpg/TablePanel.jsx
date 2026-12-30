@@ -223,7 +223,8 @@ function useGmKey({ wave, isGm, e2ee, fetchAPI, showToast }) {
     try {
       let s = await e.loadGmKeys(wave.id, { fresh: true });
       const holdCurrent = s.version > 0 && s.keys.has(s.version);
-      if (s.version === 0 || (s.needsRotation && holdCurrent)) {
+      // `lost`: no GM here has it any more, so there is nobody to wait for (v2.185.10).
+      if (s.version === 0 || s.lost || (s.needsRotation && holdCurrent)) {
         s = await e.rotateGmKey(wave.id);
         await resealGmDocs(fetchAPI, e, wave, s.version);
       } else if (holdCurrent) {

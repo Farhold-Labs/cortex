@@ -1006,7 +1006,12 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
       setHasMoreMessages(data.hasMoreMessages || false);
     } catch (err) {
       console.error('Failed to load wave:', err);
-      showToast(formatError(`Failed to load ${T.wave}`), 'error');
+      if (err.code === 'GHOST_LOCKED') {
+        // Hidden, and this login's PIN has lapsed or was never entered
+        // (v2.185.10): nothing of it stays on screen while MainApp asks.
+        setWaveData(null);
+        window.dispatchEvent(new CustomEvent('cortex:ghost-locked', { detail: { done: (opened) => (opened ? loadWave() : onBack?.()) } }));
+      } else showToast(formatError(`Failed to load ${T.wave}`), 'error');
     }
     if (!isRefresh) {
       setLoading(false);

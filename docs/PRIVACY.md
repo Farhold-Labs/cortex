@@ -76,7 +76,7 @@ End-to-end encryption (E2EE) is **set per wave**, using ECDH P-384 key exchange 
 
 **In a wave that is not encrypted,** including public waves, waves published to the portal and announcement waves, messages are stored as text the server can read. They are protected by access control, not encryption.
 
-**Wave invitations (v2.130.0).** Being added to someone's wave outside a Community sends you an invitation first. While it is open, the server stores who invited whom to which wave, in plain form, so it can show you the question; the row is deleted when you accept, decline, the inviter withdraws it, or it expires after 30 days. An accepted invitation becomes ordinary wave participation, which is stored encrypted. Before accepting you see only who invited you, the wave's title and who is in it. You can decline, or decline and block the inviter; the inviter is not told which. Someone who has blocked you, or whom you have blocked, cannot invite you. Inside a Community there is no invitation: joining the Community is the consent, and only its members who can see a channel can be put into that channel's waves. A setting, off by default, accepts invitations from your contacts automatically. A Community's owner and admins can see, for each conversation filed in their channels, how many of its people cannot see that channel (v2.131.0), so they can decide what to do with it; they are not told who those people are, and they see the conversation's title only if they are in it. The server's administrator sees the same counts per Community, with no titles. A conversation started with two or more other people forms a group (v2.132.0); until someone names it, its name is worked out from its people each time it is shown and is not stored, so the server does not keep a plain-text list of who talks with whom beside the encrypted membership. A name someone types is stored as typed. A public wave inside a Community's channel is visible only to people who can see that channel, not to everyone on the server; before v2.128.0 it was visible to every account on the server, and its files to anyone with the link. Inside a Community, a conversation is either open to its channel or narrowed to named people and Community roles (v2.134.0). Only the Community's owners and admins can narrow one, and they can always read every narrowed conversation in their Community; "Who can see this" on the conversation says so. Who a conversation is narrowed to is stored in plain form (as are the members of Community roles), because the server checks it on every read. Conversations that, when this shipped, included people who cannot see their channel keep their access until the Community's owner or an admin decides: move it out of the Community, or keep it for the Community, in which case the people outside lose it unless they are invited to join and accept. Taking a conversation out of a Community keeps its named people and drops everyone else, including admins who had only looked in. Since v2.140.0 the same happens when its channel is deleted or the Community closed; before, a members-only conversation there became readable by everyone on the server. A conversation open to its channel becomes, outside it, a conversation of the people who have been in it, never everyone on the server: only the server's moderators and admins can open a conversation to the whole server. A Community's activity log (owners, admins and moderators, v2.140.0) records who did what in it: who joined, left, was removed or banned, roles given, channels and conversations changed, pings removed by moderators. It shows a conversation's title only to someone who can open it, and never a ping's content.
+**Wave invitations (v2.130.0).** Being added to someone's wave outside a Community sends you an invitation first. While it is open, the server stores who invited whom to which wave, in plain form, so it can show you the question; the row is deleted when you accept, decline, the inviter withdraws it, or it expires after 30 days. An accepted invitation becomes ordinary wave participation (see Metadata Protections below for how that is stored). Before accepting you see only who invited you, the wave's title and who is in it. You can decline, or decline and block the inviter; the inviter is not told which. Someone who has blocked you, or whom you have blocked, cannot invite you. Inside a Community there is no invitation: joining the Community is the consent, and only its members who can see a channel can be put into that channel's waves. A setting, off by default, accepts invitations from your contacts automatically. A Community's owner and admins can see, for each conversation filed in their channels, how many of its people cannot see that channel (v2.131.0), so they can decide what to do with it; they are not told who those people are, and they see the conversation's title only if they are in it. The server's administrator sees the same counts per Community, with no titles. A conversation started with two or more other people forms a group (v2.132.0); until someone names it, its name is worked out from its people each time it is shown and is not stored, so the server doesn't store such a list as a name as well. A name someone types is stored as typed. A public wave inside a Community's channel is visible only to people who can see that channel, not to everyone on the server; before v2.128.0 it was visible to every account on the server, and its files to anyone with the link. Inside a Community, a conversation is either open to its channel or narrowed to named people and Community roles (v2.134.0). Only the Community's owners and admins can narrow one, and they can always read every narrowed conversation in their Community; "Who can see this" on the conversation says so. Who a conversation is narrowed to is stored in plain form (as are the members of Community roles), because the server checks it on every read. Conversations that, when this shipped, included people who cannot see their channel keep their access until the Community's owner or an admin decides: move it out of the Community, or keep it for the Community, in which case the people outside lose it unless they are invited to join and accept. Taking a conversation out of a Community keeps its named people and drops everyone else, including admins who had only looked in. Since v2.140.0 the same happens when its channel is deleted or the Community closed; before, a members-only conversation there became readable by everyone on the server. A conversation open to its channel becomes, outside it, a conversation of the people who have been in it, never everyone on the server: only the server's moderators and admins can open a conversation to the whole server. A Community's activity log (owners, admins and moderators, v2.140.0) records who did what in it: who joined, left, was removed or banned, roles given, channels and conversations changed, pings removed by moderators. It shows a conversation's title only to someone who can open it, and never a ping's content.
 
 ---
 
@@ -135,10 +135,11 @@ Encrypting messages is table stakes. Cortex also protects the metadata around yo
 - **IP addresses** — anonymized to /24 subnet before storage (e.g., 192.168.1.x); your exact IP is never written to disk
 - **User-Agent strings** — truncated to browser and OS only; full fingerprint data is discarded
 - **Timestamps** — activity timestamps rounded to 15-minute windows, session timestamps to 5-minute windows; precise timing cannot be reconstructed
-- **Wave participation** — encrypted at rest; the database cannot reveal who is in which wave without the server's runtime key
+- **Who is in which wave, and in which crew**: **readable in a copy of the database.** The server keeps an encrypted copy of these lists and works from that, but still writes the plain rows beside it, and the queries behind your wave list use them. This page said until v2.185.10 that a copy of the database could not reveal them. That was wrong: it can, along with who wrote each message and when, and who holds which wave's key. What a message in an encrypted wave says, it does not reveal
+- **How you arrange your waves**: whether you archived, pinned or hid a wave, and the folder you put it in, are encrypted at rest with the server's runtime key. Archived and pinned are also in the plain rows
 - **Your list order** — the order you arrange your waves and Communities in is encrypted at rest with the same key, because a list of your waves is a list of the waves you are in (v2.121.0). The order of a Community's channels, and of the waves in a channel, is shared with its members and is not encrypted
-- **Push subscriptions** — encrypted at rest; subscription endpoints are not stored in plaintext
-- **Crew membership** — encrypted at rest; group associations cannot be determined from the database alone
+- **Push subscriptions**: like wave participation, kept both encrypted and in plain rows, so a copy of the database shows which push service address belongs to which account
+- **To protect all of these against someone who gets hold of the disk or a backup**, the operator can encrypt the whole database (`REQUIRE_DB_ENCRYPTION`, SQLCipher) and the disk; `docs/DEPLOYMENT.md` says how. The operator, who holds the keys, can always read them
 - **Contact lists** — client-side encrypted; only you can decrypt your own contact list; the server never sees it in plaintext
 
 ---
@@ -147,10 +148,12 @@ Encrypting messages is table stakes. Cortex also protects the metadata around yo
 
 Cortex supports PIN-protected hidden waves (Ghost Protocol). These waves:
 
-- Don't appear in your wave list without entering a PIN
-- Cannot be proven to exist without the user's key
+- Don't appear in your wave list, in search, in the video feed, in the calendar or in your archive, and can't be opened or written in, without entering the PIN. Until v2.185.10 only the list asked for it
+- Stay open, on the device where you entered the PIN, while you use them and for 5 minutes after
+- Have a PIN that can be tried 10 times in 15 minutes and is stored as a salted hash. Setting a new one takes the old one or your password
 - Aren't named in push notifications or emails, which say only that there is new activity (mentions, replies and reactions since v2.185.7). Reminders of a hidden wave's events do name the event
-- Provide cryptographic participation deniability — there is no way to prove a user is part of a hidden wave by examining the database
+- **Are hidden from someone looking at your app, not from the server.** The operator, or anyone with a copy of the database, can see that you are in the wave, as for any other. That you hid it is stored encrypted under the server's key. This page promised "cryptographic participation deniability" until v2.185.10; there never was any. A group's own page still lists the group, and a picture or file from a hidden wave still opens for someone signed in as you who has its address
+- Are left out of your calendar feed (the link other calendar programs read), which can't ask for a PIN
 
 ---
 
@@ -277,12 +280,12 @@ Even with full database access, the operator cannot see:
 - Message content in encrypted waves (they don't have the keys)
 - Character sheets in encrypted waves
 - A tabletop game's GM-only notes, stat blocks and monster hit points (any wave)
-- Who is in which wave (encrypted at rest)
 - Your contact list (client-side encrypted)
-- Crew membership lists (encrypted at rest)
 - Your email address (hashed + encrypted)
 - Your exact IP address or full user-agent
-- Precise timestamps of your activity
+- Precisely when you were online or signed in (rounded). When each message was sent is stored exactly
+
+They can see who is in which wave and crew, who wrote each message, and who holds which wave's key (see Metadata Protections).
 
 ---
 
@@ -313,7 +316,7 @@ Cortex is open-source software. Each instance operator controls their own deploy
 
 ## Your Data, Your Choice
 
-- **Export your data** — use "Ship's Manifest" in account settings to download everything the server has associated with your account
+- **Export your data**: use "Ship's Manifest" in account settings to download everything the server has associated with your account. It asks for your password, because the file includes what you wrote in hidden waves
 - **Delete your account** — use "Abandon Ship" in account settings to permanently delete your account and associated data
 - **Leave waves** — you can leave any wave at any time
 - **Clear contacts** — you can clear your contact list at any time (it's client-encrypted, so the server never had it anyway)

@@ -30,6 +30,18 @@ import { reportRevocationClaim, setSocketAuthenticated } from '../utils/sessionW
 const PING_INTERVAL_MS = 10000;
 const PONG_TIMEOUT_MS = 10000;
 const RECONNECT_DELAY_MS = 3000;
+const RECONNECT_MAX_MS = 60000;
+
+/**
+ * How long to wait before trying again (v2.185.10). Spread out, so that a
+ * household's tabs don't all come back in the same instant after a restart,
+ * and longer each time the server says to try later (1013).
+ * @param refusals how many times in a row it has said so
+ */
+export function reconnectDelay(refusals = 0, random = Math.random()) {
+  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_DELAY_MS * 2 ** refusals);
+  return Math.round(base * (0.5 + random / 2));
+}
 
 // ============ WEBSOCKET HOOK ============
 export function useWebSocket(token, onMessage) {
@@ -50,6 +62,7 @@ export function useWebSocket(token, onMessage) {
     if (!token) return;
 
     let intentionallyClosed = false;
+    let refusals = 0;
 
     const clearHeartbeat = () => {
       clearInterval(pingIntervalRef.current);
@@ -123,6 +136,7 @@ export function useWebSocket(token, onMessage) {
           }
 
           if (data.type === 'auth_success') {
+            refusals = 0;
             setConnected(true);
             setSocketAuthenticated(true);
             if (data.serverVersion) setServerVersion(data.serverVersion);
@@ -162,8 +176,10 @@ export function useWebSocket(token, onMessage) {
         if (wsRef.current === ws) wsRef.current = null;
 
         if (!intentionallyClosed) {
-          console.log('🔄 Reconnecting in 3 seconds...');
-          scheduleReconnect(RECONNECT_DELAY_MS);
+          if (event?.code === 1013) refusals += 1;
+          const delay = reconnectDelay(refusals);
+          console.log(`🔄 Reconnecting in ${(delay / 1000).toFixed(1)} seconds...`);
+          scheduleReconnect(delay);
         }
       };
 

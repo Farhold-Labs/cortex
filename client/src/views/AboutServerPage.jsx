@@ -175,7 +175,7 @@ const AboutServerPage = ({ onBack }) => {
             <div style={{ marginBottom: '6px' }}>• Messages are end-to-end encrypted (ECDH P-384 + AES-256-GCM)</div>
             <div style={{ marginBottom: '6px' }}>• Emails hashed + encrypted — never stored in plaintext</div>
             <div style={{ marginBottom: '6px' }}>• IPs anonymized, user-agents truncated, timestamps rounded</div>
-            <div style={{ marginBottom: '6px' }}>• {T.Wave} participation, {T.crew} membership, and push subscriptions encrypted at rest</div>
+            <div style={{ marginBottom: '6px' }}>• Which {T.waves} you hide and how you arrange them is encrypted at rest. Who is in which {T.wave} or {T.crew} is not hidden from the operator</div>
             <div style={{ marginBottom: '6px' }}>• Contact lists client-encrypted — server can't read them</div>
             <div style={{ marginBottom: '6px' }}>• No analytics, no ads, no third-party tracking</div>
             <div style={{ marginTop: '10px' }}>
