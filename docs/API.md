@@ -2391,7 +2391,7 @@ Add or remove a reaction (emoji) to a ping.
 | POST | `/api/user/ghost-verify` | `{ pinHash }`. Opens hidden waves for this login, until 5 minutes after they were last used. 403 for a wrong PIN; 10 wrong ones in 15 minutes, per account, then 429 (v2.185.10) |
 | GET | `/api/user/ghost-status` | `{ hasPin, isVerified }` |
 
-Since v2.185.10 a request that names a wave the caller has hidden (in its address, `waveId`/`wave_id` in its query or body, or by one of its pings, events, broadcasts, watch parties or webhooks) answers 403 `GHOST_LOCKED` from a login that hasn't entered the PIN. The exceptions are its key routes, which the app uses in the background. Lists that go across waves (calendar, search, video feed, active calls and watch parties, notifications, Community reports) leave it out or leave its name out, and its live updates aren't sent to that login. The calendar feed (`feed.ics`) always leaves it out.
+Since v2.185.10 a request that names a wave the caller has hidden (in its address, `waveId`/`wave_id` in its query or body, by one of its pings, events, broadcasts, watch parties or webhooks, or as the target of a report) answers 403 `GHOST_LOCKED` from a login that hasn't entered the PIN. The exceptions are its key routes, which the app uses in the background. Lists that go across waves (calendar, search, video feed, active calls and watch parties, notifications, reports, Community reports, the admin lists) leave it out or leave its name out, and its live updates aren't sent to that login. The calendar feed (`feed.ics`) always leaves it out.
 
 ### Search Endpoint
 
@@ -3046,7 +3046,7 @@ Reject a handle change request.
 
 #### POST /api/reports
 
-Report content (message, user, or wave).
+Report content (message, user, or wave). A message or wave the caller can't read answers 404 (v2.185.10), and `GET /api/reports` gives what was reported in `context` only while they can read it.
 
 **Authentication:** Required
 

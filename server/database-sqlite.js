@@ -9572,12 +9572,10 @@ export class DatabaseSQLite {
       SELECT d.*,
              u.display_name as user_display_name, u.avatar as user_avatar, u.avatar_url as user_avatar_url, u.handle as user_handle,
              b.name as bot_name, b.id as bot_id,
-             bow.title as broken_out_to_title,
              (SELECT COUNT(*) FROM pings WHERE parent_id = d.id) as reply_count
       FROM pings d
       JOIN users u ON d.author_id = u.id
       LEFT JOIN bots b ON d.bot_id = b.id
-      LEFT JOIN waves bow ON d.broken_out_to = bow.id
       WHERE d.wave_id = ?
     `;
     const params = [waveId];
@@ -9653,7 +9651,6 @@ export class DatabaseSQLite {
         deleted_at: d.deleted_at,
         is_unread: isUnread,
         brokenOutTo: d.broken_out_to,
-        brokenOutToTitle: d.broken_out_to_title,
         isRemote: false,
         encrypted: d.encrypted === 1,
         nonce: d.nonce,
@@ -9714,7 +9711,6 @@ export class DatabaseSQLite {
       deleted_at: null,
       is_unread: false, // Remote pings don't track read status locally
       brokenOutTo: null,
-      brokenOutToTitle: null,
       isRemote: true,
       originNode: rd.originNode,
       authorNode: rd.authorNode,
@@ -9763,12 +9759,10 @@ export class DatabaseSQLite {
              d.expires_at,
              (SELECT COUNT(*) FROM pings WHERE parent_id = d.id) as reply_count,
              u.display_name as user_display_name, u.avatar as user_avatar, u.avatar_url as user_avatar_url, u.handle as user_handle,
-             b.name as bot_name, b.id as bot_id,
-             bow.title as broken_out_to_title
+             b.name as bot_name, b.id as bot_id
       FROM pings d
       JOIN users u ON d.author_id = u.id
       LEFT JOIN bots b ON d.bot_id = b.id
-      LEFT JOIN waves bow ON d.broken_out_to = bow.id
       WHERE d.wave_id = ?
     `;
     const params = [waveId];
@@ -9813,7 +9807,6 @@ export class DatabaseSQLite {
         created_at: d.created_at,
         edited_at: d.edited_at,
         brokenOutTo: d.broken_out_to,
-        brokenOutToTitle: d.broken_out_to_title,
         isRemote: false,
         encrypted: d.encrypted === 1,
         nonce: d.nonce,
@@ -9864,7 +9857,6 @@ export class DatabaseSQLite {
       created_at: rd.createdAt,
       edited_at: rd.editedAt,
       brokenOutTo: null,
-      brokenOutToTitle: null,
       isRemote: true,
       originNode: rd.originNode,
       authorNode: rd.authorNode,

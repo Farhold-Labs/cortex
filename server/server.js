@@ -4315,13 +4315,6 @@ class Database {
         // Deleted messages are never unread (nothing to read)
         const isUnread = m.deleted ? false : (userId ? !readBy.includes(userId) && m.authorId !== userId : false);
 
-        // Get broken-out wave title if applicable
-        let brokenOutToTitle = null;
-        if (m.brokenOutTo) {
-          const brokenOutWave = this.waves.waves.find(w => w.id === m.brokenOutTo);
-          brokenOutToTitle = brokenOutWave?.title || null;
-        }
-
         return {
           ...m,
           sender_name: author?.displayName || 'Unknown',
@@ -4335,7 +4328,6 @@ class Database {
           edited_at: m.editedAt,
           deleted_at: m.deletedAt || null,
           is_unread: isUnread,
-          brokenOutToTitle,
         };
       })
       .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
@@ -6168,26 +6160,30 @@ const WAVE_KEY_ROUTE = /^\/api\/waves\/:(?:id|waveId)\/(?:keys?|key-request|key-
 const PING_ROUTE = /^\/api\/(?:pings|messages)\/:(?:id|pingId)(?:\/|$)/;
 // Things that belong to a wave and have addresses of their own (review round 2).
 const WAVE_OF = [
-  [/^\/api\/(?:admin\/)?events\/:(?:id|eventId)(?:\/|$)/, (p) => db.getEvent?.(p.id ?? p.eventId)?.waveId],
-  [/^\/api\/broadcasts\/:id(?:\/|$)/, (p) => db.getBroadcast?.(p.id)?.wave_id],
-  [/^\/api\/watch-parties\/:id$/, (p) => db.getWatchParty?.(p.id)?.waveId],
-  [/^\/api\/webhooks\/:webhookId(?:\/|$)/, (p) => db.getWaveWebhook?.(p.webhookId)?.waveId],
-  [/^\/api\/incoming-webhooks\/:id$/, (p) => db.db?.prepare('SELECT wave_id FROM incoming_webhooks WHERE id = ?').get(p.id)?.wave_id],
+  [PING_ROUTE, (id) => db.getPing?.(id)?.waveId],
+  [/^\/api\/(?:admin\/)?events\/:(?:id|eventId)(?:\/|$)/, (id) => db.getEvent?.(id)?.waveId],
+  [/^\/api\/broadcasts\/:id(?:\/|$)/, (id) => db.getBroadcast?.(id)?.wave_id],
+  [/^\/api\/watch-parties\/:id$/, (id) => db.getWatchParty?.(id)?.waveId],
+  [/^\/api\/webhooks\/:webhookId(?:\/|$)/, (id) => db.getWaveWebhook?.(id)?.waveId],
+  [/^\/api\/incoming-webhooks\/:id$/, (id) => db.db?.prepare('SELECT wave_id FROM incoming_webhooks WHERE id = ?').get(id)?.wave_id],
 ];
+/** An id as given and as the handlers clean it: whichever of the two they use. */
+const bothForms = (id) => [id, sanitizeInput(id)];
 
 /** Every wave a request names: in its route, its query or its body. */
 function wavesNamed(req, route) {
   const named = [];
-  if (WAVE_ROUTE.test(route)) named.push(req.params.id ?? req.params.waveId);
-  else if (PING_ROUTE.test(route)) named.push(db.getPing?.(sanitizeInput(req.params.id ?? req.params.pingId))?.waveId);
-  if (req.params?.waveId) named.push(req.params.waveId);
-  for (const [pattern, waveOf] of WAVE_OF) if (pattern.test(route)) named.push(waveOf(req.params));
+  const { id, pingId, eventId, webhookId, waveId } = req.params || {};
+  if (WAVE_ROUTE.test(route)) named.push(id ?? waveId);
+  if (waveId) named.push(waveId);
+  // Round 3: the id was looked up as given, so one with a space before it, which
+  // the handlers trim, was nobody's here and the real thing's there.
+  for (const [pattern, waveOf] of WAVE_OF) if (pattern.test(route)) named.push(...bothForms(id ?? pingId ?? eventId ?? webhookId).map(waveOf));
   for (const from of [req.query, req.body]) {
     if (!from || typeof from !== 'object') continue;
     for (const key of ['waveId', 'wave_id', 'thread_id', 'wave']) named.push(...[].concat(from[key] ?? []).filter(id => typeof id === 'string'));
   }
-  // As given and as the handlers clean it: whichever of the two they use.
-  return named.filter(Boolean).flatMap(id => [id, sanitizeInput(id)]);
+  return named.filter(Boolean).flatMap(bothForms);
 }
 
 /**
@@ -14745,7 +14741,7 @@ app.get('/api/admin/events', authenticateToken, (req, res) => {
   const events = db.getAllEvents({
     limit: Math.max(parseInt(limit, 10) || 50, 1),
     offset: Math.max(parseInt(offset, 10) || 0, 0),
-    visible: event => canReadEvent(event, admin.id),
+    visible: event => canReadEvent(event, admin.id) && !lockedFor(req, event.waveId),
   });
 
   res.json({ events });
@@ -15893,7 +15889,11 @@ app.get('/api/admin/bots', authenticateToken, (req, res) => {
     const limit = Math.min(parseInt(req.query.limit) || 50, 100);
     const offset = parseInt(req.query.offset) || 0;
 
-    const bots = db.getAllBots({ status, limit, offset });
+    const bots = db.getAllBots({ status, limit, offset }).map(bot => {
+      const waves = bot.wave_titles ? db.getBotPermissions(bot.id) : [];
+      if (!waves.some(p => lockedFor(req, p.wave_id))) return bot;
+      return { ...bot, wave_titles: waves.map(p => (lockedFor(req, p.wave_id) ? HIDDEN_TITLE : p.wave_title)).filter(Boolean).join(', ') };
+    });
     const totalCount = db.db.prepare('SELECT COUNT(*) as count FROM bots').get().count;
 
     res.json({ bots, count: bots.length, total: totalCount });
@@ -18591,7 +18591,8 @@ app.get('/api/admin/portal', authenticateToken, (req, res) => {
     const admin = db.findUserById(req.user.userId);
     if (!requireRole(admin, ROLES.ADMIN, res)) return;
     const waves = db.getPortalWaves();
-    res.json({ waves: waves.map(w => ({
+    // One this admin has hidden isn't named here either (v2.185.10).
+    res.json({ waves: waves.map(w => (lockedFor(req, w.wave_id) ? { ...w, label: null, title: HIDDEN_TITLE, topic: null, slug: null } : w)).map(w => ({
       waveId: w.wave_id,
       label: w.label,
       title: w.title,
@@ -19018,11 +19019,21 @@ app.post('/api/reports', authenticateToken, reportLimiter, (req, res) => {
     return res.status(400).json({ error: 'Invalid reason. Must be: spam, harassment, inappropriate, or other' });
   }
 
+  // v2.185.10 [SECURITY]: only what they can read, and not a hidden wave before
+  // the PIN. Any id was taken, and their list of reports then showed what it was.
+  if (typeof targetId !== 'string') return res.status(400).json({ error: 'Invalid target' });
+  const target = sanitizeInput(targetId);
+  if (type !== 'user') {
+    const waveId = type === 'wave' ? target : db.getPing?.(target)?.waveId;
+    if (!waveId || !canAccessWaveFromCache(waveId, req.user.userId)) return res.status(404).json({ error: 'Not found' });
+    if (lockedFor(req, waveId)) return res.status(403).json({ error: 'This is hidden. Enter your Ghost Protocol PIN to open it.', code: 'GHOST_LOCKED' });
+  }
+
   // Create report
   const report = db.createReport(
     req.user.userId,
     sanitizeInput(type),
-    sanitizeInput(targetId),
+    target,
     sanitizeInput(reason),
     sanitizeInput(details || '')
   );
@@ -19030,9 +19041,20 @@ app.post('/api/reports', authenticateToken, reportLimiter, (req, res) => {
   res.json({ success: true, reportId: report.id });
 });
 
+/**
+ * A report as this person may see it: without what was reported while that is
+ * in a wave they have hidden and not opened. Its reporter also needs to be able
+ * to read the wave now; staff handling reports see what was reported.
+ */
+function reportView(req, report, { own = false } = {}) {
+  const waveId = report.type === 'wave' ? report.targetId : report.context?.waveId;
+  if (!waveId || (!lockedFor(req, waveId) && (!own || canAccessWaveFromCache(waveId, req.user.userId)))) return report;
+  return { ...report, context: {} };
+}
+
 // Get user's own submitted reports
 app.get('/api/reports', authenticateToken, (req, res) => {
-  const reports = db.getReportsByUser(req.user.userId);
+  const reports = db.getReportsByUser(req.user.userId).map(r => reportView(req, r, { own: true }));
   res.json({ reports, count: reports.length });
 });
 
@@ -19177,6 +19199,7 @@ app.get('/api/admin/reports', authenticateToken, (req, res) => {
   } else {
     reports = db.getReports({ limit, offset });
   }
+  reports = reports.map(r => reportView(req, r));
 
   res.json({ reports, count: reports.length });
 });
@@ -19211,7 +19234,7 @@ app.post('/api/admin/reports/:id/resolve', authenticateToken, (req, res) => {
     });
   }
 
-  res.json({ success: true, report: updatedReport });
+  res.json({ success: true, report: reportView(req, updatedReport) });
 });
 
 // Dismiss report (moderator+)
@@ -19240,7 +19263,7 @@ app.post('/api/admin/reports/:id/dismiss', authenticateToken, (req, res) => {
     });
   }
 
-  res.json({ success: true, report: updatedReport });
+  res.json({ success: true, report: reportView(req, updatedReport) });
 });
 
 // Issue warning to user (moderator+)
@@ -20286,6 +20309,15 @@ app.get('/api/admin/moderation-log/:targetType/:targetId', authenticateToken, (r
   res.json({ logs, count: logs.length });
 });
 
+/** An activity log row, saying of a wave this person has hidden and not opened only that something was done. */
+function activityView(req, row) {
+  const waveId = row.resource_type === 'wave' ? row.resource_id
+    : row.metadata?.waveId || (row.resource_type === 'ping' ? db.getPing?.(row.resource_id)?.waveId : null);
+  if (!waveId || !lockedFor(req, waveId)) return row;
+  const { ip, userAgent } = row.metadata || {};
+  return { ...row, metadata: { ip, userAgent } };
+}
+
 // Get activity log (moderator+)
 app.get('/api/admin/activity-log', authenticateToken, (req, res) => {
   const user = db.findUserById(req.user.userId);
@@ -20312,7 +20344,7 @@ app.get('/api/admin/activity-log', authenticateToken, (req, res) => {
       offset
     });
 
-    res.json(result);
+    res.json({ ...result, activities: result.activities.map(a => activityView(req, a)) });
   } catch (err) {
     console.error('Activity log error:', err);
     res.status(500).json({ error: 'Failed to retrieve activity log' });
@@ -20352,7 +20384,7 @@ app.get('/api/admin/activity-log/user/:userId', authenticateToken, (req, res) =>
   const limit = Math.min(parseInt(req.query.limit) || 50, 200);
 
   try {
-    const activities = db.getUserActivityLog(targetUserId, limit);
+    const activities = db.getUserActivityLog(targetUserId, limit).map(a => activityView(req, a));
     res.json({ activities, count: activities.length });
   } catch (err) {
     console.error('User activity log error:', err);
@@ -25014,6 +25046,10 @@ app.post('/api/profile/videos/:id/reply', authenticateToken, (req, res) => {
     if (!result.success) {
       return res.status(400).json({ error: result.error });
     }
+    // Nothing was written: this names the conversation there already is.
+    if (result.existingWave && lockedFor(req, result.wave?.id)) {
+      return res.status(403).json({ error: 'This is hidden. Enter your Ghost Protocol PIN to open it.', code: 'GHOST_LOCKED' });
+    }
 
     // Sync participation cache after wave creation (v2.21.0)
     if (result.wave?.id && !result.existingWave) {
@@ -25174,7 +25210,7 @@ app.get('/api/waves/:id', authenticateToken, (req, res) => {
   let parentWave = null;
   if (wave.brokenOutFrom) {
     const parent = db.getWave(wave.brokenOutFrom);
-    if (parent && canAccessWaveFromCache(parent.id, req.user.userId)) {
+    if (parent && canAccessWaveFromCache(parent.id, req.user.userId) && !lockedFor(req, parent.id)) {
       parentWave = {
         id: parent.id,
         title: parent.title,
@@ -35368,7 +35404,7 @@ wss.on('connection', (ws, req) => {
         if (!wave) return;
 
         const participant = db.getWaveParticipants(waveId).find(p => p.id === userId);
-        if (!participant || !waveAdmits(wave, userId)) return; // User not in wave
+        if (!participant || !waveAdmits(wave, userId) || !maySend(ws, userId, waveId, message)) return; // User not in wave, or it's hidden
 
         // Broadcast to other users in the wave
         broadcastToWave(waveId, {
@@ -35407,7 +35443,7 @@ wss.on('connection', (ws, req) => {
         if (!db.isWatchPartyHost(partyId, userId)) return;
 
         const party = db.getWatchParty(partyId);
-        if (!party || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId)) return;
+        if (!party || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId) || !maySend(ws, userId, party.waveId, message)) return;
         db.updateWatchPartyPlayback(partyId, { playbackPosition, isPlaying });
 
         // Broadcast to wave participants
@@ -35433,7 +35469,7 @@ wss.on('connection', (ws, req) => {
         if (!db.isWatchPartyHost(partyId, userId)) return;
 
         const party = db.getWatchParty(partyId);
-        if (!party || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId)) return;
+        if (!party || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId) || !maySend(ws, userId, party.waveId, message)) return;
 
         // Update state based on command
         if (command === 'play') {
