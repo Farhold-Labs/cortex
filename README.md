@@ -118,9 +118,9 @@ Demo accounts (password: `Demo123!`, requires `SEED_DEMO_DATA=true` and `NODE_EN
 - **IP anonymization** — Truncated to /24 subnet before storage
 - **User-Agent truncation** — Only browser and OS retained
 - **Timestamp rounding** — Activity rounded to 15-min windows, sessions to 5-min
-- **Encrypted metadata** — Wave participation, crew membership, push subscriptions encrypted at rest
+- **Metadata at rest**: How you arrange your waves (hidden, folders) is encrypted. Who is in which wave or crew is readable to whoever has the database, unless the operator encrypts the whole of it (SQLCipher, supported); see `docs/PRIVACY.md`
 - **Client-encrypted contacts** — Only the user can decrypt their own contact list
-- **Ghost Protocol** — PIN-protected hidden waves with cryptographic participation deniability
+- **Ghost Protocol**: Hidden waves that take a PIN to list, open, write in or search. They are hidden from someone at your device, not from the server
 - **Data retention** — Activity logs and sessions auto-deleted after 30 days (configurable)
 - **No third-party tracking** — No analytics, no ads, no third-party cookies
 

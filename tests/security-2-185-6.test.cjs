@@ -218,7 +218,7 @@ test('[list] an admin is shown the events they can read, in full pages', T, asyn
   assert.equal((await s.api('GET', '/api/admin/events', { token: tk.staff })).status, 403, 'admins only, as before');
 });
 test('[list] counterfactual: unfiltered, it names everyone\'s', T, async (t) => {
-  const s = await startServer(t, { seed, patch: [swap('visible: event => canReadEvent(event, admin.id),', 'visible: () => true,')] });
+  const s = await startServer(t, { seed, patch: [swap('visible: event => canReadEvent(event, admin.id) && !lockedFor(req, event.waveId),', 'visible: () => true,')] });
   assert.deepEqual(await listed(s, await s.login('chief')), ['Dentist', 'Closed reading', 'Shared reading', 'Open day', 'Errand']);
 });
 

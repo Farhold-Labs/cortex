@@ -50,6 +50,10 @@ import { plainText } from './lib/plain-text.js';
 import { isReservedHandle } from './lib/reserved-handles.js';
 import * as keyStatements from './lib/key-statements.js';
 import { reserveWaveId, checkWaveIdReservation } from './lib/wave-id-reservation.js';
+import { parseTrustProxy, clientAddress, addressKey } from './lib/client-address.js';
+import { RateWindows } from './lib/rate-windows.js';
+import { Jobs, catchAsyncHandlers, createStopper } from './lib/process-life.js';
+import { GhostUnlocks, hashPin, pinMatches, isClientPinHash, isLegacyPin, withoutPin } from './lib/ghost-pin.js';
 import { canAccessMedia, validMediaTarget } from './lib/media-access.js';
 import { HlsSessions, proxyMedia, upstreamUrl } from './lib/media-proxy.js';
 import { BroadcastRecorder, recordingConfigFromEnv, recordingKey } from './lib/broadcast-recording.js';
@@ -278,7 +282,7 @@ function issueRefreshToken(userId, req, { familyId = null, parentId = null, abso
   // Never let the sliding window outrun the family's hard ceiling.
   const expiresAt = (absolute && new Date(idleExpiry) > new Date(absolute)) ? absolute : idleExpiry;
 
-  const rawIp = req?.headers?.['x-forwarded-for']?.split(',')[0]?.trim() || req?.ip || 'Unknown';
+  const rawIp = req ? requestAddress(req) : 'Unknown';
   const family = familyId || `fam-${crypto.randomUUID()}`;
   const id = `rt-${crypto.randomUUID()}`;
   db.createRefreshToken({
@@ -408,7 +412,7 @@ function notifyIfNewDevice(user, req) {
     const label = truncateUserAgent(req.headers['user-agent'] || 'Unknown');
     const seen = db.seenDeviceBefore(user.id, deviceHashFor(req), label);
     if (seen) return;
-    const rawIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'Unknown';
+    const rawIp = requestAddress(req);
     sendNewDeviceEmail(user, label, anonymizeIP(rawIp) || 'Unknown', req).catch(err =>
       console.error('[Auth] New-device email failed:', err.message)
     );
@@ -521,7 +525,11 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
 const lastPushSent = new Map(); // userId -> timestamp
 
 // Ghost Protocol: track PIN verification timestamps per user (v2.27.0)
-const ghostVerifications = new Map();
+const ghostUnlocks = new GhostUnlocks();
+// Repeating jobs: a run that fails is logged, and none starts once the server
+// is stopping (v2.185.10, lib/process-life.js). Use jobs.every, not setInterval.
+const jobs = new Jobs();
+jobs.every('hidden waves', () => ghostUnlocks.sweep(), 60 * 1000);
 
 // Federation configuration
 const FEDERATION_ENABLED = process.env.FEDERATION_ENABLED === 'true';
@@ -970,6 +978,10 @@ const passwordGuessLimiter = accountLimit({ max: 10, skipSuccessfulRequests: tru
 // The same routes, right or wrong: comparing a password is slow on purpose.
 const passwordCheckLimiter = [accountLimit({ max: RATE_LIMIT_LOGIN_MAX }), passwordGuessLimiter];
 
+// The PIN of hidden waves (v2.185.10 [SECURITY]): four characters, and there was
+// no limit on guessing them.
+const ghostPinLimiter = accountLimit({ max: 10, skipSuccessfulRequests: true });
+
 const renewLimiter = accountLimit({ max: RATE_LIMIT_LOGIN_MAX });
 const communityJoinLimiter = accountLimit({ max: RATE_LIMIT_LOGIN_MAX });
 
@@ -1114,21 +1126,10 @@ const crawlLimiter = rateLimit({
 // spamming a single email from many IPs is still capped by the email limit).
 // express-rate-limit keys on IP. RSVP also needs a limit keyed on the email
 // address, so rotating IPs can't be used to spam one event or one inbox.
-// Small in-memory window; sweeps itself so the map can't grow without bound.
-const keyedRateLimits = new Map();
+// Small in-memory windows, bounded in number.
+const keyedRateLimits = new RateWindows({ maxKeys: 10000 });
 function consumeRateLimit(key, max, windowMs) {
-  const now = Date.now();
-  if (keyedRateLimits.size > 10000) {
-    for (const [k, v] of keyedRateLimits) if (v.resetAt <= now) keyedRateLimits.delete(k);
-  }
-  const entry = keyedRateLimits.get(key);
-  if (!entry || entry.resetAt <= now) {
-    keyedRateLimits.set(key, { count: 1, resetAt: now + windowMs });
-    return true;
-  }
-  if (entry.count >= max) return false;
-  entry.count += 1;
-  return true;
+  return keyedRateLimits.hit(key, max, windowMs);
 }
 
 const publicRsvpLimiter = rateLimit({
@@ -1234,7 +1235,7 @@ function createSession(userId, token, req) {
   const familyId = typeof decoded.fam === 'string' ? decoded.fam : null;
 
   // Privacy hardening: anonymize IP and truncate UA
-  const rawIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'Unknown';
+  const rawIp = requestAddress(req);
   const rawUserAgent = req.headers['user-agent'] || 'Unknown';
   const anonIp = anonymizeIP(rawIp) || 'Unknown';
   const truncatedUA = truncateUserAgent(rawUserAgent);
@@ -1593,7 +1594,7 @@ function decryptEmail(encrypted, iv) {
 
 // Get request metadata for activity logging (with privacy protection)
 function getRequestMeta(req) {
-  const rawIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || req.connection?.remoteAddress;
+  const rawIp = requestAddress(req);
   const rawUserAgent = req.headers['user-agent'] || 'Unknown';
 
   return {
@@ -1605,7 +1606,7 @@ function getRequestMeta(req) {
 // Get raw request metadata (for internal use where full data is needed)
 function getRequestMetaRaw(req) {
   return {
-    ip: req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || req.connection?.remoteAddress,
+    ip: requestAddress(req),
     userAgent: req.headers['user-agent'] || 'Unknown'
   };
 }
@@ -2454,12 +2455,11 @@ async function getLocationFromIP(ip) {
   }
 }
 
-// Get client IP from request (handles proxies)
-function getClientIP(req) {
-  return req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
-         req.headers['x-real-ip'] ||
-         req.connection?.remoteAddress ||
-         req.ip;
+// Whose address a request or a socket came from (v2.185.10 [SECURITY]): the
+// nearest one that isn't a trusted proxy's, by Express's own setting. Never
+// read X-Forwarded-For by hand: its first entry is whatever the client wrote.
+function requestAddress(req) {
+  return clientAddress(req, app.get('trust proxy fn'));
 }
 
 // Detect embed URLs in content and return metadata
@@ -4315,13 +4315,6 @@ class Database {
         // Deleted messages are never unread (nothing to read)
         const isUnread = m.deleted ? false : (userId ? !readBy.includes(userId) && m.authorId !== userId : false);
 
-        // Get broken-out wave title if applicable
-        let brokenOutToTitle = null;
-        if (m.brokenOutTo) {
-          const brokenOutWave = this.waves.waves.find(w => w.id === m.brokenOutTo);
-          brokenOutToTitle = brokenOutWave?.title || null;
-        }
-
         return {
           ...m,
           sender_name: author?.displayName || 'Unknown',
@@ -4335,7 +4328,6 @@ class Database {
           edited_at: m.editedAt,
           deleted_at: m.deletedAt || null,
           is_unread: isUnread,
-          brokenOutToTitle,
         };
       })
       .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
@@ -5593,6 +5585,8 @@ const crewMembership = {
 
 // ============ Express App ============
 const app = express();
+// Before any route: a handler that fails later answers 500 (v2.185.10).
+catchAsyncHandlers(app);
 // Express shows an error's stack to whoever caused it unless this says
 // production, and it takes no NODE_ENV to mean development (v2.185.9).
 if (!DEVELOPMENT_SERVER) app.set('env', 'production');
@@ -5672,7 +5666,12 @@ if (!ALLOWED_ORIGINS && !DEVELOPMENT_SERVER) {
 app.use(express.json({ limit: '512kb' })); // Increased from 100kb to support federation message padding (v2.28.0)
 
 app.use('/api/', apiLimiter);
-app.set('trust proxy', 1);
+// How many proxies stand in front, or their addresses (TRUST_PROXY, default 1).
+{
+  const trust = parseTrustProxy(process.env.TRUST_PROXY);
+  if (trust.error) refuseToStart([`FATAL: ${trust.error}`]);
+  app.set('trust proxy', trust.value);
+}
 
 // Serve uploaded files (avatars, etc.) with cross-origin headers for dev mode.
 //
@@ -6135,8 +6134,72 @@ function authenticateToken(req, res, next) {
       });
     }
 
+    // v2.185.10 [SECURITY]: here, so that no route about a wave can forget it.
+    if (hiddenFromLogin(req)) {
+      return res.status(403).json({ error: 'This is hidden. Enter your Ghost Protocol PIN to open it.', code: 'GHOST_LOCKED' });
+    }
+
     next();
   });
+}
+
+// ============ Hidden waves (v2.27.0, v2.185.10) ============
+// The PIN was asked for by the list of hidden waves and by nothing else: a wave
+// opened by its id, a search and the video feed all showed what was in them.
+
+/** One login of one person: its requests and its socket have the same. */
+function loginKey(userId, login) {
+  return `${userId}:${login || 'login'}`;
+}
+const loginOf = (req) => loginKey(req.user.userId, currentFamilyId(req) || req.sessionId);
+
+// Keys are looked after in the background, for hidden waves too, and say
+// nothing of what a wave holds.
+const WAVE_ROUTE = /^\/api\/waves\/:(?:id|waveId)(?:\/|$)/;
+const WAVE_KEY_ROUTE = /^\/api\/waves\/:(?:id|waveId)\/(?:keys?|key-request|key-grant|key-grant-remote|participants\/keys|encryption-status)(?:\/|$)/;
+const PING_ROUTE = /^\/api\/(?:pings|messages)\/:(?:id|pingId)(?:\/|$)/;
+// Things that belong to a wave and have addresses of their own (review round 2).
+const WAVE_OF = [
+  [PING_ROUTE, (id) => db.getPing?.(id)?.waveId],
+  [/^\/api\/(?:admin\/)?events\/:(?:id|eventId)(?:\/|$)/, (id) => db.getEvent?.(id)?.waveId],
+  [/^\/api\/broadcasts\/:id(?:\/|$)/, (id) => db.getBroadcast?.(id)?.wave_id],
+  [/^\/api\/watch-parties\/:id$/, (id) => db.getWatchParty?.(id)?.waveId],
+  [/^\/api\/webhooks\/:webhookId(?:\/|$)/, (id) => db.getWaveWebhook?.(id)?.waveId],
+  [/^\/api\/incoming-webhooks\/:id$/, (id) => db.db?.prepare('SELECT wave_id FROM incoming_webhooks WHERE id = ?').get(id)?.wave_id],
+];
+/** An id as given and as the handlers clean it: whichever of the two they use. */
+const bothForms = (id) => [id, sanitizeInput(id)];
+
+/** Every wave a request names: in its route, its query or its body. */
+function wavesNamed(req, route) {
+  const named = [];
+  const { id, pingId, eventId, webhookId, waveId } = req.params || {};
+  if (WAVE_ROUTE.test(route)) named.push(id ?? waveId);
+  if (waveId) named.push(waveId);
+  // Round 3: the id was looked up as given, so one with a space before it, which
+  // the handlers trim, was nobody's here and the real thing's there.
+  for (const [pattern, waveOf] of WAVE_OF) if (pattern.test(route)) named.push(...bothForms(id ?? pingId ?? eventId ?? webhookId).map(waveOf));
+  for (const from of [req.query, req.body]) {
+    if (!from || typeof from !== 'object') continue;
+    for (const key of ['waveId', 'wave_id', 'thread_id', 'wave']) named.push(...[].concat(from[key] ?? []).filter(id => typeof id === 'string'));
+  }
+  return named.filter(Boolean).flatMap(bothForms);
+}
+
+/**
+ * Whether this request is about a wave its person has hidden, from a login
+ * that hasn't entered the PIN. By the route's own pattern and values, as the
+ * handler will read them. One that has entered it stays open by being used.
+ */
+function hiddenFromLogin(req) {
+  const route = req.route?.path;
+  if (typeof route !== 'string' || WAVE_KEY_ROUTE.test(route) || route.startsWith('/api/e2ee/')) return false;
+  return wavesNamed(req, route).some(id => isHiddenFor(req.user.userId, id)) && !ghostUnlocks.use(loginOf(req));
+}
+
+/** For lists that go across waves: is this one hidden, and the PIN not entered? */
+function lockedFor(req, waveId) {
+  return isHiddenFor(req.user.userId, waveId) && !ghostUnlocks.isOpen(loginOf(req));
 }
 
 // ============ Bot Authentication Middleware (v2.1.0) ============
@@ -6300,7 +6363,7 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
       token,
       refreshToken: creds.refreshToken,
       sessionExpiresAt: creds.sessionExpiresAt || null,
-      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: user.preferences || {}, birthday: user.birthday, birthdayVisibility: user.birthdayVisibility },
+      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: withoutPin(user.preferences) || {}, birthday: user.birthday, birthdayVisibility: user.birthdayVisibility },
     });
   } catch (err) {
     console.error('Registration error:', err);
@@ -6403,7 +6466,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       refreshToken: creds.refreshToken,
       sessionExpiresAt: creds.sessionExpiresAt || null,
       requirePasswordChange,
-      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: 'online', isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: user.preferences || {}, birthday: user.birthday, birthdayVisibility: user.birthdayVisibility },
+      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: 'online', isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: withoutPin(user.preferences) || {}, birthday: user.birthday, birthdayVisibility: user.birthdayVisibility },
     });
   } catch (err) {
     console.error('Login error:', err);
@@ -6415,7 +6478,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
 app.get('/api/auth/me', authenticateToken, (req, res) => {
   const user = db.findUserById(req.user.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
-  res.json({ id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: user.preferences || {}, accountStatus: user.accountStatus || 'active', birthday: user.birthday, birthdayVisibility: user.birthdayVisibility,
+  res.json({ id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: withoutPin(user.preferences) || {}, accountStatus: user.accountStatus || 'active', birthday: user.birthday, birthdayVisibility: user.birthdayVisibility,
     // The client decides how to ask for step-up by these (v2.108.0): an account
     // from another server confirms at its home node, not with a password here.
     isCrossPort: !!(user.is_cross_port || user.isCrossPort), homeNode: user.home_node || user.homeNode || null });
@@ -7071,7 +7134,7 @@ app.post('/api/auth/token/refresh', refreshLimiter, async (req, res) => {
       avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null,
       nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin,
       role: user.role || (user.isAdmin ? 'admin' : 'user'),
-      preferences: resolvePreferences(user), preferenceOverrides: user.preferences || {},
+      preferences: resolvePreferences(user), preferenceOverrides: withoutPin(user.preferences) || {},
     },
   });
 });
@@ -7156,7 +7219,7 @@ app.post('/api/auth/refresh', authenticateToken, passwordCheckLimiter, async (re
       refreshToken: creds.refreshToken,
       sessionExpiresAt: creds.sessionExpiresAt || null,
       sessionDuration,
-      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: user.preferences || {} },
+      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: withoutPin(user.preferences) || {} },
     });
   } catch (err) {
     console.error('Session refresh error:', err);
@@ -7311,7 +7374,7 @@ app.post('/api/auth/renew', authenticateToken, renewLimiter, async (req, res) =>
 
     res.json({
       token: newToken,
-      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: user.preferences || {} }
+      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: withoutPin(user.preferences) || {} }
     });
   } catch (err) {
     console.error('Auto-renew error:', err);
@@ -7428,7 +7491,7 @@ app.post('/api/auth/reauth', passwordCheckLimiter, async (req, res) => {
       refreshToken: creds.refreshToken,
       sessionExpiresAt: creds.sessionExpiresAt || null,
       sessionDuration,
-      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: user.preferences || {} }
+      user: { id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, bio: user.bio || null, nodeName: user.nodeName, status: user.status, isAdmin: user.isAdmin, role: user.role || (user.isAdmin ? 'admin' : 'user'), preferences: resolvePreferences(user), preferenceOverrides: withoutPin(user.preferences) || {} }
     });
   } catch (err) {
     console.error('Re-auth error:', err);
@@ -7553,7 +7616,9 @@ const accountLimiter = rateLimit({
 });
 
 // Export user data (GDPR data portability)
-app.get('/api/account/export', authenticateToken, accountLimiter, (req, res) => {
+// Everything someone ever wrote, hidden waves included, so it takes the password
+// (v2.185.10 [SECURITY]): a login left open is not enough.
+app.get('/api/account/export', authenticateToken, requireStepUp, accountLimiter, (req, res) => {
   try {
     if (!db.exportUserData) {
       return res.status(501).json({ error: 'Data export not available' });
@@ -8534,7 +8599,7 @@ app.post('/api/auth/mfa/verify', mfaLimiter, (req, res) => {
         avatar: user.avatar,
         avatarUrl: user.avatarUrl || null,
         role: user.role,
-        preferences: user.preferences,
+        preferences: withoutPin(user.preferences),
         bio: user.bio,
         email: user.email,
         requirePasswordChange: user.require_password_change === 1
@@ -9062,6 +9127,7 @@ app.post('/api/e2ee/keys/reset', authenticateToken, (req, res) => {
   try {
     const userId = req.user.userId;
     const sharing = e2eeSharingNodesFor(userId); // before its wave keys go
+    let afterReset = null;
 
     // The wipe and the allies' notice of it commit together (CORTEX-FED-002).
     commitWithOutbox(() => {
@@ -9070,8 +9136,11 @@ app.post('/api/e2ee/keys/reset', authenticateToken, (req, res) => {
       // A waiting recovery key or keypair wraps the keys being wiped (v2.146.1).
       db.db.prepare("DELETE FROM credential_handovers WHERE subject_id = ? AND kind IN ('e2ee-recovery-key', 'e2ee-keypair')").run(userId);
       db.db.prepare('DELETE FROM wave_encryption_keys WHERE user_id = ?').run(userId);
+      const tables = db.deleteGmKeysFor(userId); // v2.185.10: they open with the keypair being wiped
+      if (tables.length) afterReset = () => tellGmsOf(tables);
       announceKeyChange(userId, sharing);
     });
+    afterReset?.();
 
     if (db.logActivity) db.logActivity(userId, 'e2ee_keys_self_reset', 'user', userId, getRequestMeta(req));
 
@@ -9128,6 +9197,7 @@ const STATEMENT_ERRORS = {
   NO_KEYS: [400, 'Set up encryption first.'],
   NOT_CURRENT_KEY: [409, 'Your encryption key changed on another device meanwhile. Try again.'],
   WAVE_KEYS_CHANGED: [409, 'You were given a wave key meanwhile. Try again.'],
+  GM_KEYS_CHANGED: [409, 'Your GM keys changed meanwhile, or this page is from an older version. Reload it and try again.'],
   KEY_RECORDS_STALE: [409, 'Your record of keys changed on another device meanwhile. Try again.'],
   CONTACTS_STALE: [409, 'Your contacts changed on another device meanwhile. Try again.'],
 };
@@ -9209,9 +9279,11 @@ app.post('/api/e2ee/identity', authenticateToken, (req, res) => {
   }
 });
 
-// Every wrapped wave key you hold, for rewrapping when you replace your keys.
+// Every wrapped wave key you hold, for rewrapping when you replace your keys,
+// and every GM key (v2.185.10): replacing your keys used to leave those sealed
+// to the old keypair, for good.
 app.get('/api/e2ee/wave-keys', authenticateToken, (req, res) => {
-  res.json({ keys: db.getAllWaveKeyRowsForUser(req.user.userId) });
+  res.json({ keys: db.getAllWaveKeyRowsForUser(req.user.userId), gmKeys: db.getAllGmKeyRowsForUser(req.user.userId) });
 });
 
 /**
@@ -9226,7 +9298,7 @@ app.post('/api/e2ee/keys/replace', authenticateToken, (req, res) => {
     const userId = req.user.userId;
     const identity = db.getIdentity(userId);
     if (!identity) return res.status(404).json({ error: 'No identity yet', code: 'NO_IDENTITY' });
-    const { publicKey, encryptedPrivateKey, salt, waveKeys, keyRecords, contacts } = req.body || {};
+    const { publicKey, encryptedPrivateKey, salt, waveKeys, gmKeys = null, keyRecords, contacts } = req.body || {};
     if (!keyStatements.p384Key(publicKey) || !isB64(encryptedPrivateKey, 4000) || !isB64(salt, 64)) {
       return res.status(400).json({ error: 'Invalid keys' });
     }
@@ -9244,6 +9316,13 @@ app.post('/api/e2ee/keys/replace', authenticateToken, (req, res) => {
         && (k.format === 1 || k.format === 2))))) {
       return res.status(400).json({ error: 'Invalid wave keys' });
     }
+    // Each GM key the same way. An app from before v2.185.10 sends none; if
+    // there are any, applyKeyStatement refuses rather than lose them.
+    if (gmKeys !== null && (!Array.isArray(gmKeys) || gmKeys.length > 20000 || !gmKeys.every(k =>
+      k && typeof k.waveId === 'string' && Number.isInteger(k.version)
+        && (k.drop === true || (WRAPPED_KEY.test(k.encryptedKey || '') && KEY_NONCE.test(k.nonce || '')))))) {
+      return res.status(400).json({ error: 'Invalid GM keys' });
+    }
     const blob = (b) => b === null || b === undefined ? null
       : (isB64(b.encryptedData, 1024 * 1024) && isB64(b.nonce, 32) && Number.isInteger(b.expectedVersion) ? b : false);
     const records = blob(keyRecords);
@@ -9259,6 +9338,7 @@ app.post('/api/e2ee/keys/replace', authenticateToken, (req, res) => {
         keys: { publicKey, encryptedPrivateKey, salt },
         recovery,
         waveKeys,
+        gmKeys: gmKeys || [],
         keyRecords: records,
         contacts: contactList,
       });
@@ -9457,7 +9537,7 @@ app.put('/api/profile', authenticateToken, (req, res) => {
   const user = db.updateUser(req.user.userId, updates);
   if (!user) return res.status(404).json({ error: 'User not found' });
 
-  res.json({ id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, preferences: user.preferences, bio: user.bio, birthday: user.birthday, birthdayVisibility: user.birthdayVisibility });
+  res.json({ id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, preferences: withoutPin(user.preferences), bio: user.bio, birthday: user.birthday, birthdayVisibility: user.birthdayVisibility });
 });
 
 // Get public profile for any user (local or federated)
@@ -9947,40 +10027,20 @@ app.get('/api/media/:filename', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'Media not found' });
     }
 
-    const stat = fs.statSync(filepath);
-    const fileSize = stat.size;
-
-    const range = req.headers.range;
-
-    if (range) {
-      // HTTP Range request for seeking
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      const chunkSize = (end - start) + 1;
-
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': chunkSize,
-        'Content-Type': contentType,
-      });
-
-      const stream = fs.createReadStream(filepath, { start, end });
-      stream.pipe(res);
-    } else {
-      // Full file request
-      res.writeHead(200, {
-        'Content-Length': fileSize,
-        'Content-Type': contentType,
-        'Accept-Ranges': 'bytes',
-      });
-
-      fs.createReadStream(filepath).pipe(res);
-    }
+    // Express's own file sender (v2.185.10 [SECURITY]): it judges the range
+    // before answering, and hears of a file that can't be read. Streamed by
+    // hand, one such file ended the process.
+    res.sendFile(filename, { root: MEDIA_DIR, cacheControl: false, headers: { 'Content-Type': contentType, 'Cache-Control': 'private, no-cache' } }, (err) => {
+      if (!err || err.code === 'ECONNABORTED' || res.writableEnded) return; // sent, or they stopped listening
+      if (res.headersSent) return res.destroy();
+      const status = err.status === 416 ? 416 : err.status === 404 ? 404 : 500;
+      if (status === 500) console.error('Media streaming error:', err.code || err.message);
+      res.removeHeader('Content-Type');
+      res.status(status).json({ error: status === 416 ? 'No such part of that file' : status === 404 ? 'Media not found' : 'Failed to stream media' });
+    });
   } catch (err) {
     console.error('Media streaming error:', err);
-    res.status(500).json({ error: 'Failed to stream media' });
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
   }
 });
 
@@ -10232,7 +10292,7 @@ function resolvePreferences(user) {
     if (instanceDefaults[key] !== undefined) resolved[key] = instanceDefaults[key];
   }
   // User overrides win, including nested objects the admin has no say over (crawlBar, videoFeed)
-  return { ...resolved, ...overrides };
+  return withoutPin({ ...resolved, ...overrides });
 }
 
 app.put('/api/profile/preferences', authenticateToken, (req, res) => {
@@ -10335,7 +10395,7 @@ app.put('/api/profile/preferences', authenticateToken, (req, res) => {
   }
 
   // Return what the client should actually apply, not just the stored overrides
-  res.json({ success: true, preferences: resolvePreferences({ preferences: updatedPreferences }), preferenceOverrides: updatedPreferences });
+  res.json({ success: true, preferences: resolvePreferences({ preferences: updatedPreferences }), preferenceOverrides: withoutPin(updatedPreferences) });
 });
 
 // Default notification preferences
@@ -10440,7 +10500,11 @@ app.get('/api/notifications', authenticateToken, (req, res) => {
     type: type || null,
     limit: parseInt(limit, 10),
     offset: parseInt(offset, 10)
-  });
+  // About a hidden wave, no more than the push said, until the PIN is entered (v2.185.10).
+  }).map(n => (lockedFor(req, n.waveId) ? {
+    ...n, ...quietIfHidden(req.user.userId, n), preview: null, waveTitle: null,
+    actorId: null, actorHandle: null, actorDisplayName: null, actorAvatar: null, actorAvatarUrl: null,
+  } : n));
 
   res.json({ notifications });
 });
@@ -10700,9 +10764,7 @@ app.get('/api/admin/client-versions', authenticateToken, (req, res) => {
   res.json({ since, days: CLIENT_VERSION_WINDOW_DAYS, serverVersion: VERSION, versions: db.clientVersionCounts ? db.clientVersionCounts(since) : [] });
 });
 
-setInterval(() => {
-  try { db.pruneClientVersions?.(new Date(Date.now() - 90 * 86400000).toISOString()); } catch { /* next time */ }
-}, 6 * 3600 * 1000).unref();
+jobs.every('client versions', () => db.pruneClientVersions?.(new Date(Date.now() - 90 * 86400000).toISOString()), 6 * 3600 * 1000);
 
 // ============ FCM Push Notifications (Capacitor Mobile App v2.31.0) ============
 
@@ -12337,7 +12399,7 @@ function watchPartyView(party) {
 app.get('/api/jellyfin/watch-parties/active', authenticateToken, (req, res) => {
   try {
     const parties = db.getActiveWatchPartyWaveIds()
-      .filter(waveId => canAccessWaveFromCache(waveId, req.user.userId))
+      .filter(waveId => canAccessWaveFromCache(waveId, req.user.userId) && !lockedFor(req, waveId))
       .map(waveId => db.getActiveWatchPartyForWave(waveId))
       .filter(Boolean)
       .map(watchPartyView);
@@ -14058,7 +14120,7 @@ app.get('/api/crawl/weather', authenticateToken, crawlLimiter, async (req, res) 
 
   // Try IP geolocation if no user location
   if (!location) {
-    const clientIP = getClientIP(req);
+    const clientIP = requestAddress(req);
     location = await getLocationFromIP(clientIP);
   }
 
@@ -14171,7 +14233,7 @@ app.get('/api/crawl/all', authenticateToken, crawlLimiter, async (req, res) => {
 
         // Try IP geolocation if no user location
         if (!location) {
-          const clientIP = getClientIP(req);
+          const clientIP = requestAddress(req);
           location = await getLocationFromIP(clientIP);
         }
 
@@ -14679,7 +14741,7 @@ app.get('/api/admin/events', authenticateToken, (req, res) => {
   const events = db.getAllEvents({
     limit: Math.max(parseInt(limit, 10) || 50, 1),
     offset: Math.max(parseInt(offset, 10) || 0, 0),
-    visible: event => canReadEvent(event, admin.id),
+    visible: event => canReadEvent(event, admin.id) && !lockedFor(req, event.waveId),
   });
 
   res.json({ events });
@@ -14928,7 +14990,8 @@ app.get('/api/events', authenticateToken, (req, res) => {
       ? scope.split(',').filter(s => ['server','personal','wave'].includes(s))
       : ['server', 'personal', 'wave'];
 
-    const events = db.getEventsForRange(req.user.userId, { from, to, scopes, category: category || null });
+    const events = db.getEventsForRange(req.user.userId, { from, to, scopes, category: category || null })
+      .filter(e => !lockedFor(req, e.waveId));
     res.json({ events });
   } catch (err) {
     console.error('Get events error:', err);
@@ -14976,7 +15039,8 @@ app.get('/api/events/feed.ics', (req, res) => {
       from: from.toISOString().slice(0, 10),
       to:   to.toISOString().slice(0, 10),
       scopes: ['server', 'personal', 'wave'],
-    });
+      // Another program shows this, and can't be asked for a PIN (v2.185.10).
+    }).filter(e => !isHiddenFor(user.id, e.waveId));
     const ics = buildICS(events, 'Cortex Calendar');
     res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
@@ -15825,7 +15889,11 @@ app.get('/api/admin/bots', authenticateToken, (req, res) => {
     const limit = Math.min(parseInt(req.query.limit) || 50, 100);
     const offset = parseInt(req.query.offset) || 0;
 
-    const bots = db.getAllBots({ status, limit, offset });
+    const bots = db.getAllBots({ status, limit, offset }).map(bot => {
+      const waves = bot.wave_titles ? db.getBotPermissions(bot.id) : [];
+      if (!waves.some(p => lockedFor(req, p.wave_id))) return bot;
+      return { ...bot, wave_titles: waves.map(p => (lockedFor(req, p.wave_id) ? HIDDEN_TITLE : p.wave_title)).filter(Boolean).join(', ') };
+    });
     const totalCount = db.db.prepare('SELECT COUNT(*) as count FROM bots').get().count;
 
     res.json({ bots, count: bots.length, total: totalCount });
@@ -15871,6 +15939,7 @@ app.get('/api/admin/bots/:id', authenticateToken, (req, res) => {
       permissions = db.getBotPermissions(botId);
     }
 
+    permissions = permissions.map(p => (lockedFor(req, p.wave_id ?? p.waveId) ? { ...p, wave_title: HIDDEN_TITLE, waveTitle: undefined } : p));
     res.json({ bot: { ...bot, isTokenBot: botId.startsWith('bot-token-'), permissions } });
   } catch (err) {
     console.error('Get bot error:', err);
@@ -16445,7 +16514,7 @@ app.get('/api/admin/posting-tokens', authenticateToken, (req, res) => {
   try {
     const admin = db.findUserById(req.user.userId);
     if (!requireRole(admin, ROLES.ADMIN, res)) return;
-    const tokens = db.getAllWaveTokens();
+    const tokens = db.getAllWaveTokens().map(k => (lockedFor(req, k.wave_id ?? k.waveId) ? { ...k, wave_title: HIDDEN_TITLE } : k));
     res.json({ tokens });
   } catch (err) {
     console.error('Admin get posting tokens error:', err);
@@ -18507,7 +18576,7 @@ app.get('/api/admin/portal/waves', authenticateToken, (req, res) => {
       WHERE (encrypted = 0 OR encrypted IS NULL)
         AND (is_profile_wave IS NULL OR is_profile_wave = 0)
       ORDER BY title ASC
-    `).all().filter(w => canAccessWaveFromCache(w.id, admin.id))
+    `).all().filter(w => canAccessWaveFromCache(w.id, admin.id) && !lockedFor(req, w.id))
       .filter(w => { const full = db.getWave(w.id); return !isWaveCopy(full) || full.federationAudience === 'everyone'; });
     res.json({ waves });
   } catch (err) {
@@ -18522,7 +18591,8 @@ app.get('/api/admin/portal', authenticateToken, (req, res) => {
     const admin = db.findUserById(req.user.userId);
     if (!requireRole(admin, ROLES.ADMIN, res)) return;
     const waves = db.getPortalWaves();
-    res.json({ waves: waves.map(w => ({
+    // One this admin has hidden isn't named here either (v2.185.10).
+    res.json({ waves: waves.map(w => (lockedFor(req, w.wave_id) ? { ...w, label: null, title: HIDDEN_TITLE, topic: null, slug: null } : w)).map(w => ({
       waveId: w.wave_id,
       label: w.label,
       title: w.title,
@@ -18779,6 +18849,8 @@ app.get('/api/share/:pingId', async (req, res) => {
     }
   }
 
+  // Opening it asks for the PIN; until then it has no name (v2.185.10).
+  const quiet = !isPublic && isHiddenFor(signedInViewer(req), wave.id);
   const shown = {
     id: ping.id,
     content: isPublic ? ping.content : null,
@@ -18789,10 +18861,10 @@ app.get('/api/share/:pingId', async (req, res) => {
     droplet: shown, // Legacy alias
     wave: {
       id: wave.id,
-      title: wave.title,
+      title: quiet ? '' : wave.title,
       privacy: wave.privacy,
     },
-    author: {
+    author: quiet ? null : {
       displayName: author?.displayName || author?.display_name || 'Unknown',
       handle: author?.handle,
       avatarUrl: isPublic ? (author?.avatarUrl || author?.avatar_url) : null,
@@ -18947,11 +19019,21 @@ app.post('/api/reports', authenticateToken, reportLimiter, (req, res) => {
     return res.status(400).json({ error: 'Invalid reason. Must be: spam, harassment, inappropriate, or other' });
   }
 
+  // v2.185.10 [SECURITY]: only what they can read, and not a hidden wave before
+  // the PIN. Any id was taken, and their list of reports then showed what it was.
+  if (typeof targetId !== 'string') return res.status(400).json({ error: 'Invalid target' });
+  const target = sanitizeInput(targetId);
+  if (type !== 'user') {
+    const waveId = type === 'wave' ? target : db.getPing?.(target)?.waveId;
+    if (!waveId || !canAccessWaveFromCache(waveId, req.user.userId)) return res.status(404).json({ error: 'Not found' });
+    if (lockedFor(req, waveId)) return res.status(403).json({ error: 'This is hidden. Enter your Ghost Protocol PIN to open it.', code: 'GHOST_LOCKED' });
+  }
+
   // Create report
   const report = db.createReport(
     req.user.userId,
     sanitizeInput(type),
-    sanitizeInput(targetId),
+    target,
     sanitizeInput(reason),
     sanitizeInput(details || '')
   );
@@ -18959,9 +19041,20 @@ app.post('/api/reports', authenticateToken, reportLimiter, (req, res) => {
   res.json({ success: true, reportId: report.id });
 });
 
+/**
+ * A report as this person may see it: without what was reported while that is
+ * in a wave they have hidden and not opened. Its reporter also needs to be able
+ * to read the wave now; staff handling reports see what was reported.
+ */
+function reportView(req, report, { own = false } = {}) {
+  const waveId = report.type === 'wave' ? report.targetId : report.context?.waveId;
+  if (!waveId || (!lockedFor(req, waveId) && (!own || canAccessWaveFromCache(waveId, req.user.userId)))) return report;
+  return { ...report, context: {} };
+}
+
 // Get user's own submitted reports
 app.get('/api/reports', authenticateToken, (req, res) => {
-  const reports = db.getReportsByUser(req.user.userId);
+  const reports = db.getReportsByUser(req.user.userId).map(r => reportView(req, r, { own: true }));
   res.json({ reports, count: reports.length });
 });
 
@@ -19106,6 +19199,7 @@ app.get('/api/admin/reports', authenticateToken, (req, res) => {
   } else {
     reports = db.getReports({ limit, offset });
   }
+  reports = reports.map(r => reportView(req, r));
 
   res.json({ reports, count: reports.length });
 });
@@ -19140,7 +19234,7 @@ app.post('/api/admin/reports/:id/resolve', authenticateToken, (req, res) => {
     });
   }
 
-  res.json({ success: true, report: updatedReport });
+  res.json({ success: true, report: reportView(req, updatedReport) });
 });
 
 // Dismiss report (moderator+)
@@ -19169,7 +19263,7 @@ app.post('/api/admin/reports/:id/dismiss', authenticateToken, (req, res) => {
     });
   }
 
-  res.json({ success: true, report: updatedReport });
+  res.json({ success: true, report: reportView(req, updatedReport) });
 });
 
 // Issue warning to user (moderator+)
@@ -19827,6 +19921,7 @@ app.post('/api/admin/users/:id/reset-encryption', authenticateToken, (req, res) 
     }
 
     const sharing = e2eeSharingNodesFor(targetUserId); // v2.152.0, before their wave keys go
+    let afterReset = null;
 
     // Wipe all encryption keys for the user; the allies' notice of it commits
     // with the wipe (CORTEX-FED-002).
@@ -19836,8 +19931,11 @@ app.post('/api/admin/users/:id/reset-encryption', authenticateToken, (req, res) 
       // A waiting recovery key or keypair wraps the keys being wiped (v2.146.1).
       db.db.prepare("DELETE FROM credential_handovers WHERE subject_id = ? AND kind IN ('e2ee-recovery-key', 'e2ee-keypair')").run(targetUserId);
       db.db.prepare('DELETE FROM wave_encryption_keys WHERE user_id = ?').run(targetUserId);
+      const tables = db.deleteGmKeysFor(targetUserId); // v2.185.10: they open with the keypair being wiped
+      if (tables.length) afterReset = () => tellGmsOf(tables);
       announceKeyChange(targetUserId, sharing);
     });
+    afterReset?.();
 
     if (db.logModerationAction) db.logModerationAction(admin.id, 'reset_encryption', 'user', targetUserId, reason.trim());
     if (db.logActivity) db.logActivity(admin.id, 'admin_reset_encryption', 'user', targetUserId, getRequestMeta(req));
@@ -20211,6 +20309,15 @@ app.get('/api/admin/moderation-log/:targetType/:targetId', authenticateToken, (r
   res.json({ logs, count: logs.length });
 });
 
+/** An activity log row, saying of a wave this person has hidden and not opened only that something was done. */
+function activityView(req, row) {
+  const waveId = row.resource_type === 'wave' ? row.resource_id
+    : row.metadata?.waveId || (row.resource_type === 'ping' ? db.getPing?.(row.resource_id)?.waveId : null);
+  if (!waveId || !lockedFor(req, waveId)) return row;
+  const { ip, userAgent } = row.metadata || {};
+  return { ...row, metadata: { ip, userAgent } };
+}
+
 // Get activity log (moderator+)
 app.get('/api/admin/activity-log', authenticateToken, (req, res) => {
   const user = db.findUserById(req.user.userId);
@@ -20237,7 +20344,7 @@ app.get('/api/admin/activity-log', authenticateToken, (req, res) => {
       offset
     });
 
-    res.json(result);
+    res.json({ ...result, activities: result.activities.map(a => activityView(req, a)) });
   } catch (err) {
     console.error('Activity log error:', err);
     res.status(500).json({ error: 'Failed to retrieve activity log' });
@@ -20277,7 +20384,7 @@ app.get('/api/admin/activity-log/user/:userId', authenticateToken, (req, res) =>
   const limit = Math.min(parseInt(req.query.limit) || 50, 200);
 
   try {
-    const activities = db.getUserActivityLog(targetUserId, limit);
+    const activities = db.getUserActivityLog(targetUserId, limit).map(a => activityView(req, a));
     res.json({ activities, count: activities.length });
   } catch (err) {
     console.error('User activity log error:', err);
@@ -21540,8 +21647,8 @@ function runKeyRotation({ force = false } = {}) {
 }
 
 if (FEDERATION_ENABLED) {
-  setInterval(() => { runKeyRotation(); }, Math.min(FEDERATION_KEY_RETRY_MS, 60 * 1000));
-  setTimeout(() => { runKeyRotation(); }, 5000);
+  jobs.every('federation keys', runKeyRotation, Math.min(FEDERATION_KEY_RETRY_MS, 60 * 1000));
+  setTimeout(() => jobs.run('federation keys', runKeyRotation), 5000);
 }
 
 // Start replacing our key. Nothing changes for any ally until it has the new one.
@@ -24760,7 +24867,7 @@ app.get('/api/feed/videos', authenticateToken, feedLimiter, (req, res) => {
     const cursor = req.query.cursor ? sanitizeInput(req.query.cursor) : null;
     const seed = req.query.seed ? parseInt(req.query.seed) : null;
 
-    const result = db.getVideoFeedForUser(userId, limit, cursor, seed);
+    const result = db.getVideoFeedForUser(userId, limit, cursor, seed, { skipWave: (id) => isHiddenFor(userId, id) });
 
     res.json(result);
   } catch (error) {
@@ -24939,6 +25046,10 @@ app.post('/api/profile/videos/:id/reply', authenticateToken, (req, res) => {
     if (!result.success) {
       return res.status(400).json({ error: result.error });
     }
+    // Nothing was written: this names the conversation there already is.
+    if (result.existingWave && lockedFor(req, result.wave?.id)) {
+      return res.status(403).json({ error: 'This is hidden. Enter your Ghost Protocol PIN to open it.', code: 'GHOST_LOCKED' });
+    }
 
     // Sync participation cache after wave creation (v2.21.0)
     if (result.wave?.id && !result.existingWave) {
@@ -25006,7 +25117,7 @@ app.get('/api/waves/active-calls', authenticateToken, (req, res) => {
   for (const room of voiceRoster.roomNames()) {
     const kind = classifyRoom(room);
     if (kind?.kind !== 'wave') continue;
-    if (!db.getWave(kind.waveId) || !canAccessWaveFromCache(kind.waveId, userId)) continue;
+    if (!db.getWave(kind.waveId) || !canAccessWaveFromCache(kind.waveId, userId) || lockedFor(req, kind.waveId)) continue;
     const participants = voiceRoster.participants(room);
     calls.push({ waveId: kind.waveId, participantCount: participants.length, participants: participants.map(p => p.identity) });
   }
@@ -25020,9 +25131,8 @@ app.get('/api/waves', authenticateToken, (req, res) => {
 
   // Ghost Protocol verification required for hidden waves (v2.27.0)
   if (showHidden) {
-    const ghostVerifiedAt = ghostVerifications.get(req.user.userId);
-    if (!ghostVerifiedAt || (Date.now() - ghostVerifiedAt) > 5 * 60 * 1000) {
-      return res.status(403).json({ error: 'Ghost Protocol verification required' });
+    if (!ghostUnlocks.use(loginOf(req))) {
+      return res.status(403).json({ error: 'Ghost Protocol verification required', code: 'GHOST_LOCKED' });
     }
   }
 
@@ -25100,7 +25210,7 @@ app.get('/api/waves/:id', authenticateToken, (req, res) => {
   let parentWave = null;
   if (wave.brokenOutFrom) {
     const parent = db.getWave(wave.brokenOutFrom);
-    if (parent && canAccessWaveFromCache(parent.id, req.user.userId)) {
+    if (parent && canAccessWaveFromCache(parent.id, req.user.userId) && !lockedFor(req, parent.id)) {
       parentWave = {
         id: parent.id,
         title: parent.title,
@@ -25130,6 +25240,7 @@ app.get('/api/waves/:id', authenticateToken, (req, res) => {
       invited,
       travellers,
       is_archived: isArchived,
+      is_hidden: isHiddenFor(req.user.userId, waveId), // v2.185.10: without it nothing could be revealed again
       parent_wave: parentWave,
       group_name: group?.name,
       group: groupInfo(wave),
@@ -25212,6 +25323,7 @@ app.get('/api/waves/:id', authenticateToken, (req, res) => {
     invited,
     travellers,
     is_archived: isArchived,
+      is_hidden: isHiddenFor(req.user.userId, waveId), // v2.185.10: without it nothing could be revealed again
     // v2.84.0 — per-user, so it cannot live in rowToWave
     muted: db.isWaveMuted ? db.isWaveMuted(req.user.userId, waveId) : false,
     parent_wave: parentWave, // Breadcrumb navigation for burst waves (v2.1.0)
@@ -25762,7 +25874,7 @@ async function settleBroadcastRecordings() {
     settlingRecordings = false;
   }
 }
-if (broadcastRecorder) setInterval(() => settleBroadcastRecordings().catch(() => {}), 30_000).unref?.();
+if (broadcastRecorder) jobs.every('recordings', () => settleBroadcastRecordings(), 30_000);
 
 // A deleted wave takes its broadcast rows with it, but not the files in the
 // bucket. A trigger queues the key of every recording whose row disappears;
@@ -25780,7 +25892,7 @@ async function removeQueuedRecordings() {
     }
   }
 }
-if (broadcastRecorder) setInterval(() => removeQueuedRecordings().catch(() => {}), 10 * 60_000).unref?.();
+if (broadcastRecorder) jobs.every('deleted recordings', () => removeQueuedRecordings(), 10 * 60_000);
 
 // v2.113.3 — remove the files of deleted waves. A trigger tombstones every
 // bound attachment whose row is deleted (see attachment_tombstones); /uploads
@@ -25816,7 +25928,7 @@ async function removeTombstonedAttachments() {
   }
 }
 setTimeout(() => removeTombstonedAttachments().catch(err => console.error('[attachments] sweep failed:', err.message)), 15_000).unref?.();
-setInterval(() => removeTombstonedAttachments().catch(err => console.error('[attachments] sweep failed:', err.message)), 10 * 60_000).unref?.();
+jobs.every('attachments', () => removeTombstonedAttachments(), 10 * 60_000);
 
 // ============ Expiring pings (v2.122.0) ============
 //
@@ -25848,8 +25960,8 @@ function sweepExpiredPings() {
     console.error('[expiry] sweep failed:', err.message);
   }
 }
-setTimeout(sweepExpiredPings, 2000).unref?.();
-setInterval(sweepExpiredPings, PING_EXPIRY_SWEEP_MS).unref?.();
+setTimeout(() => jobs.run('expiry', sweepExpiredPings), 2000).unref?.();
+jobs.every('expiry', sweepExpiredPings, PING_EXPIRY_SWEEP_MS);
 
 // ----- Public viewing (no account) -----
 
@@ -26245,8 +26357,8 @@ async function voiceTick() {
   }
 }
 if (livekitRoomService) {
-  setInterval(voiceTick, VOICE_TICK_MS).unref();
-  setTimeout(voiceTick, 1000).unref();
+  jobs.every('voice', voiceTick, VOICE_TICK_MS);
+  setTimeout(() => jobs.run('voice', voiceTick), 1000).unref();
 }
 
 /**
@@ -26364,7 +26476,7 @@ app.get('/api/admin/livekit/rooms', authenticateToken, async (req, res) => {
       const wave = wavesById.get(room.name);
       return {
         roomName: room.name,
-        waveTitle: wave?.title || 'Unknown Wave',
+        waveTitle: lockedFor(req, room.name) ? HIDDEN_TITLE : wave?.title || 'Unknown Wave',
         numParticipants: room.numParticipants,
         creationTime: room.creationTime,
         participants: room.participants || []
@@ -26761,7 +26873,7 @@ function sweepDirectCalls() {
     console.error('[calls] sweep failed:', err.message);
   }
 }
-setInterval(sweepDirectCalls, DIRECT_CALL_SWEEP_MS).unref();
+jobs.every('calls', sweepDirectCalls, DIRECT_CALL_SWEEP_MS);
 
 // v2.153.1: an id for a wave about to be created, signed for the asker, so an
 // encrypted wave's keys can be bound to it before it exists. Stores nothing.
@@ -27733,19 +27845,34 @@ app.post('/api/waves/:id/hide', authenticateToken, (req, res) => {
 });
 
 // v2.27.0: Ghost Protocol - Set PIN
-app.post('/api/user/ghost-pin', authenticateToken, (req, res) => {
-  const { pinHash } = req.body;
-  if (!pinHash || typeof pinHash !== 'string' || pinHash.length !== 64) {
+//
+// v2.185.10 [SECURITY]: once there is a PIN, or anything hidden, a new one takes
+// the current PIN or the account's password. Anyone at an unlocked device could
+// set their own and open what was hidden with it.
+const ghostPinOf = (user) => {
+  const prefs = typeof user.preferences === 'string' ? JSON.parse(user.preferences) : (user.preferences || {});
+  return prefs.ghostPinHash || null;
+};
+app.post('/api/user/ghost-pin', authenticateToken, ghostPinLimiter, async (req, res) => {
+  const { pinHash, currentPinHash } = req.body;
+  if (!isClientPinHash(pinHash)) {
     return res.status(400).json({ error: 'Invalid PIN hash (expected SHA-256 hex)' });
   }
 
   try {
-    const user = db.findUserById(req.user.userId);
+    const userId = req.user.userId;
+    const user = db.findUserById(userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    const prefs = typeof user.preferences === 'string' ? JSON.parse(user.preferences) : (user.preferences || {});
-    prefs.ghostPinHash = pinHash;
-    db.updateUserPreferences(req.user.userId, prefs);
+    const current = ghostPinOf(user);
+    const inUse = current || participation.getUserWaves(userId).some(waveId => isHiddenFor(userId, waveId));
+    if (inUse && !stepUpProven(req) && !(current && await pinMatches(current, currentPinHash))) return stepUpRequired(res);
+
+    const ghostPinHash = await hashPin(pinHash);
+    // Someone else may have set one while this was being worked out.
+    if (ghostPinOf(db.findUserById(userId)) !== current) return res.status(409).json({ error: 'The PIN was changed somewhere else just now. Try again.' });
+    db.updateUserPreferences(userId, { ghostPinHash });
+    ghostUnlocks.closeAll(userId);
 
     res.json({ success: true });
   } catch (err) {
@@ -27755,7 +27882,7 @@ app.post('/api/user/ghost-pin', authenticateToken, (req, res) => {
 });
 
 // v2.27.0: Ghost Protocol - Verify PIN
-app.post('/api/user/ghost-verify', authenticateToken, (req, res) => {
+app.post('/api/user/ghost-verify', authenticateToken, ghostPinLimiter, async (req, res) => {
   const { pinHash } = req.body;
   if (!pinHash || typeof pinHash !== 'string') {
     return res.status(400).json({ error: 'PIN hash required' });
@@ -27765,18 +27892,17 @@ app.post('/api/user/ghost-verify', authenticateToken, (req, res) => {
     const user = db.findUserById(req.user.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    const prefs = typeof user.preferences === 'string' ? JSON.parse(user.preferences) : (user.preferences || {});
-
-    if (!prefs.ghostPinHash) {
+    const stored = ghostPinOf(user);
+    if (!stored) {
       return res.status(400).json({ error: 'Ghost Protocol PIN not set' });
     }
 
-    if (prefs.ghostPinHash !== pinHash) {
+    if (!(await pinMatches(stored, pinHash))) {
       return res.status(403).json({ error: 'Incorrect PIN', verified: false });
     }
 
-    // Record verification timestamp
-    ghostVerifications.set(req.user.userId, Date.now());
+    // For this login (v2.185.10), not every device the account is signed in on.
+    ghostUnlocks.open(loginOf(req));
 
     res.json({ verified: true });
   } catch (err) {
@@ -27785,18 +27911,28 @@ app.post('/api/user/ghost-verify', authenticateToken, (req, res) => {
   }
 });
 
+// PINs stored before v2.185.10 as the app sent them, kept properly from now on.
+// Nobody has to enter theirs again.
+async function protectLegacyPins() {
+  let done = 0;
+  for (const user of db.getAllUserPreferences?.() || []) {
+    const old = user.preferences.ghostPinHash;
+    if (!isLegacyPin(old)) continue;
+    const ghostPinHash = await hashPin(old);
+    if (ghostPinOf(db.findUserById(user.id)) !== old) continue; // changed meanwhile
+    db.updateUserPreferences(user.id, { ghostPinHash });
+    done += 1;
+  }
+  if (done) console.log(`👻 ${done} Ghost Protocol PIN(s) stored with a salted hash`);
+}
+setTimeout(() => jobs.run('ghost pins', protectLegacyPins), 1000).unref();
+
 // v2.27.0: Ghost Protocol - Check if user has PIN set
 app.get('/api/user/ghost-status', authenticateToken, (req, res) => {
   try {
     const user = db.findUserById(req.user.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
-
-    const prefs = typeof user.preferences === 'string' ? JSON.parse(user.preferences) : (user.preferences || {});
-    const hasPin = !!prefs.ghostPinHash;
-    const ghostVerifiedAt = ghostVerifications.get(req.user.userId);
-    const isVerified = ghostVerifiedAt && (Date.now() - ghostVerifiedAt) < 5 * 60 * 1000;
-
-    res.json({ hasPin, isVerified });
+    res.json({ hasPin: !!ghostPinOf(user), isVerified: ghostUnlocks.isOpen(loginOf(req)) });
   } catch (err) {
     res.status(500).json({ error: 'Failed to get ghost status' });
   }
@@ -31332,7 +31468,18 @@ function gmKeyStatus(t) {
     version, gms,
     missing: gms.filter(g => !holders.includes(g)),
     needsRotation: version > 0 && holders.some(h => !gms.includes(h)),
+    // No GM here has the current key (a sole GM who started over with new
+    // keys): nobody can share it, so the next one is made (v2.185.10).
+    lost: version > 0 && !gms.some(g => holders.includes(g)),
   };
+}
+/** Someone's GM keys went: the other GMs' screens offer to share them again. */
+function tellGmsOf(waveIds) {
+  for (const waveId of waveIds) {
+    const wave = db.getWave(waveId);
+    const table = wave && db.getWaveTable(waveId);
+    if (table) broadcast({ type: 'table_gm_key', waveId }, gmsAtTable({ wave, table }));
+  }
 }
 const WRAPPED_KEY = /^[A-Za-z0-9+/]{20,4000}={0,2}$/;
 const KEY_NONCE = /^[A-Za-z0-9+/]{16}$/;
@@ -32264,7 +32411,13 @@ app.get('/api/search', authenticateToken, (req, res) => {
   const results = db.searchMessages(query, { waveId, authorId, fromDate, toDate });
 
   // Filter results to only include waves the user has access to
+  // Nor what a blocked person wrote, nor a hidden wave's, unless that wave is
+  // the one being searched and it is open (v2.185.10 [SECURITY]).
+  const blocked = new Set(db.blockedIdsFor?.(req.user.userId) || []);
+  const opened = waveId && ghostUnlocks.isOpen(loginOf(req)) ? waveId : null;
   const accessibleResults = results.filter(result => {
+    if (blocked.has(result.authorId)) return false;
+    if (result.waveId !== opened && isHiddenFor(req.user.userId, result.waveId)) return false;
     // The wave-read predicate itself (v2.128.0). This used to admit every
     // public wave, including those in a private Community's channels, and
     // left crew members out of their own crew waves.
@@ -33905,7 +34058,7 @@ app.get('/api/communities/:id/wave-report', authenticateToken, apiLimiter, (req,
     f.outside.forEach(id => outsideAll.add(id));
     // A wave's title, and its crew's name, only for someone who can open it.
     // Filing a wave lists it in the channel; it does not make it readable.
-    const canOpen = canAccessWaveFromCache(f.wave.id, req.user.userId);
+    const canOpen = canAccessWaveFromCache(f.wave.id, req.user.userId) && !lockedFor(req, f.wave.id);
     const crew = canOpen && f.wave.groupId ? db.getGroup?.(f.wave.groupId) : null;
     return {
       id: f.wave.id,
@@ -34855,7 +35008,7 @@ app.delete('/api/admin/communities/:id', authenticateToken, (req, res, next) => 
  * a wave's title only if they can read it, a channel's name only if they can
  * see it listed.
  */
-function auditEntryView(e, communityId, viewerId) {
+function auditEntryView(e, communityId, viewerId, locked = () => false) {
   let metadata = null;
   try { metadata = e.metadata ? JSON.parse(e.metadata) : null; } catch { metadata = null; }
   const person = (id) => {
@@ -34878,7 +35031,7 @@ function auditEntryView(e, communityId, viewerId) {
     target = { type: 'channel', id: e.target_id, name: channelName(e.target_id), gone: !exists };
   } else if (e.target_type === 'wave') {
     const wave = db.getWave(e.target_id);
-    const readable = wave && canAccessWaveFromCache(wave.id, viewerId);
+    const readable = wave && canAccessWaveFromCache(wave.id, viewerId) && !locked(wave.id);
     target = { type: 'wave', id: e.target_id, name: readable ? wave.title : null, gone: !wave };
   } else if (e.target_type === 'address') {
     target = { type: 'address', name: e.target_id };
@@ -34901,7 +35054,7 @@ app.get('/api/communities/:id/audit', authenticateToken, (req, res) => {
   // A LISTING limit truncates rather than refuses — limits should degrade, not
   // discard, which is the lesson BROADCAST_PING_LIMIT was added to record.
   const entries = db.listCommunityAudit(req.params.id, { limit: communityLimits.CAPS.auditPageSize });
-  res.json({ entries: entries.map(e => auditEntryView(e, req.params.id, req.user.userId)) });
+  res.json({ entries: entries.map(e => auditEntryView(e, req.params.id, req.user.userId, (id) => lockedFor(req, id))) });
 });
 
 // ============ Health Check ============
@@ -34979,10 +35132,27 @@ const wss = new WebSocketServer({ server, maxPayload: MAX_WS_MESSAGE_BYTES });
 const clients = new Map();
 const userViewingState = new Map(); // Track which wave each user is viewing { userId: { waveId, timestamp } }
 
-// Connection rate limiting (per IP)
-const wsConnectionAttempts = new Map();
-const WS_RATE_LIMIT = 10;
+// New connections per address (v2.185.10 [SECURITY]: the address nginx saw, not
+// one the client wrote), in bounded memory.
+// Enough for a household's or an office's tabs and phones to come back together
+// after a restart (review round 2); set it higher for a large one.
+const WS_RATE_LIMIT = Math.min(10000, Math.max(1, Math.floor(Number(process.env.WS_CONNECTIONS_PER_MINUTE)) || 60));
 const WS_RATE_WINDOW = 60 * 1000;
+// A proxy that doesn't pass addresses on makes everyone look like one person:
+// they share this many instead, and the log says what to change.
+const WS_RATE_LIMIT_UNNAMED = Math.max(200, WS_RATE_LIMIT);
+let warnedUnnamed = false;
+const wsConnections = new RateWindows({ maxKeys: 10000 });
+// The app signs in the moment a socket opens. One that hasn't by now is closed.
+const WS_AUTH_TIMEOUT_MS = Math.max(200, Number(process.env.WS_AUTH_TIMEOUT_MS) || 15 * 1000);
+
+/** Close, and don't wait long for the other side to agree. */
+function closeSocket(ws, code, reason) {
+  try { ws.close(code, reason); } catch { /* already gone */ }
+  setTimeout(() => ws.terminate(), 2000).unref();
+}
+
+wss.on('error', (err) => console.error('WebSocket server error:', err.message));
 
 // Per-user message rate limiting
 const wsUserMessageCounts = new Map(); // { odUserId: { messages: [], typing: [] } }
@@ -35010,19 +35180,27 @@ function checkWsRateLimit(userId, type = 'messages') {
 }
 
 wss.on('connection', (ws, req) => {
-  const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.socket.remoteAddress;
-  const now = Date.now();
-  const attempts = wsConnectionAttempts.get(ip) || [];
-  const recentAttempts = attempts.filter(t => t > now - WS_RATE_WINDOW);
-  
-  if (recentAttempts.length >= WS_RATE_LIMIT) {
-    ws.close(1008, 'Rate limit exceeded');
+  // First, before anything can return (v2.185.10 [SECURITY]): `ws` reports a
+  // frame that is too large or malformed as an 'error', closes the socket
+  // itself, and Node ends the process over an 'error' nobody listens for. One
+  // such frame, from anyone, signed in or not, used to stop the server.
+  ws.on('error', (err) => console.warn(`🔌 WebSocket closed: ${err.code || err.message}`));
+
+  // 1013: try again later. 1008 would have the app ask whether it was signed out.
+  const from = requestAddress(req);
+  const unnamed = !req.headers['x-forwarded-for'] && app.get('trust proxy fn')(from, 0);
+  if (unnamed && !warnedUnnamed) {
+    warnedUnnamed = true;
+    console.warn('🔌 A socket arrived without X-Forwarded-For. If a proxy is in front, have it set that header where it passes sockets on (/ws), or everyone counts as one address. Without a proxy, set TRUST_PROXY=0.');
+  }
+  if (!wsConnections.hit(addressKey(from), unnamed ? WS_RATE_LIMIT_UNNAMED : WS_RATE_LIMIT, WS_RATE_WINDOW)) {
+    closeSocket(ws, 1013, 'Rate limit exceeded');
     return;
   }
-  recentAttempts.push(now);
-  wsConnectionAttempts.set(ip, recentAttempts);
-  
+
   let userId = null;
+  const signInBy = setTimeout(() => { if (!userId) closeSocket(ws, 1013, 'Not signed in'); }, WS_AUTH_TIMEOUT_MS);
+  signInBy.unref();
 
   ws.on('message', (data) => {
     try {
@@ -35116,6 +35294,8 @@ wss.on('connection', (ws, req) => {
           // handshake asked. It is the token the client already holds; nothing
           // new is exposed by remembering it for the life of the socket.
           ws.authToken = message.token;
+          // The same login as its HTTP requests, for hidden waves (v2.185.10).
+          ws.loginKey = loginKey(userId, decoded.fam || validation.session?.familyId || validation.session?.id);
           if (!clients.has(userId)) clients.set(userId, new Set());
           clients.get(userId).add(ws);
           db.updateUserStatus(userId, 'online');
@@ -35203,6 +35383,9 @@ wss.on('connection', (ws, req) => {
       } else if (message.type === 'ping') {
         // Respond to client heartbeat ping with pong
         ws.send(JSON.stringify({ type: 'pong' }));
+        // A hidden wave on the screen, being read, stays open (v2.185.10). The
+        // app says it isn't viewing one when it goes to the background.
+        if (userId && isHiddenFor(userId, ws.viewingWaveId)) ghostUnlocks.use(ws.loginKey);
       } else if (message.type === 'user_typing') {
         // Broadcast typing indicator to other users in the wave
         if (!userId) return; // Must be authenticated
@@ -35221,7 +35404,7 @@ wss.on('connection', (ws, req) => {
         if (!wave) return;
 
         const participant = db.getWaveParticipants(waveId).find(p => p.id === userId);
-        if (!participant || !waveAdmits(wave, userId)) return; // User not in wave
+        if (!participant || !waveAdmits(wave, userId) || !maySend(ws, userId, waveId, message)) return; // User not in wave, or it's hidden
 
         // Broadcast to other users in the wave
         broadcastToWave(waveId, {
@@ -35260,7 +35443,7 @@ wss.on('connection', (ws, req) => {
         if (!db.isWatchPartyHost(partyId, userId)) return;
 
         const party = db.getWatchParty(partyId);
-        if (!party || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId)) return;
+        if (!party || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId) || !maySend(ws, userId, party.waveId, message)) return;
         db.updateWatchPartyPlayback(partyId, { playbackPosition, isPlaying });
 
         // Broadcast to wave participants
@@ -35286,7 +35469,7 @@ wss.on('connection', (ws, req) => {
         if (!db.isWatchPartyHost(partyId, userId)) return;
 
         const party = db.getWatchParty(partyId);
-        if (!party || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId)) return;
+        if (!party || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId) || !maySend(ws, userId, party.waveId, message)) return;
 
         // Update state based on command
         if (command === 'play') {
@@ -35315,7 +35498,7 @@ wss.on('connection', (ws, req) => {
         if (!partyId) return;
 
         const party = db.getActiveWatchPartyForWave(db.getWatchParty(partyId)?.waveId);
-        if (!party || party.id !== partyId || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId)) {
+        if (!party || party.id !== partyId || party.status !== 'active' || !canAccessWaveFromCache(party.waveId, userId) || !maySend(ws, userId, party.waveId, message)) {
           ws.send(JSON.stringify({ type: 'watch_party_not_found', partyId }));
           return;
         }
@@ -35333,11 +35516,12 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    clearTimeout(signInBy);
     if (userId && clients.has(userId)) {
       clients.get(userId).delete(ws);
       if (clients.get(userId).size === 0) {
         clients.delete(userId);
-        db.updateUserStatus(userId, 'offline');
+        try { db.updateUserStatus(userId, 'offline'); } catch (err) { console.error('Could not mark someone offline:', err.message); }
         userViewingState.delete(userId); // Clean up viewing state
         wsUserMessageCounts.delete(userId); // Clean up rate limit tracking
       }
@@ -35350,7 +35534,7 @@ wss.on('connection', (ws, req) => {
 });
 
 // Server-side heartbeat: Send native ping every 30 seconds, terminate dead connections
-const heartbeatInterval = setInterval(() => {
+jobs.every('socket heartbeat', () => {
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) {
       // Connection didn't respond to last ping - terminate it
@@ -35476,49 +35660,50 @@ function disconnectRevokedSessions(userId, reason = 'Signed out on another devic
 // Overridable only so the test suite does not have to wait a real minute for a
 // sweep; every deployment uses the default.
 const SOCKET_REVALIDATE_MS = Math.max(1000, Number(process.env.SOCKET_REVALIDATE_MS) || 60 * 1000);
-const socketRevalidateInterval = setInterval(() => {
-  for (const [userId, sockets] of clients) {
-    let reason = null;
+/** One person's sockets, against what their sign-in asked. */
+function revalidateSockets(userId, sockets) {
+  let reason = null;
 
-    const user = db.findUserById(userId);
-    if (!user) {
-      reason = 'Account no longer exists';
-    } else if (user.accountStatus === 'disabled' || user.accountStatus === 'banned') {
-      reason = `Account ${user.accountStatus}`;
-    } else {
-      reason = crossPortStandingWithdrawn(user);
-      if (reason) {
-        reason = 'Home server no longer authorises this session';
-        // Close AND revoke (CORTEX-SEC-004, A-03): closing alone let the
-        // client's reconnect, three seconds later, back in.
-        revokeCrossPortLogins(userId);
-      }
-    }
-
-    // Per socket, because two devices are two sessions and only one of them
-    // may have been signed out.
-    for (const ws of [...sockets]) {
-      let socketReason = reason;
-      if (!socketReason && ws.authToken) {
-        const validation = validateSession(ws.authToken);
-        if (!validation.valid) socketReason = validation.reason || 'Session ended';
-      }
-      if (!socketReason) continue;
-      try {
-        if (ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'auth_error', error: socketReason, code: 'SESSION_REVOKED' }));
-        }
-        ws.close(1008, socketReason);
-        console.log(`🔌 Closed socket for ${userId}: ${socketReason}`);
-      } catch { /* already gone */ }
+  const user = db.findUserById(userId);
+  if (!user) {
+    reason = 'Account no longer exists';
+  } else if (user.accountStatus === 'disabled' || user.accountStatus === 'banned') {
+    reason = `Account ${user.accountStatus}`;
+  } else {
+    reason = crossPortStandingWithdrawn(user);
+    if (reason) {
+      reason = 'Home server no longer authorises this session';
+      // Close AND revoke (CORTEX-SEC-004, A-03): closing alone let the
+      // client's reconnect, three seconds later, back in.
+      revokeCrossPortLogins(userId);
     }
   }
-}, SOCKET_REVALIDATE_MS);
 
-wss.on('close', () => {
-  clearInterval(heartbeatInterval);
-  clearInterval(socketRevalidateInterval);
-});
+  // Per socket, because two devices are two sessions and only one of them
+  // may have been signed out.
+  for (const ws of [...sockets]) {
+    let socketReason = reason;
+    if (!socketReason && ws.authToken) {
+      const validation = validateSession(ws.authToken);
+      if (!validation.valid) socketReason = validation.reason || 'Session ended';
+    }
+    if (!socketReason) continue;
+    try {
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'auth_error', error: socketReason, code: 'SESSION_REVOKED' }));
+      }
+      ws.close(1008, socketReason);
+      console.log(`🔌 Closed socket for ${userId}: ${socketReason}`);
+    } catch { /* already gone */ }
+  }
+}
+// Each person on their own (v2.185.10): a database that is busy for one of them
+// ended the process, and would otherwise leave everyone after them unchecked.
+jobs.every('socket check', () => {
+  for (const [userId, sockets] of [...clients]) {
+    try { revalidateSockets(userId, sockets); } catch (err) { console.error(`[sockets] could not check ${userId}, trying again: ${err.message}`); }
+  }
+}, SOCKET_REVALIDATE_MS);
 
 // ============ Federation Queue Processor ============
 
@@ -35819,8 +36004,8 @@ async function processFederationQueue() {
 function scheduleNextQueueProcess() {
   const jitter = 20000 + Math.floor(Math.random() * 20000); // 20-40s
   federationQueueInterval = setTimeout(() => {
-    processFederationQueue();
-    scheduleNextQueueProcess();
+    jobs.run('federation queue', processFederationQueue);
+    if (!jobs.stopped) scheduleNextQueueProcess();
   }, jitter);
 }
 
@@ -35840,7 +36025,7 @@ if (FEDERATION_ENABLED) {
   }
 
   // Also cleanup old messages daily
-  setInterval(() => {
+  jobs.every('old federation messages', () => {
     const cleaned = db.cleanupOldFederationMessages(7);
     if (cleaned > 0) {
       console.log(`🧹 Cleaned up ${cleaned} old federation messages`);
@@ -35986,6 +36171,7 @@ function shouldCreateNotification(userId, notificationType, waveId = null) {
  * pushes, and what the app shows as the system's own notification. Mentions,
  * replies and reactions didn't (v2.185.7 [SECURITY]).
  */
+const HIDDEN_TITLE = '(hidden)'; // in lists that name a wave to its own person, before the PIN
 function isHiddenFor(userId, waveId) {
   return !!waveId && participation.getMetadata(waveId, userId)?.hidden === 1;
 }
@@ -36488,6 +36674,13 @@ function broadcastToAdmins(message) {
   broadcast(message, adminIds);
 }
 
+// What happens in a hidden wave isn't sent to a login that hasn't entered the
+// PIN (v2.185.10 [SECURITY]): the app showed nothing of it, but had it. Keys
+// still travel.
+function maySend(ws, userId, waveId, message) {
+  return !isHiddenFor(userId, waveId) || ghostUnlocks.isOpen(ws.loginKey) || /^(wave_key_|wave_rekey_|e2ee_key_)/.test(message.type || '');
+}
+
 function broadcastToWave(waveId, message, excludeWs = null) {
   if (afterInboxCommit(() => broadcastToWave(waveId, message, excludeWs))) return;
   const wave = db.getWave(waveId);
@@ -36522,7 +36715,7 @@ function broadcastToWave(waveId, message, excludeWs = null) {
       for (const ws of clients.get(userId)) {
         // Skip the excluded WebSocket connection (e.g., the sender)
         if (excludeWs && ws === excludeWs) continue;
-        if (ws.readyState === 1) {
+        if (ws.readyState === 1 && maySend(ws, userId, waveId, message)) {
           ws.send(JSON.stringify(message));
           // Also send with new event name if applicable
           if (message.type && EVENT_ALIASES[message.type]) {
@@ -36535,8 +36728,18 @@ function broadcastToWave(waveId, message, excludeWs = null) {
 }
 
 // Send push notification to a user who isn't connected via WebSocket
+// Never throws (v2.185.10): most callers don't wait for it, and a notification
+// that can't be sent must not take the server, or what it was about, with it.
 async function sendPushNotification(userId, payload) {
   if (afterInboxCommit(() => sendPushNotification(userId, payload))) return;
+  try {
+    await deliverPushNotification(userId, payload);
+  } catch (err) {
+    console.error(`[push] could not notify ${userId}: ${err.message}`);
+  }
+}
+
+async function deliverPushNotification(userId, payload) {
   // v2.84.0 — a muted wave must not reach the device even if some future call
   // site forgets the shouldCreateNotification check.
   //
@@ -36752,7 +36955,7 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
       // User has active WebSocket - send via WebSocket
       for (const ws of clients.get(userId)) {
         if (excludeWs && ws === excludeWs) continue;
-        if (ws.readyState === 1) ws.send(JSON.stringify(message));
+        if (ws.readyState === 1 && maySend(ws, userId, waveId, message)) ws.send(JSON.stringify(message));
       }
     }
 
@@ -36793,6 +36996,29 @@ function broadcastToWaveWithPush(waveId, message, pushPayload = null, excludeWs 
 // host can reach it (dev/QA). Set HOST=127.0.0.1 where nginx runs on the same
 // box (e.g. the prod VPS, via its pm2 ecosystem env) to keep the port private.
 const BIND_HOST = process.env.HOST || '0.0.0.0';
+
+// Stopping in order (v2.185.10): take nothing new, tell the apps to come back,
+// let what is under way finish, and close the database last. Until then a
+// restart cut everything off where it stood. PM2 sends SIGINT and kills what is
+// still there 1.6 seconds later, hence the short limit.
+const stopServer = createStopper({
+  drain: async () => {
+    const requests = new Promise((resolve) => server.close(resolve));
+    server.closeIdleConnections();
+    const running = jobs.stop();
+    for (const ws of wss.clients) { try { ws.close(1012, 'Server restarting'); } catch { /* already gone */ } }
+    setTimeout(() => { for (const ws of wss.clients) ws.terminate(); }, 300);
+    await Promise.all([requests, running]);
+  },
+  finish: () => db.db?.close?.(),
+});
+process.on('SIGTERM', () => stopServer('SIGTERM'));
+process.on('SIGINT', () => stopServer('SIGINT'));
+// A promise nobody caught is one failed task; the rest of the server is as it
+// was. An error nobody caught may have stopped anything half way: start again.
+process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err?.stack || err));
+process.on('uncaughtException', (err) => { console.error('Uncaught error, restarting:', err?.stack || err); stopServer('uncaught error', 1); });
+
 server.listen(PORT, BIND_HOST, () => {
   console.log(`
 ╔════════════════════════════════════════════════════════════╗
@@ -36832,7 +37058,7 @@ server.listen(PORT, BIND_HOST, () => {
 
   // Start session cleanup job if session tracking is enabled
   if (SESSION_TRACKING_ENABLED && db.cleanupExpiredSessions) {
-    setInterval(() => {
+    jobs.every('expired sessions', () => {
       try {
         const cleaned = db.cleanupExpiredSessions();
         if (cleaned > 0) {
@@ -36853,7 +37079,7 @@ server.listen(PORT, BIND_HOST, () => {
     const runFloors = () => { try { settleMembershipFloors(); } catch (err) { console.warn('[federation] membership floors:', err.message); } };
     const sweepMs = parseInt(process.env.MEMBERSHIP_FLOOR_SWEEP_MS, 10) || 0;
     setTimeout(runFloors, sweepMs || 5 * 60_000).unref?.();
-    setInterval(runFloors, sweepMs || 10 * 60_000).unref?.();
+    jobs.every('membership floors', runFloors, sweepMs || 10 * 60_000);
   }
 
   // v2.155.2: older copies' history, shortly after start and then every 6 hours
@@ -36861,13 +37087,13 @@ server.listen(PORT, BIND_HOST, () => {
   if (FEDERATION_ENABLED) {
     const runHistoryPulls = () => pullOlderCopiesHistory().catch(err => console.warn('[federation] older copies\' history:', err.message));
     setTimeout(runHistoryPulls, parseInt(process.env.HISTORY_PULL_DELAY_MS, 10) || 60_000);
-    setInterval(runHistoryPulls, 6 * 60 * 60 * 1000);
+    jobs.every('older history', runHistoryPulls, 6 * 60 * 60 * 1000);
   }
 
   // Start privacy retention cleanup job (v2.16.0)
   // Runs every 6 hours to clean up old activity logs and enforce session max age
   const RETENTION_CLEANUP_INTERVAL = 6 * 60 * 60 * 1000; // 6 hours
-  setInterval(() => {
+  jobs.every('retention', () => {
     try {
       // Clean up old activity log entries
       if (db.cleanupOldActivityLogs) {
@@ -37001,7 +37227,7 @@ server.listen(PORT, BIND_HOST, () => {
   // checks for an existing alert first, so re-running is free.
   const ALERT_SWEEP_INTERVAL = 15 * 60 * 1000;
   generateDailyAlerts();
-  setInterval(generateDailyAlerts, ALERT_SWEEP_INTERVAL);
+  jobs.every('alerts', generateDailyAlerts, ALERT_SWEEP_INTERVAL);
   console.log('📆 Alert sweep enabled (every 15 min)');
 
   // ============ Calendar Reminder Job (v2.47.0) ============
@@ -37141,7 +37367,7 @@ server.listen(PORT, BIND_HOST, () => {
     }
   }
 
-  setInterval(processEventReminders, REMINDER_CHECK_INTERVAL);
+  jobs.every('event reminders', processEventReminders, REMINDER_CHECK_INTERVAL);
 
   // ============ Follower digests (v2.92.0) ============
   //
@@ -37227,9 +37453,9 @@ server.listen(PORT, BIND_HOST, () => {
     }
   }
 
-  setInterval(processFollowerDigests, DIGEST_SWEEP_INTERVAL);
+  jobs.every('digests', processFollowerDigests, DIGEST_SWEEP_INTERVAL);
   // Sign-ups that were never confirmed are not kept.
-  setInterval(() => {
+  jobs.every('unconfirmed followers', () => {
     try {
       const purged = db.purgeUnverifiedFollowers(7);
       if (purged) console.log(`🧹 Purged ${purged} unconfirmed follower sign-up(s)`);

@@ -609,7 +609,7 @@ New recovery codes (signed in):
 
 Download all personal data as JSON (GDPR data export).
 
-**Authentication:** Required
+**Authentication:** Required, with a step-up proof (`X-Step-Up-Token`, else 401 `STEP_UP_REQUIRED`) since v2.185.10: it holds everything the person wrote, hidden waves included.
 
 **Rate Limit:** 5 requests per hour
 
@@ -1941,13 +1941,13 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
   - `GET /api/e2ee/keys/user/:id` adds `identityKey` (or null) and `statement: { seq, encryptionKey, signingKey, issuedAt, signature }` (the latest, as stored). `GET /api/e2ee/keys/user/:id/statements` → `{ identityKey, statements: [{ seq, identityKey, encryptionKey, signingKey, issuedAt, signature }] }`, oldest first.
   - `GET /api/e2ee/identity` → `{ identityKey, wrappedIdentity, identitySalt, createdAt, pending, statement, current, nextSeq }` (404 `needsIdentity` with `nextSeq`). The identity is wrapped by the recovery key only; `pending` is the wrap under a recovery key awaiting confirmation; `current` is whether the latest statement names the keys on record.
   - `POST /api/e2ee/identity` `{ mode: 'create'|'replace'|'keep', identityKey, wrappedIdentity, identitySalt, signingKey, encryptedSigningKey, statement: { seq, issuedAt, signature }, recovery?: { encryptedPrivateKey, recoverySalt } }`. `create` once (409 `IDENTITY_EXISTS`); `replace` (a new identity) and `keep` (the stored one, signing for the current keys after a reset) need `recovery`, a new recovery key's wrap of the encryption key.
-  - `POST /api/e2ee/keys/replace` `{ publicKey, encryptedPrivateKey, salt, recovery, signingKey, encryptedSigningKey, statement, waveKeys: [{ waveId, keyVersion, encryptedWaveKey, senderPublicKey, format } | { waveId, keyVersion, drop: true }], keyRecords: { encryptedData, nonce, expectedVersion }|null, contacts: …|null }`: new keys under the same identity. `waveKeys` must cover exactly the wave keys the caller holds (`GET /api/e2ee/wave-keys`), else 409 `WAVE_KEYS_CHANGED`. `senderPublicKey` is the new `publicKey`, except for a format-1 key the device couldn't trace to anyone, which names a keypair used once (v2.185.8). All of it lands in one transaction or none (409 `KEY_RECORDS_STALE`, `CONTACTS_STALE`).
+  - `POST /api/e2ee/keys/replace` `{ publicKey, encryptedPrivateKey, salt, recovery, signingKey, encryptedSigningKey, statement, waveKeys: [{ waveId, keyVersion, encryptedWaveKey, senderPublicKey, format } | { waveId, keyVersion, drop: true }], keyRecords: { encryptedData, nonce, expectedVersion }|null, contacts: …|null }`: new keys under the same identity. `waveKeys` must cover exactly the wave keys the caller holds (`GET /api/e2ee/wave-keys`), else 409 `WAVE_KEYS_CHANGED`. `senderPublicKey` is the new `publicKey`, except for a format-1 key the device couldn't trace to anyone, which names a keypair used once (v2.185.8). `gmKeys: [{ waveId, version, encryptedKey, nonce } | { waveId, version, drop: true }]` (v2.185.10) must likewise cover exactly the GM keys the caller holds (the same route's `gmKeys`), else 409 `GM_KEYS_CHANGED`; it may be left out by someone who holds none. All of it lands in one transaction or none (409 `KEY_RECORDS_STALE`, `CONTACTS_STALE`).
   - Keys signed by an identity can't be overwritten without a statement: `/keys/rotate` and `/keys/rotate/confirm` → 409 `USE_REPLACE_KEYS`.
   - `POST /api/e2ee/keys/register` is for an account without keys, and never replaces any, signed or not: 409 `KEYS_EXIST` (CORTEX-SEC-012). Starting over is `/keys/reset` first, which is the person's own act.
   - `POST /api/e2ee/keys/update` `{ encryptedPrivateKey, salt, publicKey? }` stores a new lock for the same key pair (a changed password, or getting back in after a reset). With `publicKey`, only if that is still the account's pair: 409 `KEYS_CHANGED` otherwise, nothing stored. With `expectedSalt` (the salt of the lock the client opened), only if that is still the lock: 409 `LOCK_CHANGED` otherwise, nothing stored. Clients should send both.
   - **Clients:** only `GET /api/e2ee/status` answering `200` with `e2eeEnabled: false` means an account has no keys. Any other answer, `503` included, means nothing is known: don't set up, replace or drop anything; ask again.
   - `POST /api/e2ee/recovery/regenerate` (and `/recovery/setup` replacing a key) for someone with an identity need `{ wrappedIdentity, identitySalt, identityProof }`, the proof being the identity's signature over `"cortex-identity-rewrap-v1" ‖ user id ‖ wrappedIdentity ‖ identitySalt`; else 403 `IDENTITY_PROOF_REQUIRED`. `/recovery/confirm` puts the new wrap in place too.
-  - `POST /api/e2ee/keys/reset` keeps the identity and its statements. `GET /api/e2ee/keys/me` adds `signingKey` and `encryptedSigningKey` (sealed under a key derived from the encryption keypair); `GET /api/e2ee/status` adds `hasIdentity`.
+  - `POST /api/e2ee/keys/reset` keeps the identity and its statements, and removes the wave keys and GM keys that only the wiped keypair opened (GM keys since v2.185.10). `GET /api/e2ee/keys/me` adds `signingKey` and `encryptedSigningKey` (sealed under a key derived from the encryption keypair); `GET /api/e2ee/status` adds `hasIdentity`.
   - **Format 2 is redefined** before anything writes it: a format-2 ping's plaintext is `seq (4 bytes) ‖ message id (16) ‖ signature (96) ‖ text`, signed by the author's signing key from statement `seq` (`sealSignedPing` in `client/crypto.js`). Devices write it from phase 1c.
 - **Signed pings (v2.151.0).** Devices send format 2 (signed) in encrypted waves once they have a fingerprint. The first format-2 ping fixes the server name in this server's people's addresses: `GET /api/e2ee/status` `nodeName` returns that name from then on, whatever the server is renamed to.
 - **Encryption across servers, phase 2 (v2.152.0).** Still refused at the door (`ENCRYPTED_NO_TRAVELLERS`); this is the plumbing.
@@ -2382,6 +2382,17 @@ Add or remove a reaction (emoji) to a ping.
 
 ---
 
+### Hidden waves (Ghost Protocol)
+
+| Method | Path | |
+|---|---|---|
+| POST | `/api/waves/:id/hide` | `{ hidden }`. Revealing one needs the PIN, like everything else about it |
+| POST | `/api/user/ghost-pin` | `{ pinHash, currentPinHash? }`, SHA-256 hex of the PIN. Once there is a PIN, or anything hidden, it takes `currentPinHash` or an `X-Step-Up-Token`, else 401 `STEP_UP_REQUIRED` (v2.185.10) |
+| POST | `/api/user/ghost-verify` | `{ pinHash }`. Opens hidden waves for this login, until 5 minutes after they were last used. 403 for a wrong PIN; 10 wrong ones in 15 minutes, per account, then 429 (v2.185.10) |
+| GET | `/api/user/ghost-status` | `{ hasPin, isVerified }` |
+
+Since v2.185.10 a request that names a wave the caller has hidden (in its address, `waveId`/`wave_id` in its query or body, by one of its pings, events, broadcasts, watch parties or webhooks, or as the target of a report) answers 403 `GHOST_LOCKED` from a login that hasn't entered the PIN. The exceptions are its key routes, which the app uses in the background. Lists that go across waves (calendar, search, video feed, active calls and watch parties, notifications, reports, Community reports, the admin lists) leave it out or leave its name out, and its live updates aren't sent to that login. The calendar feed (`feed.ics`) always leaves it out.
+
 ### Search Endpoint
 
 #### GET /api/search
@@ -2393,6 +2404,8 @@ Full-text search across all accessible messages.
 **Query Parameters:**
 
 - `q` (string, required): Search query
+
+What someone you blocked wrote is left out (v2.185.10), and so are your hidden waves, unless `wave` names one that is open with your PIN.
 
 **Example:**
 
@@ -3033,7 +3046,7 @@ Reject a handle change request.
 
 #### POST /api/reports
 
-Report content (message, user, or wave).
+Report content (message, user, or wave). A message or wave the caller can't read answers 404 (v2.185.10), and `GET /api/reports` gives what was reported in `context` only while they can read it.
 
 **Authentication:** Required
 
@@ -5124,7 +5137,7 @@ Same gates as sheets (a table, on one server). **Only GMs create, change or dele
 | DELETE | `/api/waves/:id/table-docs/:docId` | |
 | POST | `/api/waves/:id/table/map-image` | GMs only (v2.166.0): multipart `image` (JPG, PNG, WebP, at most 20MB), kept up to 4096 px a side as WebP and bound to the wave. `{ url, width, height }` |
 | POST | `/api/waves/:id/table/turn` | `{ userId }`, GMs only: "It's your turn" (notification `ttrpg_turn` and push). 400 `NOT_AT_TABLE` for someone who can't read the wave |
-| GET | `/api/waves/:id/table/gm-keys` | GMs only (v2.162.0): `{ version, gms, missing, needsRotation, mine: [{ version, encryptedKey, nonce, wrappedBy, wrapperPublicKey }] }`. `gms` are the table's GMs who can read the wave; `needsRotation` when someone holding the current version isn't one |
+| GET | `/api/waves/:id/table/gm-keys` | GMs only (v2.162.0): `{ version, gms, missing, needsRotation, lost, mine: [{ version, encryptedKey, nonce, wrappedBy, wrapperPublicKey }] }`. `gms` are the table's GMs who can read the wave; `needsRotation` when someone holding the current version isn't one; `lost` (v2.185.10) when no GM here holds it, so the next version should be made |
 | POST | `/api/waves/:id/table/gm-keys` | GMs only: `{ version, keys: [{ userId, encryptedKey, nonce }] }`, the next version only (409 `GM_KEY_RACE`), wrapped for exactly the `gms` (400 `GM_KEY_RECIPIENTS`). The server records the caller and their public key as the wrapper. Sends `table_gm_key` `{ waveId }` to the GMs |
 | POST | `/api/waves/:id/table/gm-keys/grant` | GMs only: `{ userId, keys: [{ version, encryptedKey, nonce }] }` to a GM lacking them; only versions the caller holds, never over one held. Returns `{ added, … }` |
 
