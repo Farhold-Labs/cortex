@@ -580,7 +580,7 @@ CREATE TABLE IF NOT EXISTS remote_users (
     avatar_url TEXT,
     bio TEXT,
     cached_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP, told_by TEXT,
     UNIQUE(node_name, handle)
 );
 CREATE INDEX IF NOT EXISTS idx_remote_users_node ON remote_users(node_name);
@@ -978,7 +978,7 @@ CREATE TABLE IF NOT EXISTS cross_port_requests (
           status      TEXT NOT NULL DEFAULT 'pending',
           created_at  TEXT NOT NULL,
           expires_at  TEXT NOT NULL
-        , browser_binding TEXT, purpose TEXT NOT NULL DEFAULT 'login', user_id TEXT);
+        , browser_binding TEXT, purpose TEXT NOT NULL DEFAULT 'login', user_id TEXT, home_node TEXT);
 CREATE INDEX IF NOT EXISTS idx_cp_requests_nonce ON cross_port_requests(nonce);
 
 CREATE TABLE IF NOT EXISTS cross_port_codes (

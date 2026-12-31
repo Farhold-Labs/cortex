@@ -5,6 +5,35 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.13] - 2026-12-31
+
+Three medium findings of the independent audit of 2026-12-24 (028, 029 and 031), and what the review of v2.185.11 left over (F-01).
+
+### Security
+- **An alert from another server is its sender's** (028). The message names an "origin" server, and that was believed. An ally could put up an alert as another server's, and change or take down the ones that server had sent. The signature says who sent it, and nothing else is read now.
+  - A change needs an active subscription, as a new alert already did. A server can still withdraw an alert of its own after the subscription is paused or ended, so that it doesn't stay up.
+  - An alert's text is held to the lengths ours have, and a time that isn't one is ignored.
+- **A server speaks for its own people** (029).
+  - The server a wave belongs to hands on everyone's messages, with who wrote them. So it could rewrite the name, picture and id held here for someone on a third server. What someone's own server said of them is changed only by that server. Someone known only through a relay is shown as the server that told us says, until their own speaks (`cacheRemoteUser()`, `toldBy`).
+  - Nobody can send a message as if by someone here. The pulled history of a wave already refused that; new messages and a new wave's history didn't.
+  - The name shown for a message from another server is looked up by server as well as id, so that using someone else's id doesn't borrow their name.
+  - What this server broadcasts or relays says which server each author is on. In a broadcast, people on other servers were passed off as ours.
+- **Signing in from another server goes to the address that server was paired with** (031). The address came from the browser, twice. With `http://` in place of `https://`, the code went to the other server, and the answer saying who had signed in came back, in the clear.
+  - Only the server a sign-in was started for can finish it.
+  - The home server is checked again after it has answered, in the same step as the account and the login are made. If it was suspended, removed or paired anew meanwhile, nobody is signed in and nothing is left behind. Confirming that it is you checks the session, the account and the home server again too.
+- **Private files and recordings stop at once for an account that may not act** (F-01). A banned account could go on fetching a wave's files for up to 15 minutes. Someone whose home server was suspended could fetch files that long too, and recordings for up to 4 hours.
+
+### Fixed
+- **Alerts from other servers arrive.** They never had: the receiver read its own subscription wrongly and failed on every one, and changes were looked for in the wrong place. On a server subscribed to another's alerts, they will start to appear.
+
+### Tested
+- `tests/security-2-185-13.test.cjs` runs each against a real server with allies that sign what they send, and the fixes again with the fix taken out.
+
+### Upgrading
+- Migration: two columns (`remote_users.told_by`, `cross_port_requests.home_node`). Back up the database first.
+- A sign-in from another server that is under way during the restart has to be started again.
+- For people on other servers known before this version, nobody recorded who told us. Only their own server can bring their name up to date.
+
 ## [2.185.12] - 2026-12-31
 
 A wave key that can't be opened is replaced, and nothing is lost on the way. The other half of finding 030 of the independent audit of 2026-12-24 (F-02 of the review of v2.185.11). Design: `docs/federated-e2ee/03-unreadable-keys.md`.

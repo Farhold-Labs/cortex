@@ -4618,6 +4618,17 @@ export class DatabaseSQLite {
         this.db.exec('ALTER TABLE remote_wave_key_requests ADD COLUMN given TEXT');
       }
     }
+
+    // v2.185.13 [SECURITY]. remote_users.told_by: the server that said this of
+    // them (NEON-029, cacheRemoteUser); NULL in rows from before, when nobody
+    // kept it. cross_port_requests.home_node: the server a sign-in was started
+    // for, the only one that may finish it (NEON-031).
+    {
+      const known = this.db.prepare('PRAGMA table_info(remote_users)').all().map(c => c.name);
+      if (known.length && !known.includes('told_by')) this.db.exec('ALTER TABLE remote_users ADD COLUMN told_by TEXT');
+      const asked = this.db.prepare('PRAGMA table_info(cross_port_requests)').all().map(c => c.name);
+      if (asked.length && !asked.includes('home_node')) this.db.exec('ALTER TABLE cross_port_requests ADD COLUMN home_node TEXT');
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS wave_key_offers (
         id                 TEXT PRIMARY KEY,
@@ -11680,44 +11691,81 @@ export class DatabaseSQLite {
     };
   }
 
-  cacheRemoteUser({ id, nodeName, handle, displayName, avatar, avatarUrl, bio }) {
+  /**
+   * Keep what is known of someone on another server.
+   *
+   * `toldBy` is the server that said it. v2.185.13 [SECURITY] (NEON-029): a
+   * server speaks for its own people, and for them alone. A wave's server also
+   * hands on what others wrote, with who they are, so anyone relaying a message
+   * could rewrite what was held of a third server's people. Told by another
+   * server, someone not known yet is recorded, and only that same server may
+   * bring how they are shown up to date, until their own server speaks. Rows
+   * from before then don't say who told us, so only their own server may.
+   *
+   * Nobody is told by another server about this server's own people. Answers
+   * null for that, and for someone without an id, a handle or a server.
+   */
+  cacheRemoteUser({ id, nodeName, handle, displayName, avatar, avatarUrl, bio, toldBy = null }) {
+    if (![id, nodeName, handle].every(v => typeof v === 'string' && v)) return null;
+    const ourName = this.getServerIdentity()?.nodeName;
+    if (ourName && nodeName.trim().toLowerCase() === ourName.toLowerCase()) return null;
     const now = new Date().toISOString();
+    const shown = [displayName || null, avatar || null, avatarUrl || null, bio || null];
 
+    if (toldBy !== nodeName) {
+      const added = this.db.prepare(`
+        INSERT INTO remote_users (id, node_name, handle, display_name, avatar, avatar_url, bio, cached_at, updated_at, told_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING
+      `).run(id, nodeName, handle, ...shown, now, now, toldBy);
+      if (added.changes === 0) {
+        this.db.prepare(`
+          UPDATE remote_users SET display_name = ?, avatar = ?, avatar_url = ?, bio = COALESCE(?, bio), updated_at = ?
+          WHERE id = ? AND node_name = ? AND handle = ? AND told_by = ?
+        `).run(...shown, now, id, nodeName, handle, toldBy);
+      }
+      return this.getRemoteUser(id);
+    }
+
+    // Their own server. Someone else's word never keeps its people out: a row
+    // holding this id for another server goes, if that server never said so.
+    this.db.prepare('DELETE FROM remote_users WHERE id = ? AND node_name != ? AND told_by IS NOT NULL AND told_by != node_name')
+      .run(id, nodeName);
     try {
       this.db.prepare(`
-        INSERT INTO remote_users (id, node_name, handle, display_name, avatar, avatar_url, bio, cached_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO remote_users (id, node_name, handle, display_name, avatar, avatar_url, bio, cached_at, updated_at, told_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (node_name, handle) DO UPDATE SET
           id = excluded.id,
           display_name = excluded.display_name,
           avatar = excluded.avatar,
           avatar_url = excluded.avatar_url,
           bio = excluded.bio,
-          updated_at = excluded.updated_at
-      `).run(id, nodeName, handle, displayName || null, avatar || null, avatarUrl || null, bio || null, now, now);
+          updated_at = excluded.updated_at,
+          told_by = excluded.told_by
+      `).run(id, nodeName, handle, ...shown, now, now, toldBy);
     } catch (err) {
       // The upsert only resolves the (node_name, handle) unique constraint. A
       // different (node_name, handle) can still map to an already-cached primary
       // key `id` (e.g. a handle change on the origin), which raises a UNIQUE
       // constraint on remote_users.id. Fall back to updating the existing row by
       // id so a single author never aborts a whole wave-broadcast sync.
-      if (/remote_users\.id/.test(String(err && err.message))) {
-        // Scoped to the node that already owns the row (CORTEX-COMM-007). The
-        // fallback exists for a handle change at the origin; without the
-        // node_name predicate it also let one peer rewrite another peer's
-        // cached user by naming their id.
-        const changed = this.db.prepare(`
-          UPDATE remote_users
-          SET handle = ?, display_name = ?, avatar = ?, avatar_url = ?, bio = ?, updated_at = ?
-          WHERE id = ? AND node_name = ?
-        `).run(handle, displayName || null, avatar || null, avatarUrl || null, bio || null, now, id, nodeName);
-        if (changed.changes === 0) {
-          console.warn(`[federation] ${nodeName} tried to rewrite cached user ${id}, which belongs to another node`);
-          return this.getRemoteUser(id);
-        }
-      } else {
-        throw err;
+      if (!/remote_users\.id/.test(String(err && err.message))) throw err;
+      // Scoped to the node that already owns the row (CORTEX-COMM-007). The
+      // fallback exists for a handle change at the origin; without the
+      // node_name predicate it also let one peer rewrite another peer's
+      // cached user by naming their id.
+      if (this.db.prepare('SELECT node_name FROM remote_users WHERE id = ?').get(id)?.node_name !== nodeName) {
+        console.warn(`[federation] ${nodeName} tried to rewrite cached user ${id}, which belongs to another node`);
+        return this.getRemoteUser(id);
       }
+      // The handle they took may be held for someone who had it before.
+      this.db.prepare('DELETE FROM remote_users WHERE node_name = ? AND handle = ? AND id != ?').run(nodeName, handle, id);
+      this.db.prepare(`
+        UPDATE remote_users
+        SET handle = ?, display_name = ?, avatar = ?, avatar_url = ?, bio = ?, updated_at = ?, told_by = ?
+        WHERE id = ? AND node_name = ?
+      `).run(handle, ...shown, now, toldBy, id, nodeName);
     }
 
     return this.getRemoteUser(id);
@@ -11858,7 +11906,7 @@ export class DatabaseSQLite {
     const rows = this.db.prepare(`
       SELECT rd.*, ru.display_name as author_display_name, ru.avatar as author_avatar, ru.avatar_url as author_avatar_url
       FROM remote_pings rd
-      LEFT JOIN remote_users ru ON rd.author_id = ru.id
+      LEFT JOIN remote_users ru ON rd.author_id = ru.id AND ru.node_name = rd.author_node
       WHERE rd.wave_id = ? AND rd.deleted = 0
         AND (rd.expires_at IS NULL OR rd.expires_at > ?)
       ORDER BY rd.created_at ASC
@@ -16064,13 +16112,13 @@ export class DatabaseSQLite {
 
   // ============ Cross-Port Authentication Methods (v2.56.0) ============
 
-  createCrossPortRequest({ id, guestNode, guestBaseUrl, nonce, browserBinding = null, purpose = 'login', userId = null }) {
+  createCrossPortRequest({ id, guestNode, guestBaseUrl, nonce, browserBinding = null, purpose = 'login', userId = null, homeNode = null }) {
     const now = new Date().toISOString();
     const expires = new Date(Date.now() + 5 * 60 * 1000).toISOString();
     this.db.prepare(`
-      INSERT INTO cross_port_requests (id, guest_node, guest_base_url, nonce, status, created_at, expires_at, browser_binding, purpose, user_id)
-      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
-    `).run(id, guestNode, guestBaseUrl, nonce, now, expires, browserBinding, purpose, userId);
+      INSERT INTO cross_port_requests (id, guest_node, guest_base_url, nonce, status, created_at, expires_at, browser_binding, purpose, user_id, home_node)
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+    `).run(id, guestNode, guestBaseUrl, nonce, now, expires, browserBinding, purpose, userId, homeNode);
   }
 
   getCrossPortRequest(id) {
