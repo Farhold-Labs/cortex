@@ -7513,6 +7513,21 @@ export class DatabaseSQLite {
           waveId: reportedPing.wave_id,
           waveName: wave?.title
         };
+      } else {
+        // One from another server, in a wave shared with it (v2.185.11).
+        const remote = this.getRemotePing(r.target_id);
+        const due = remote?.expiresAt && Date.parse(remote.expiresAt) <= Date.now();
+        const author = remote && this.db.prepare('SELECT handle, display_name FROM remote_users WHERE id = ? AND node_name = ?').get(remote.authorId, remote.authorNode);
+        if (remote) {
+          context = {
+            content: remote.deleted || due ? '' : remote.content,
+            authorHandle: `${author?.handle || remote.authorId}@${remote.authorNode}`,
+            authorName: author?.display_name || author?.handle,
+            createdAt: remote.createdAt,
+            waveId: remote.waveId,
+            waveName: this.getWave(remote.waveId)?.title
+          };
+        }
       }
     } else if (r.type === 'wave') {
       const wave = this.getWave(r.target_id);

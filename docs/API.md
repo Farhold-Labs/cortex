@@ -1927,7 +1927,7 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
   - `GET /api/waves/:id` adds `rekeyNeeded` (someone holding the current key is no longer in the wave, or a holder's account was deleted) and `canRotateKey` (owner, admin or moderator of the wave, who can read it).
   - `POST /api/waves/:id/key/rotate` `{ keyDistribution: [{ userId|null, encryptedWaveKey, senderPublicKey }] }`: wave owner, admins and moderators only (403 `NOT_WAVE_STAFF`). It must include the caller and only members who have keys (409 `KEY_MEMBERS_CHANGED`); since Batch 3C it may leave members out, and a key request is opened for each one left out. It must be wrapped with the caller's registered key (400 `SENDER_KEY_MISMATCH`). → `{ newKeyVersion }`, and `wave_key_rotated` to the wave.
   - `GET /api/e2ee/rekey-needed` → `{ waves: [{ id }] }`: waves this person should give a new key to. A `wave_rekey_needed` push `{ waveId }` goes to them when someone leaves.
-  - `POST /api/waves/:id/key/distribute`: only to a member (403 `NOT_A_MEMBER`), once per key version (409 `KEY_EXISTS`), with the caller's own key (400 `SENDER_KEY_MISMATCH`). `/key-grant` checks the sender key too. A `wave_key_request` push carries `requesterId`; devices look the key up with `GET /api/e2ee/keys/user/:id` and ignore `requesterPublicKey`.
+  - `POST /api/waves/:id/key/distribute`: only by someone who holds the current version (403 `KEY_NOT_HELD`, v2.185.11), only to a member (403 `NOT_A_MEMBER`), once per key version (409 `KEY_EXISTS`), with the caller's own key (400 `SENDER_KEY_MISMATCH`). `/key-grant` checks the sender key too. A `wave_key_request` push carries `requesterId`; devices look the key up with `GET /api/e2ee/keys/user/:id` and ignore `requesterPublicKey`.
   - **Older versions (v2.145.4).** `POST /api/waves/:id/key-request` asks for every version of the key the caller lacks that someone in the wave holds, not only the current one; it answers `{ requestId, versions }`, and 400 only when nothing is missing. The `wave_key_request` push carries `versions` and goes to everyone in the wave. `POST /api/waves/:id/key-grant` takes `keys: [{ keyVersion, encryptedWaveKey }]` (or `encryptedWaveKey` alone for the current version, as before). Each version is stored only if the granter holds it, is not above the current version, and the requester has no key for it yet; a requester no longer in the wave → 403 `NOT_A_MEMBER`. → `{ success, stored }`. The request is settled once nothing is missing. `GET /api/e2ee/key-requests` (v2.145.5) → `{ requests: [{ requestId, waveId, requesterId, versions }] }`: requests still open in waves where the caller holds a key, from people still in them, with the versions the caller can give; devices answer them on unlock, on reconnect and every ten minutes.
   - `GET /api/waves/:id/participants/keys` lists everyone in the wave (crew, narrowed audience), with `publicKey` or `null`.
   - `GET /api/e2ee/key-records` → `{ encryptedData, nonce, version }` (`version` 0 and nulls if none). `PUT` `{ encryptedData, nonce, expectedVersion }` saves only over the version read (409 `KEY_RECORDS_STALE` with the stored record, to merge). The record is encrypted on the device; the server never reads it.
@@ -2009,221 +2009,23 @@ People on other servers are asked, on their own server. Nothing of the wave is s
 - **`POST /api/community-invitations/:communityId/accept`** → `{ community }`: an active member with the `member` role (and any role granted with the invitation).
 - **`POST /api/community-invitations/:communityId/decline`** `{ block? }`: someone who was never a member leaves no trace; a former member goes back to `left`.
 
-### Messages Endpoints
+### Messages Endpoints (retired)
 
-> **⚠️ DEPRECATED (v1.10.0):** These endpoints are deprecated. Use the `/api/pings/*` endpoints instead.
->
-> **Response Headers:**
-> - `X-Deprecated: true`
-> - `X-Deprecated-Message: This endpoint is deprecated. Use /api/pings/* instead.`
-> - `Sunset: Sat, 01 Mar 2026 00:00:00 GMT`
->
-> **Migration Guide:**
-> - `POST /api/messages` → `POST /api/waves/:id/pings`
-> - `PUT /api/messages/:id` → `PUT /api/pings/:id`
-> - `DELETE /api/messages/:id` → `DELETE /api/pings/:id`
-> - `POST /api/messages/:id/react` → `POST /api/pings/:id/react`
-> - `POST /api/messages/:id/read` → `POST /api/pings/:id/read`
+The old names of the ping endpoints, deprecated since v1.10.0, were retired in v2.185.11. Every method of them answers 410 `ENDPOINT_RETIRED` to a signed-in caller, and nothing changes.
 
-#### POST /api/messages
-
-> ⚠️ **DEPRECATED** - Use `POST /api/waves/:id/pings` instead.
-
-Create a new message in a wave.
-
-**Authentication:** Required
-
-**Request Body:**
-
-```json
-{
-  "wave_id": "wave-550e8400-e29b-41d4-a716-446655440000",
-  "content": "This is my message with <strong>rich content</strong>",
-  "parent_id": null
-}
-```
-
-**Field Details:**
-
-- `wave_id` (string, required): ID of the wave
-- `content` (string, required): Message content (HTML allowed, sanitized server-side, max 10,000 chars)
-- `parent_id` (string, optional): ID of parent message for threaded replies
-
-**Response (201 Created):**
-
-```json
-{
-  "id": "msg-880e8400-e29b-41d4-a716-446655440005",
-  "waveId": "wave-550e8400-e29b-41d4-a716-446655440000",
-  "authorId": "user-550e8400-e29b-41d4-a716-446655440000",
-  "sender_name": "Malcolm Reynolds",
-  "sender_handle": "mal",
-  "sender_avatar": "M",
-  "sender_avatar_url": "/uploads/avatars/user-550e8400-1734567890.webp",
-  "content": "This is my message with <strong>rich content</strong>",
-  "parent_id": null,
-  "created_at": "2025-12-09T12:05:00.000Z",
-  "edited_at": null,
-  "reactions": [],
-  "readBy": ["user-550e8400-e29b-41d4-a716-446655440000"]
-}
-```
-
-**WebSocket Event:** `new_message` broadcast to wave participants
-
-**Push Notification:** Sent to offline/backgrounded users
-
-**Errors:**
-
-- `400`: Missing wave_id or content, or message too long
-- `403`: Access denied to wave
-- `404`: Wave not found
-
----
-
-#### PUT /api/messages/:id
-
-> ⚠️ **DEPRECATED** - Use `PUT /api/pings/:id` instead.
-
-Edit an existing message.
-
-**Authentication:** Required
-
-**Authorization:** Must be message author
-
-**Request Body:**
-
-```json
-{
-  "content": "Updated message content"
-}
-```
-
-**Response (200 OK):**
-
-```json
-{
-  "id": "msg-880e8400-e29b-41d4-a716-446655440005",
-  "content": "Updated message content",
-  "edited_at": "2025-12-09T12:10:00.000Z",
-  "version": 2,
-  "history": [
-    {
-      "version": 1,
-      "content": "Original message content",
-      "edited_at": "2025-12-09T12:05:00.000Z"
-    }
-  ]
-}
-```
-
-**WebSocket Event:** `message_edited` broadcast to wave participants
-
-**Notes:**
-
-- Edit history is tracked with version numbers
-- Max 10,000 characters
-
----
-
-#### DELETE /api/messages/:id
-
-> ⚠️ **DEPRECATED** - Use `DELETE /api/pings/:id` instead.
-
-Delete a message.
-
-**Authentication:** Required
-
-**Authorization:** Must be message author
-
-**Response (200 OK):**
-
-```json
-{
-  "success": true
-}
-```
-
-**WebSocket Event:** `message_deleted` broadcast to wave participants
-
-**Notes:**
-
-- If message has replies, it's replaced with "[Message deleted]" placeholder
-- If no replies, message is completely removed from UI
-
----
-
-#### POST /api/messages/:id/react
-
-> ⚠️ **DEPRECATED** - Use `POST /api/pings/:id/react` instead.
-
-Add or remove a reaction (emoji) to a message.
-
-**Authentication:** Required
-
-**Request Body:**
-
-```json
-{
-  "emoji": "👍"
-}
-```
-
-**Response (200 OK):**
-
-```json
-{
-  "id": "msg-880e8400-e29b-41d4-a716-446655440005",
-  "reactions": [
-    {
-      "emoji": "👍",
-      "users": [
-        {
-          "id": "user-550e8400-e29b-41d4-a716-446655440000",
-          "handle": "mal",
-          "displayName": "Malcolm Reynolds"
-        }
-      ]
-    }
-  ]
-}
-```
-
-**WebSocket Event:** `message_edited` broadcast to wave participants
-
-**Notes:**
-
-- Clicking same emoji again removes the reaction
-- Multiple users can react with the same emoji
-
----
-
-#### POST /api/messages/:id/read
-
-> ⚠️ **DEPRECATED** - Use `POST /api/pings/:id/read` instead.
-
-Mark a specific message as read.
-
-**Authentication:** Required
-
-**Response (200 OK):**
-
-```json
-{
-  "success": true
-}
-```
-
-**Notes:**
-
-- Adds current user to message's `readBy` array
-- Used for per-message read tracking (click-to-read UI)
+| Was | Use |
+|-----|-----|
+| `POST /api/messages` | `POST /api/pings` |
+| `PUT /api/messages/:id` | `PUT /api/pings/:id` |
+| `DELETE /api/messages/:id` | `DELETE /api/pings/:id` |
+| `POST /api/messages/:id/react` | `POST /api/pings/:id/react` |
+| `POST /api/messages/:id/read` | `POST /api/pings/:id/read` |
 
 ---
 
 ### Pings Endpoints
 
-Pings are the new name for messages (v2.0.0, formerly "droplets" in v1.10.0). All `/api/pings` endpoints are aliases for `/api/messages` endpoints with enhanced functionality.
+Pings are the new name for messages (v2.0.0, formerly "droplets" in v1.10.0).
 
 #### GET /api/waves/:id/pings
 
@@ -2250,7 +2052,7 @@ Get pings for a wave (alias for `/api/waves/:id/messages`).
 
 #### POST /api/waves/:id/pings
 
-Create a new ping in a wave (alias for `/api/messages`).
+Create a new ping in a wave.
 
 **Authentication:** Required
 
@@ -2279,7 +2081,9 @@ Create a new ping in a wave (alias for `/api/messages`).
 
 **WebSocket Event:** `new_ping` (and `new_message` for backward compatibility)
 
-**`parent_id` (v2.185.1):** the ping this one replies to. It must be a ping in the same wave, held here or from another server, or the wave's root ping (a burst wave starts from a ping in the wave it came from). Anything else, including a ping that doesn't exist, is 400 `PARENT_NOT_IN_WAVE`. The same applies to `POST /api/pings`, the deprecated `POST /api/messages`, a bot's `POST /api/bot/ping` and its webhook (`POST /api/webhooks/:botId/:secret`), which take it as `parentId`. Before v2.185.1 a reply to a ping from another server failed with 500 (since v2.183.0), and a parent in another wave was accepted.
+**Posting without signing in (v2.185.11):** a posting token (`POST /api/post/:token`), an incoming webhook, a bot (`POST /api/bot/ping`) and its webhook stop working while the account behind them is disabled, banned or no longer vouched for by its home server. A bot and its webhook then answer 403 `BOT_OWNER_INACTIVE`. A posting token (403) and an incoming webhook (401) also stop when whoever made them can no longer read the wave or post in it. None of them puts plain text into an encrypted wave: 400 `ENCRYPTION_REQUIRED`. A bot that holds the wave's key can post a sealed ping, which is checked as a person's is.
+
+**`parent_id` (v2.185.1):** the ping this one replies to. It must be a ping in the same wave, held here or from another server, or the wave's root ping (a burst wave starts from a ping in the wave it came from). Anything else, including a ping that doesn't exist, is 400 `PARENT_NOT_IN_WAVE`. The same applies to `POST /api/pings`, a bot's `POST /api/bot/ping` and its webhook (`POST /api/webhooks/:botId/:secret`), which take it as `parentId`. Before v2.185.1 a reply to a ping from another server failed with 500 (since v2.183.0), and a parent in another wave was accepted.
 
 ---
 
@@ -3046,7 +2850,7 @@ Reject a handle change request.
 
 #### POST /api/reports
 
-Report content (message, user, or wave). A message or wave the caller can't read answers 404 (v2.185.10), and `GET /api/reports` gives what was reported in `context` only while they can read it.
+Report content (message, user, or wave). A message can be one from another server (v2.185.11). A message or wave the caller can't read answers 404 (v2.185.10), and `GET /api/reports` gives what was reported in `context` only while they can read it.
 
 **Authentication:** Required
 
@@ -5248,7 +5052,7 @@ What Manage Community uses beyond the routes it always had. Role grants and revo
 | POST | `/api/waves` | any account | `privacy: 'public'` without a `channelId` (everyone on this server) is 403 `SERVER_PUBLIC_STAFF_ONLY` unless the caller is a server moderator or admin. In a channel, unchanged |
 | PUT | `/api/waves/:id` | as before | switching a wave to `public` outside a channel: the same 403. A wave already public may stay so |
 | GET | `/api/waves/:id` | can read the wave | adds `can_remove_pings`: wave staff, a server moderator, or a Community member holding `content.moderate` in the wave's channel |
-| DELETE | `/api/pings/:id` (and the legacy `/api/messages/:id`) | the author, wave staff, or `content.moderate` | through the Community: only in a channel wave the caller can read, and only a ping by someone they outrank there (403 `OUTRANKED`). Audited `ping.remove` (target the wave) |
+| DELETE | `/api/pings/:id` | the author, wave staff, or `content.moderate` | through the Community: only in a channel wave the caller can read, and only a ping by someone they outrank there (403 `OUTRANKED`). Audited `ping.remove` (target the wave) |
 | PUT, DELETE | `/api/events/:id` and the event's invite, chase and register routes | as before, or `event.manage` | in the channel of the event's wave, for a wave the caller can read |
 | GET | `/api/communities/:id/audit` | `audit.view` | each entry is `{ id, action, createdAt, actor: { id, name, handle } \| null, target, details }`. `target` is `{ type, id, name, gone? }`; a wave's `name` only if the caller can read it, a channel's only if they can see it listed. `details` is the stored metadata with channel ids read as names and no ping ids. Up to 200, newest first |
 | DELETE | `/api/communities/:id/channels/:channelId` | `channel.manage` | every wave in it leaves as if moved out (`unfileWave()`): a public one becomes private, kept by its participants and creator; a narrowed one keeps its named people. Previously only the columns were cleared (CORTEX-COMM-028) |

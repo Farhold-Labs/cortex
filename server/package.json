@@ -1,6 +1,6 @@
 {
   "name": "cortex-server",
-  "version": "2.185.10",
+  "version": "2.185.11",
   "description": "Cortex - Privacy-First Federated Communication Platform",
   "type": "module",
   "scripts": {
@@ -29,7 +29,7 @@
     "sharp": "^0.35.4",
     "uuid": "^11.1.1",
     "web-push": "^3.6.7",
-    "ws": "^8.23.1"
+    "ws": "^8.23.4"
   },
   "keywords": [
     "communication",

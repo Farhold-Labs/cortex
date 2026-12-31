@@ -5,6 +5,32 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.11] - 2026-12-30
+
+Three medium findings of the independent audit of 2026-12-24 (026, 027 and 030), and what v2.185.10 left over.
+
+### Security
+- **What posts for someone stops when they may no longer post** (026). A posting token, an incoming webhook and a bot act for whoever made them, and nobody asked again whether that person still could. A banned account went on posting through them, and so did someone who had been removed from the wave.
+  - All of them stop while the account behind them is disabled, banned, or no longer vouched for by its home server (`inGoodStanding()`). They work again once it is active.
+  - A posting token and an incoming webhook also stop when their maker can no longer read the wave or post in it, or an admin has suspended the sender (`postingLinkWorks()`). A bot has its own permission for a wave, given by an admin, so its owner needn't be in it.
+  - A bot's waiting key is taken up only if the bot may act. Trying the new key of a suspended bot was refused, but retired the key it had.
+  - A bot's webhook secret is compared in constant time.
+- **No plain text goes into an encrypted wave from outside** (026). The app has had to seal messages on the device since v2.143.0, but tokens, webhooks and bots still wrote plain text the server could read. They are refused now, and no token or webhook can be made for an encrypted wave. A bot can post a sealed ping, checked as a person's is. Support tickets aren't posted into a support wave that is encrypted; they are in the admin panel as always.
+- **The old `/api/messages` routes are gone** (027). They were a second copy of the ping routes that missed what those had learned since: they took plain text into encrypted waves, and let a message that had expired be edited. They were deprecated in v1.10.0, and nothing in the app uses them. They answer 410 `ENDPOINT_RETIRED`, and the log still says when something calls one. Use `/api/pings`.
+- **A wave key is given only by someone who can have it** (030). A key is never replaced once stored, so a false one locks a person out of the wave for good.
+  - `POST /api/waves/:id/key/distribute` takes one only from someone who holds the current version, as key requests always did. Any member could store one they had made up.
+  - One from another server counts only if the person who gave it is in the wave. That server could name anyone. A refused one leaves the request open.
+  - Both check that it has the form of a wrapped key.
+- **`ws` 8.23.4** (GHSA-rx28-c24h-x234, high): someone who had not signed in could make the server hold far more memory than the size limit on messages counts, by sending a message in many pieces and never ending it. The other one fixed there (GHSA-w7p6-25gg-jppr, a crash) needs compression, which is off here. **`js-yaml` 4.3.3** (GHSA-2xrw-5p2q-h55j), used when building the desktop app and by its updater.
+
+### Fixed
+- **Reporting a message works from its menu.** The app called it a "ping" and the server refused that word. A message from another server can be reported too; until now the answer was that it doesn't exist.
+- **TEST on an outgoing webhook works.** Its address was answered by the route for bots' webhooks.
+- **After the connection drops and returns, the server knows which wave is on the screen.** The app said so only when a wave was opened. Until it was opened again, a hidden wave being looked at closed after 5 minutes, which stopped a watch party's host, and notifications came for the wave on the screen.
+
+### Tested
+- `tests/security-2-185-11.test.cjs` runs each against a real server, and the security fixes again with the fix taken out, where the same checks come out the other way. Reconnecting runs the app's own socket code over a pretend socket.
+
 ## [2.185.10] - 2026-12-29
 
 The last four high findings of the independent audit of 2026-12-24 (021 to 024), and one found while fixing them.
