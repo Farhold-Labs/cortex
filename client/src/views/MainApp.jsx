@@ -1166,6 +1166,8 @@ function MainApp({ sharePingId }) {
     } else if (data.type === 'wave_rekey_needed') {
       // Someone who held this wave's key has left, and we can renew it (v2.143.0).
       if (e2eeRef.current.isUnlocked) e2eeRef.current.runPendingRotations();
+    } else if (data.type === 'e2ee_key_changed') {
+      if (data.userId && data.nodeName) e2eeRef.current.forgetRemoteKeys?.(data.userId, data.nodeName); // v2.185.12
     } else if (data.type === 'wave_key_granted') {
       // We received a redistributed wave key — reload the wave to decrypt content (v2.47.3)
       if (e2eeRef.current.isUnlocked && data.waveId) {

@@ -70,6 +70,11 @@ function normaliseExpiry(value) {
   return Number.isFinite(t) ? new Date(t).toISOString() : null;
 }
 
+/** Offers of one version of a wave key kept waiting for one person (v2.185.12). */
+const MAX_KEY_OFFERS = 5;
+/** And of those their device has looked at and couldn't use, kept to try again. */
+const MAX_SET_ASIDE_OFFERS = 20;
+
 function hideIfExpired(ping, now) {
   if (!ping.expiresAt || ping.deleted || ping.expiresAt > now) return ping;
   return {
@@ -4595,6 +4600,41 @@ export class DatabaseSQLite {
         `);
       }
     }
+
+    // v2.185.12 (docs/federated-e2ee/03-unreadable-keys.md): a copy of a wave
+    // key that its holder's device can't open. `reported_at`: the device said
+    // so. New copies wait beside it in wave_key_offers until that device has
+    // opened one: 'offered'; looked at, and set aside to try again because it
+    // opened nothing in the wave ('tried') or its sender couldn't be checked
+    // ('unchecked'); or 'refused'. The copy it replaced is 'kept'.
+    // remote_wave_key_requests.given: who has given already, in vain.
+    {
+      const cols = this.db.prepare('PRAGMA table_info(wave_encryption_keys)').all().map(c => c.name);
+      if (cols.length && !cols.includes('reported_at')) {
+        this.db.exec('ALTER TABLE wave_encryption_keys ADD COLUMN reported_at TEXT');
+      }
+      const asked = this.db.prepare('PRAGMA table_info(remote_wave_key_requests)').all().map(c => c.name);
+      if (asked.length && !asked.includes('given')) {
+        this.db.exec('ALTER TABLE remote_wave_key_requests ADD COLUMN given TEXT');
+      }
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS wave_key_offers (
+        id                 TEXT PRIMARY KEY,
+        wave_id            TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        key_version        INTEGER NOT NULL,
+        encrypted_wave_key TEXT NOT NULL,
+        sender_public_key  TEXT NOT NULL,
+        format             INTEGER NOT NULL DEFAULT 2,
+        sender_user_id     TEXT,
+        sender_node        TEXT,
+        state              TEXT NOT NULL DEFAULT 'offered',
+        created_at         TEXT NOT NULL,
+        changed_at         TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_wave_key_offers_holder ON wave_key_offers(user_id, wave_id, key_version);
+    `);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS remote_wave_key_requests (
         id         TEXT PRIMARY KEY,
@@ -14459,6 +14499,7 @@ export class DatabaseSQLite {
         format: row.format || 1,
         senderUserId: this.waveKeyWrapper(row),
         senderNode: row.sender_node || null,
+        reported: !!row.reported_at,
         currentKeyVersion: row.current_key_version || 1
       };
     }
@@ -14475,6 +14516,7 @@ export class DatabaseSQLite {
       format: row.format || 1,
       senderUserId: this.waveKeyWrapper(row),
       senderNode: row.sender_node || null,
+      reported: !!row.reported_at,
       currentKeyVersion: row.current_key_version || 1
     };
   }
@@ -14482,7 +14524,7 @@ export class DatabaseSQLite {
   // Get all wave keys for a user (for key rotation/history)
   getAllWaveKeysForUser(waveId, userId) {
     const rows = this.db.prepare(`
-      SELECT encrypted_wave_key, sender_public_key, key_version, format, created_at, sender_user_id, sender_node
+      SELECT encrypted_wave_key, sender_public_key, key_version, format, created_at, sender_user_id, sender_node, reported_at
       FROM wave_encryption_keys
       WHERE wave_id = ? AND user_id = ?
       ORDER BY key_version ASC
@@ -14495,6 +14537,7 @@ export class DatabaseSQLite {
       format: row.format || 1,
       senderUserId: this.waveKeyWrapper(row),
       senderNode: row.sender_node || null,
+      reported: !!row.reported_at, // v2.185.12: they can't open it
       createdAt: row.created_at
     }));
   }
@@ -14640,7 +14683,7 @@ export class DatabaseSQLite {
         SELECT key_version AS v FROM remote_pings WHERE wave_id = ? AND encrypted = 1 AND key_version IS NOT NULL
       )
       WHERE typeof(v) = 'integer' AND v BETWEEN 1 AND ?
-        AND v NOT IN (SELECT key_version FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version IS NOT NULL)
+        AND v NOT IN (SELECT key_version FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version IS NOT NULL AND reported_at IS NULL)
       ORDER BY v DESC LIMIT ?
     `).all(waveId, waveId, current, waveId, userId, limit).map(r => r.v);
   }
@@ -14657,7 +14700,7 @@ export class DatabaseSQLite {
   // `originRound` (Batch 3C): on a copy, which opening of that request this
   // is (the wave's server's time for it). One no newer than the opening held
   // changes nothing and returns null: a late or repeated relay.
-  upsertRemoteWaveKeyRequest(waveId, nodeName, userId, handle, versions, originRequestId = null, originRound = null) {
+  upsertRemoteWaveKeyRequest(waveId, nodeName, userId, handle, versions, originRequestId = null, originRound = null, given = []) {
     const now = new Date().toISOString();
     if (!Number.isInteger(originRound)) originRound = null;
     // Review 3C: an opening already settled (the settlement may have come
@@ -14669,13 +14712,13 @@ export class DatabaseSQLite {
     const existing = this.db.prepare('SELECT id, origin_request_id, origin_round FROM remote_wave_key_requests WHERE wave_id = ? AND node_name = ? AND user_id = ?').get(waveId, nodeName, userId);
     if (existing) {
       if (originRound !== null && Number.isInteger(existing.origin_round) && existing.origin_request_id === originRequestId && originRound <= existing.origin_round) return null;
-      this.db.prepare("UPDATE remote_wave_key_requests SET handle = ?, versions = ?, origin_request_id = ?, origin_round = ?, status = 'pending', created_at = ?, granted_at = NULL, granted_by = NULL, round = round + 1 WHERE id = ?")
-        .run(handle, JSON.stringify(versions), originRequestId, originRound, now, existing.id);
+      this.db.prepare("UPDATE remote_wave_key_requests SET handle = ?, versions = ?, origin_request_id = ?, origin_round = ?, given = ?, status = 'pending', created_at = ?, granted_at = NULL, granted_by = NULL, round = round + 1 WHERE id = ?")
+        .run(handle, JSON.stringify(versions), originRequestId, originRound, JSON.stringify(given), now, existing.id);
       return existing.id;
     }
     const id = `rkr-${uuidv4()}`;
-    this.db.prepare('INSERT INTO remote_wave_key_requests (id, wave_id, node_name, user_id, handle, versions, created_at, origin_request_id, origin_round) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, waveId, nodeName, userId, handle, JSON.stringify(versions), now, originRequestId, originRound);
+    this.db.prepare('INSERT INTO remote_wave_key_requests (id, wave_id, node_name, user_id, handle, versions, created_at, origin_request_id, origin_round, given) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, waveId, nodeName, userId, handle, JSON.stringify(versions), now, originRequestId, originRound, JSON.stringify(given));
     return id;
   }
 
@@ -14775,7 +14818,9 @@ export class DatabaseSQLite {
     if (!r) return null;
     let versions = [];
     try { versions = JSON.parse(r.versions || '[]'); } catch { versions = []; }
-    return { id: r.id, waveId: r.wave_id, nodeName: r.node_name, userId: r.user_id, handle: r.handle, versions, status: r.status, originRequestId: r.origin_request_id || null };
+    let given = [];
+    try { given = JSON.parse(r.given || '[]'); } catch { given = []; }
+    return { id: r.id, waveId: r.wave_id, nodeName: r.node_name, userId: r.user_id, handle: r.handle, versions, given, status: r.status, originRequestId: r.origin_request_id || null };
   }
 
   pendingRemoteWaveKeyRequests() {
@@ -14923,7 +14968,7 @@ export class DatabaseSQLite {
     return this.db.prepare(`
       SELECT r.id, r.wave_id, r.requester_id FROM wave_key_requests r
        WHERE r.status = 'pending' AND r.requester_id != ?
-         AND EXISTS (SELECT 1 FROM wave_encryption_keys k WHERE k.wave_id = r.wave_id AND k.user_id = ?)
+         AND EXISTS (SELECT 1 FROM wave_encryption_keys k WHERE k.wave_id = r.wave_id AND k.user_id = ? AND k.reported_at IS NULL)
        ORDER BY r.created_at DESC LIMIT ?
     `).all(userId, userId, limit);
   }
@@ -14943,19 +14988,177 @@ export class DatabaseSQLite {
    * doesn't (v2.145.4): a newcomer is given the current key, and the pings
    * from before they joined were encrypted under older ones.
    */
+  // v2.185.12: and the versions they hold a copy of that won't open. Someone
+  // whose own copy won't open isn't one who could give it.
   missingWaveKeyVersions(waveId, userId) {
     return this.db.prepare(`
       SELECT DISTINCT key_version FROM wave_encryption_keys
-      WHERE wave_id = ? AND key_version NOT IN (
-        SELECT key_version FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ?
+      WHERE wave_id = ? AND (user_id = ?) = (reported_at IS NOT NULL) AND key_version NOT IN (
+        SELECT key_version FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND reported_at IS NULL
       )
       ORDER BY key_version
-    `).all(waveId, waveId, userId).map(r => r.key_version);
+    `).all(waveId, userId, waveId, userId).map(r => r.key_version);
   }
 
   hasWaveKeyRow(waveId, userId, keyVersion) {
     return !!this.db.prepare('SELECT 1 FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version = ?')
       .get(waveId, userId, keyVersion);
+  }
+
+  // ============ Copies of a wave key that won't open (v2.185.12) ============
+  // docs/federated-e2ee/03-unreadable-keys.md. The server can't tell a good
+  // copy from a bad one, so only the holder's own device reports one, tries
+  // what others offer, and says which opened. A copy is never written over:
+  // the one replaced moves to wave_key_offers.
+  //
+  // Who HOLDS a key, for renewing it when someone leaves (waveNeedsRekey), is
+  // still every row: a report is only that person's word.
+
+  /** Holds this version, and hasn't said that it won't open: they can give it to others. */
+  canGiveWaveKey(waveId, userId, keyVersion) {
+    return !!this.db.prepare('SELECT 1 FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version = ? AND reported_at IS NULL')
+      .get(waveId, userId, keyVersion);
+  }
+
+  /**
+   * A key someone gave this person. Stored if they have none of that version;
+   * put beside the one they have if they reported it; otherwise nothing.
+   * One offer per giver, and another only a day after theirs was looked at in
+   * vain. Only those not looked at yet count towards the limit, so offers that
+   * are no use can't keep a good one out.
+   * @returns {'stored' | 'offered' | null}
+   */
+  giveWaveKey(waveId, userId, encryptedWaveKey, senderPublicKey, keyVersion, format, sender) {
+    const row = this.db.prepare('SELECT reported_at FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version = ?').get(waveId, userId, keyVersion);
+    if (!row) {
+      this.createWaveEncryptionKey(waveId, userId, encryptedWaveKey, senderPublicKey, keyVersion, null, format, sender);
+      return 'stored';
+    }
+    // Only one bound to its wave, version and recipient, by someone named.
+    if (!row.reported_at || format !== 2 || !sender?.userId) return null;
+    const now = new Date().toISOString();
+    const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const node = sender.node || null;
+    return this.db.transaction(() => {
+      const theirs = this.db.prepare("SELECT id, state, changed_at FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND key_version = ? AND sender_user_id = ? AND sender_node IS ? AND state != 'kept'")
+        .get(waveId, userId, keyVersion, sender.userId, node);
+      if (theirs && (theirs.state === 'offered' || theirs.changed_at > dayAgo)) return null;
+      const open = this.db.prepare("SELECT COUNT(*) AS n FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND key_version = ? AND state = 'offered'").get(waveId, userId, keyVersion).n;
+      if (open >= MAX_KEY_OFFERS) return null;
+      if (theirs) this.db.prepare('DELETE FROM wave_key_offers WHERE id = ?').run(theirs.id); // it was no use
+      this.db.prepare("DELETE FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND key_version = ? AND state = 'refused' AND changed_at <= ?").run(waveId, userId, keyVersion, dayAgo);
+      this.db.prepare(`INSERT INTO wave_key_offers (id, wave_id, user_id, key_version, encrypted_wave_key, sender_public_key, format, sender_user_id, sender_node, state, created_at, changed_at)
+        VALUES (?, ?, ?, ?, ?, ?, 2, ?, ?, 'offered', ?, ?)`)
+        .run(`wko-${uuidv4()}`, waveId, userId, keyVersion, encryptedWaveKey, senderPublicKey, sender.userId, node, now, now);
+      return 'offered';
+    })();
+  }
+
+  /** Who gave this person which version within a day, in vain so far: they aren't asked again. */
+  givenWaveKeys(waveId, userId) {
+    return this.db.prepare(`SELECT sender_user_id AS userId, sender_node AS nodeName, key_version AS keyVersion FROM wave_key_offers
+       WHERE wave_id = ? AND user_id = ? AND state != 'kept' AND (state = 'offered' OR changed_at > ?) ORDER BY changed_at DESC LIMIT 100`)
+      .all(waveId, userId, new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
+  }
+
+  /** Has this person already offered (or been refused) that version for them? */
+  hasOfferedWaveKey(waveId, userId, keyVersion, giverId) {
+    return !!this.db.prepare("SELECT 1 FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND key_version = ? AND sender_user_id = ? AND sender_node IS NULL AND state != 'kept' AND (state = 'offered' OR changed_at > ?)")
+      .get(waveId, userId, keyVersion, giverId, new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
+  }
+
+  /** Their device can't open this copy, named by itself: one that changed since isn't the one meant. */
+  reportWaveKey(waveId, userId, keyVersion, encryptedWaveKey) {
+    return this.db.prepare('UPDATE wave_encryption_keys SET reported_at = COALESCE(reported_at, ?) WHERE wave_id = ? AND user_id = ? AND key_version = ? AND encrypted_wave_key = ?')
+      .run(new Date().toISOString(), waveId, userId, keyVersion, encryptedWaveKey).changes > 0;
+  }
+
+  /** It opens after all. */
+  withdrawWaveKeyReport(waveId, userId, keyVersion, encryptedWaveKey) {
+    return this.db.transaction(() => {
+      const done = this.db.prepare('UPDATE wave_encryption_keys SET reported_at = NULL WHERE wave_id = ? AND user_id = ? AND key_version = ? AND encrypted_wave_key = ? AND reported_at IS NOT NULL')
+        .run(waveId, userId, keyVersion, encryptedWaveKey).changes > 0;
+      if (done) this.db.prepare("DELETE FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND key_version = ? AND state != 'kept'").run(waveId, userId, keyVersion);
+      return done;
+    })();
+  }
+
+  /** Those not looked at yet come first: the others were no use last time, and may wait on a server that is down. */
+  waveKeyOffers(waveId, userId) {
+    return this.db.prepare("SELECT * FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND state IN ('offered', 'tried', 'unchecked') ORDER BY key_version, state != 'offered', created_at, id")
+      .all(waveId, userId).map(r => ({
+        id: r.id, keyVersion: r.key_version, encryptedWaveKey: r.encrypted_wave_key, senderPublicKey: r.sender_public_key,
+        format: r.format, senderUserId: r.sender_user_id, senderNode: r.sender_node || null, state: r.state,
+      }));
+  }
+
+  /**
+   * Their device opened this offer: it changes places with the copy that
+   * wouldn't open, which is kept. The row stays, with when that version came,
+   * so who holds it never changes.
+   * @returns {'accepted' | 'already' | null}
+   */
+  acceptWaveKeyOffer(waveId, userId, offerId) {
+    return this.db.transaction(() => {
+      const offer = this.db.prepare('SELECT * FROM wave_key_offers WHERE id = ? AND wave_id = ? AND user_id = ?').get(offerId, waveId, userId);
+      if (!offer) return null;
+      const row = this.db.prepare('SELECT * FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version = ?').get(waveId, userId, offer.key_version);
+      if (offer.state === 'kept') return row && !row.reported_at ? 'already' : null; // the answer to the first try was lost
+      if (offer.state === 'refused' || !row?.reported_at) return null;
+      const now = new Date().toISOString();
+      this.db.prepare('UPDATE wave_encryption_keys SET encrypted_wave_key = ?, sender_public_key = ?, format = ?, sender_user_id = ?, sender_node = ?, reported_at = NULL WHERE id = ?')
+        .run(offer.encrypted_wave_key, offer.sender_public_key, offer.format, offer.sender_user_id, offer.sender_node, row.id);
+      this.db.prepare("UPDATE wave_key_offers SET encrypted_wave_key = ?, sender_public_key = ?, format = ?, sender_user_id = ?, sender_node = ?, state = 'kept', changed_at = ? WHERE id = ?")
+        .run(row.encrypted_wave_key, row.sender_public_key, row.format || 1, row.sender_user_id, row.sender_node, now, offer.id);
+      this.db.prepare("DELETE FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND key_version = ? AND state != 'kept'").run(waveId, userId, offer.key_version);
+      return 'accepted';
+    })();
+  }
+
+  /**
+   * Their device looked at it, and it is no use: it doesn't open ('refused'),
+   * or not yet of use ('tried', 'unchecked') and set aside to try again.
+   * One that failed on the wave's pings stays 'tried' when its sender can't be
+   * checked later: that is all that tells it from a good one once those pings
+   * are gone (review round 2). `changed_at` is when it was first looked at.
+   * @returns whether this was the first look, and so others may be asked
+   */
+  answerWaveKeyOffer(waveId, userId, offerId, state) {
+    return this.db.transaction(() => {
+      const offer = this.db.prepare("SELECT key_version, state, changed_at FROM wave_key_offers WHERE id = ? AND wave_id = ? AND user_id = ? AND state NOT IN ('kept', 'refused')").get(offerId, waveId, userId);
+      if (!offer || offer.state === state) return false;
+      if (offer.state === 'tried' && state === 'unchecked') return false;
+      const looked = offer.state === 'offered' ? new Date().toISOString() : offer.changed_at;
+      this.db.prepare('UPDATE wave_key_offers SET state = ?, changed_at = ? WHERE id = ?').run(state, looked, offerId);
+      // The oldest make room; their givers still wait out the day.
+      this.db.prepare(`UPDATE wave_key_offers SET state = 'refused' WHERE id IN (
+          SELECT id FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND key_version = ? AND state IN ('tried', 'unchecked')
+           ORDER BY changed_at DESC, id LIMIT -1 OFFSET ?)`).run(waveId, userId, offer.key_version, MAX_SET_ASIDE_OFFERS);
+      return offer.state === 'offered';
+    })();
+  }
+
+  /** Copies wrapped for a keypair that is gone: nothing opens them any more. */
+  deleteWaveKeyOffersFor(userId) {
+    this.db.prepare('DELETE FROM wave_key_offers WHERE user_id = ?').run(userId);
+  }
+
+  /**
+   * Sealed pings to try an offered key on: the newest of each author's sealed
+   * with that version, at most ten authors. None that expired or was deleted.
+   */
+  sealedSamples(waveId, keyVersion, limit = 10) {
+    const now = new Date().toISOString();
+    return this.db.prepare(`
+      SELECT author_id AS authorId, author_node AS authorNode, content, nonce, format, MAX(created_at) AS at FROM (
+        SELECT author_id, NULL AS author_node, content, nonce, COALESCE(format, 1) AS format, created_at FROM pings
+         WHERE wave_id = ? AND key_version = ? AND encrypted = 1 AND COALESCE(deleted, 0) = 0 AND nonce IS NOT NULL AND content != '' AND (expires_at IS NULL OR expires_at > ?)
+        UNION ALL
+        SELECT author_id, author_node, content, nonce, COALESCE(format, 1) AS format, created_at FROM remote_pings
+         WHERE wave_id = ? AND key_version = ? AND encrypted = 1 AND COALESCE(deleted, 0) = 0 AND nonce IS NOT NULL AND content != '' AND (expires_at IS NULL OR expires_at > ?)
+      ) GROUP BY author_id, author_node ORDER BY at DESC LIMIT ?
+    `).all(waveId, keyVersion, now, waveId, keyVersion, now, limit)
+      .map(({ at, ...p }) => p);
   }
 
   getUserKeyRecords(userId) {
@@ -15091,17 +15294,23 @@ export class DatabaseSQLite {
         if (!current) fail('NO_KEYS');
         if (keys) {
           if (waveKeys) {
+            // v2.185.12: one left out is the one the device read. A new copy
+            // may have taken its place since; that one isn't thrown away.
+            const now = this.db.prepare('SELECT encrypted_wave_key AS k FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version = ?');
+            if (waveKeys.some(k => k.drop && k.was !== undefined && now.get(k.waveId, userId, k.keyVersion)?.k !== k.was)) fail('WAVE_KEYS_CHANGED');
             const held = this.db.prepare('SELECT wave_id, key_version FROM wave_encryption_keys WHERE user_id = ?').all(userId)
               .map(r => `${r.wave_id}:${r.key_version}`).sort();
             const sent = waveKeys.map(k => `${k.waveId}:${k.keyVersion}`).sort();
             if (held.length !== sent.length || held.some((h, i) => h !== sent[i])) fail('WAVE_KEYS_CHANGED');
-            const upd = this.db.prepare('UPDATE wave_encryption_keys SET encrypted_wave_key = ?, sender_public_key = ?, format = ?, sender_user_id = ?, sender_node = NULL WHERE wave_id = ? AND user_id = ? AND key_version = ?');
+            const upd = this.db.prepare('UPDATE wave_encryption_keys SET encrypted_wave_key = ?, sender_public_key = ?, format = ?, sender_user_id = ?, sender_node = NULL, reported_at = NULL WHERE wave_id = ? AND user_id = ? AND key_version = ?');
             const drop = this.db.prepare('DELETE FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version = ?');
             for (const k of waveKeys) {
               if (k.drop) drop.run(k.waveId, userId, k.keyVersion);
               else upd.run(k.encryptedWaveKey, k.senderPublicKey, k.format || 1, k.senderPublicKey === keys.publicKey ? userId : null, k.waveId, userId, k.keyVersion);
             }
           }
+          // Offered and kept copies were wrapped for the keypair that goes now.
+          this.deleteWaveKeyOffersFor(userId);
           // v2.185.10: all of them or nothing. They were left out, and a GM who
           // replaced their keys could never open their GM documents again.
           const gmHeld = this.getAllGmKeyRowsForUser(userId).map(r => `${r.waveId}:${r.version}`).sort();
@@ -15342,7 +15551,7 @@ export class DatabaseSQLite {
           .run(detectAndEmbedMedia(sanitizeMessage(text.get(id))), id, waveId);
       }
       // The version count goes with the keys: encrypting it again starts at 1.
-      for (const table of ['wave_encryption_keys', 'bot_wave_keys', 'wave_key_requests', 'wave_key_versions', 'wave_key_metadata']) {
+      for (const table of ['wave_encryption_keys', 'wave_key_offers', 'bot_wave_keys', 'wave_key_requests', 'wave_key_versions', 'wave_key_metadata']) {
         this.db.prepare(`DELETE FROM ${table} WHERE wave_id = ?`).run(waveId);
       }
       this.setWaveEncryptionState(waveId, 0);
