@@ -30,33 +30,9 @@ function response() {
 }
 function request(body = {}) { return { body, params: { id: 'ping', waveId: 'wave' }, user: { userId: 'reader' } }; }
 
-for (const [body, postAllowed, repliesAllowed, code] of [
-  [{ wave_id: 'wave', content: 'hello' }, false, true, 'POSTING_RESTRICTED'],
-  [{ wave_id: 'wave', content: 'hello', parent_id: 'parent' }, true, false, 'REPLIES_DISABLED'],
-]) {
-  test(`legacy message creation enforces ${code}`, () => {
-    const handler = route('post', '/api/messages', {
-      db: { getWave: () => ({ id: 'wave' }) },
-      canAccessWaveFromCache: () => true,
-      canPostToWave: () => postAllowed,
-      waveAllowsReplies: () => repliesAllowed,
-    });
-    const res = response(); handler(request(body), res);
-    assert.equal(res.statusCode, 403); assert.equal(res.body.code, code);
-  });
-}
-for (const allowed of [false, true]) {
-  test(`legacy reactions reject ${allowed ? 'disabled reactions' : 'private wave outsiders'}`, () => {
-    const handler = route('post', '/api/messages/:id/react', {
-      db: { getMessage: () => ({ waveId: 'private' }), getWave: () => ({}) },
-      canAccessWaveFromCache: () => allowed,
-      waveAllowsReactions: () => false,
-    });
-    const res = response(); handler(request({ emoji: '👍' }), res);
-    assert.equal(res.statusCode, 403);
-  });
-}
-for (const endpoint of ['/api/pings/:id/read', '/api/messages/:id/read']) {
+// The old copies of these routes, under /api/messages, were retired in v2.185.11
+// (tests/security-2-185-11.test.cjs).
+for (const endpoint of ['/api/pings/:id/read']) {
   test(`${endpoint} rejects unauthorized read receipts before mutation`, () => {
     const handler = route('post', endpoint, {
       db: { getPing: () => ({ waveId: 'private' }) },
@@ -65,7 +41,7 @@ for (const endpoint of ['/api/pings/:id/read', '/api/messages/:id/read']) {
     const res = response(); handler(request(), res); assert.equal(res.statusCode, 403);
   });
 }
-for (const endpoint of ['/api/pings/:id', '/api/messages/:id']) {
+for (const endpoint of ['/api/pings/:id']) {
   for (const content of [undefined, null, {}, 42]) {
     test(`${endpoint} rejects non-string content ${JSON.stringify(content)}`, () => {
       const handler = route('put', endpoint, { db: { getMessage: () => ({ authorId: 'reader' }) }, canAccessWaveFromCache: () => true });
@@ -73,7 +49,7 @@ for (const endpoint of ['/api/pings/:id', '/api/messages/:id']) {
     });
   }
 }
-for (const endpoint of ['/api/pings/:id', '/api/messages/:id']) {
+for (const endpoint of ['/api/pings/:id']) {
   test(`${endpoint} refuses its author's edit once they can't read the wave (v2.185.4)`, () => {
     const handler = route('put', endpoint, { db: { getMessage: () => ({ authorId: 'reader', waveId: 'private' }) }, canAccessWaveFromCache: () => false });
     const res = response(); handler(request({ content: 'changed' }), res); assert.equal(res.statusCode, 403);

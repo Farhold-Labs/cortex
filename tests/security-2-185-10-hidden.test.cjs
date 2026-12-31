@@ -121,7 +121,7 @@ async function otherWays(v, k, token = v.ann) {
     notices: await get('/api/notifications'),
     share: await (async () => { const r = await s.api('GET', `/api/share/${v[`${k}Ping`]}`, { token }); return r.text.includes(k === 'open' ? 'Open one' : 'Hidden one'); })(),
     hook: await done('DELETE', `/api/incoming-webhooks/${v[`${k}Hook`]}`),
-    write: await done('POST', '/api/pings', { wave_id: wave, content: 'posted' }), writeOld: await done('POST', '/api/messages', { thread_id: wave, wave_id: wave, content: 'posted' }),
+    write: await done('POST', '/api/pings', { wave_id: wave, content: 'posted' }),
   };
 }
 const every = (o, value) => assert.deepEqual(o, Object.fromEntries(Object.keys(o).map(n => [n, value])));

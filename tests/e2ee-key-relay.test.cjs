@@ -43,6 +43,8 @@ const root = path.resolve(__dirname, '..');
 const password = 'KeyRelay-1!';
 // Since CORTEX-FED-001 a refusal is recorded (reject) before the break.
 const IN_WAVE_CHECK = "        if (!db.getWaveFederationNodes(ours.id).some(n => n.nodeName === sourceNode.nodeName)) { reject('sender is not in this wave'); break; }\n        if (typeof gId !== 'string'";
+// NEON-030 (v2.185.11): the person who gave it is in the wave.
+const GIVER_CHECK = "        if (!remoteWaveMember(ours.id, sender.nodeName, sender.userId)) { reject('grant by someone not in the wave'); break; }\n";
 // CORTEX-FED-002 (review round 3): a relayed grant that can't be passed on is not acknowledged.
 const RELAY_UNQUEUED = "          if (!q.queued) throw new Error(`grant for ${remoteReq.userId}@${remoteReq.nodeName} can't be passed on yet: their server can't be sent to`);\n";
 // Review 3C round 2: the lookup goes through copyOrNotYet, which keeps the origin check.
@@ -111,6 +113,9 @@ async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnque
     if (noInWaveCheck) {
       assert.ok(src.includes(IN_WAVE_CHECK), 'counterfactual: in-the-wave check not found');
       src = src.split(IN_WAVE_CHECK).join("        if (typeof gId !== 'string'");
+      // v2.185.11: and the check of the person, which now refuses it too.
+      assert.ok(src.includes(GIVER_CHECK), 'counterfactual: giver check not found');
+      src = src.split(GIVER_CHECK).join('');
     }
     if (ackUnqueuedRelay) {
       assert.ok(src.includes(RELAY_UNQUEUED), 'counterfactual: relayed grant queue check not found');

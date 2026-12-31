@@ -31,6 +31,8 @@ This document covers **Posting Tokens**. For the Admin Bot API see [API.md](API.
 
 Each wave supports up to 10 active tokens.
 
+A token acts for the person who made it. It stops working while they can't post in the wave themselves: they left it, only staff may post there now, or their account is disabled. An encrypted wave takes no tokens, because a script's message would be plain text on the server.
+
 ---
 
 ## Posting a message
@@ -65,8 +67,8 @@ No `Authorization` header is required. The token in the URL path identifies the 
 
 | Status | Meaning |
 |---|---|
-| 400 | Missing or empty `content` |
-| 403 | Token is invalid or has been revoked |
+| 400 | Missing or empty `content`, or the wave is encrypted (`ENCRYPTION_REQUIRED`) |
+| 403 | Token is invalid or has been revoked, or whoever made it may no longer post in the wave |
 | 404 | Wave no longer exists |
 | 429 | Rate limit exceeded |
 

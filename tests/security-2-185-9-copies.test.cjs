@@ -120,7 +120,7 @@ test('[013] an invitation, webhook or posting token made here before this versio
   assert.deepEqual(await useThem(await startServer(t, { seed: leftovers })), { invitation: 409, hook: 401, token: 403, inWave: false });
 });
 test('[013] counterfactual: they do without the rule', T, async (t) => {
-  const got = await useThem(await startServer(t, { seed: leftovers, patch: { 'server.js': [NO_JOIN_RULE, swap("    if (isWaveCopy(wave)) return res.status(401)", '    if (false) return res.status(401)'), swap("    if (isWaveCopy(wave)) return res.status(403).json({ error: 'Invalid token' });\n", '')] } }));
+  const got = await useThem(await startServer(t, { seed: leftovers, patch: { 'server.js': [NO_JOIN_RULE, swap("  return !isWaveCopy(wave) // v2.185.9", '  return true // v2.185.9')] } }));
   assert.equal(got.invitation, 200);
   assert.equal(got.inWave, true);
   assert.ok(got.hook < 300 && got.token < 300, `${got.hook} ${got.token}`);
