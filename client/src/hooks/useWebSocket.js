@@ -52,6 +52,7 @@ export function useWebSocket(token, onMessage) {
   const reconnectTimeoutRef = useRef(null);
   const pingIntervalRef = useRef(null);
   const pongTimeoutRef = useRef(null);
+  const viewingRef = useRef(null); // the wave on the screen
 
   // Keep onMessage ref updated without triggering reconnection
   useEffect(() => {
@@ -141,6 +142,9 @@ export function useWebSocket(token, onMessage) {
             setSocketAuthenticated(true);
             if (data.serverVersion) setServerVersion(data.serverVersion);
             console.log('✅ WebSocket authenticated');
+            // What is on the screen, which a new connection doesn't know. A hidden
+            // wave closes after 5 minutes of not being looked at (v2.185.11).
+            if (viewingRef.current) ws.send(JSON.stringify({ type: 'viewing_wave', waveId: viewingRef.current }));
             onMessageRef.current?.(data); // Forward so app can read server feature flags
           } else if (data.type === 'auth_error') {
             setConnected(false);
@@ -228,6 +232,7 @@ export function useWebSocket(token, onMessage) {
   }, [token]);
 
   const sendMessage = useCallback((message) => {
+    if (message.type === 'viewing_wave') viewingRef.current = message.waveId; // also while disconnected
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       console.log('🔌 [WS] Sending message:', message.type);
       wsRef.current.send(JSON.stringify(message));
