@@ -15,7 +15,8 @@ A wave key that can't be opened is replaced, and nothing is lost on the way. The
   - A key that opens nothing anyone else wrote isn't taken, and a message by whoever offers it is no proof, unless they are the wave's owner or a moderator.
   - Someone who says they can't open their key still counts as having it when they leave the wave, so it is renewed as always.
 - A device that still has an older keypair can't report keys: it opens none of them.
-- Copies that turn out to be no use hold no place that a good one needs. Five wrong ones would otherwise have kept everyone else's out (review, F-01).
+- Copies that turn out to be no use hold no place that a good one needs. Five wrong ones would otherwise have kept everyone else's out (review, F-01). One that was found wrong stays so, even if its sender can't be checked later and the messages it failed on have expired (review round 2, R2-01).
+- One account can have another server asked for fresh keys 30 times a minute at most, and asking about many people no longer lifts the wait for each (review round 2, R2-02).
 - Between servers, asking again names who has already given in vain, so the same person can't close the request again before anyone else sees it (review, F-03).
 
 ### Fixed

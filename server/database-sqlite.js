@@ -15083,8 +15083,9 @@ export class DatabaseSQLite {
     })();
   }
 
+  /** Those not looked at yet come first: the others were no use last time, and may wait on a server that is down. */
   waveKeyOffers(waveId, userId) {
-    return this.db.prepare("SELECT * FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND state IN ('offered', 'tried', 'unchecked') ORDER BY key_version, created_at, id")
+    return this.db.prepare("SELECT * FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND state IN ('offered', 'tried', 'unchecked') ORDER BY key_version, state != 'offered', created_at, id")
       .all(waveId, userId).map(r => ({
         id: r.id, keyVersion: r.key_version, encryptedWaveKey: r.encrypted_wave_key, senderPublicKey: r.sender_public_key,
         format: r.format, senderUserId: r.sender_user_id, senderNode: r.sender_node || null, state: r.state,
@@ -15117,14 +15118,18 @@ export class DatabaseSQLite {
   /**
    * Their device looked at it, and it is no use: it doesn't open ('refused'),
    * or not yet of use ('tried', 'unchecked') and set aside to try again.
+   * One that failed on the wave's pings stays 'tried' when its sender can't be
+   * checked later: that is all that tells it from a good one once those pings
+   * are gone (review round 2). `changed_at` is when it was first looked at.
    * @returns whether this was the first look, and so others may be asked
    */
   answerWaveKeyOffer(waveId, userId, offerId, state) {
     return this.db.transaction(() => {
-      const offer = this.db.prepare("SELECT key_version, state FROM wave_key_offers WHERE id = ? AND wave_id = ? AND user_id = ? AND state NOT IN ('kept', 'refused')").get(offerId, waveId, userId);
+      const offer = this.db.prepare("SELECT key_version, state, changed_at FROM wave_key_offers WHERE id = ? AND wave_id = ? AND user_id = ? AND state NOT IN ('kept', 'refused')").get(offerId, waveId, userId);
       if (!offer || offer.state === state) return false;
-      const now = new Date().toISOString();
-      this.db.prepare('UPDATE wave_key_offers SET state = ?, changed_at = ? WHERE id = ?').run(state, now, offerId);
+      if (offer.state === 'tried' && state === 'unchecked') return false;
+      const looked = offer.state === 'offered' ? new Date().toISOString() : offer.changed_at;
+      this.db.prepare('UPDATE wave_key_offers SET state = ?, changed_at = ? WHERE id = ?').run(state, looked, offerId);
       // The oldest make room; their givers still wait out the day.
       this.db.prepare(`UPDATE wave_key_offers SET state = 'refused' WHERE id IN (
           SELECT id FROM wave_key_offers WHERE wave_id = ? AND user_id = ? AND key_version = ? AND state IN ('tried', 'unchecked')

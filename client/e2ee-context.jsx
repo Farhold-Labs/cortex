@@ -981,7 +981,8 @@ export function E2EEProvider({ children, token, API_URL }) {
         // No use, or not now. Said to the server, so that it holds no place a
         // good one needs, and the others are asked again, once for each offer.
         const setAside = async (later) => {
-          if (later && offer.state === later) return;
+          // Already known; and not being able to check it now doesn't undo that it failed.
+          if (later && (offer.state === later || offer.state === 'tried')) return;
           const res = await answer({ accept: false, later }).catch(() => null);
           if (res?.ok && (await res.json()).first) askAgain = true;
         };

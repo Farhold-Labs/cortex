@@ -50,6 +50,7 @@ import { plainText } from './lib/plain-text.js';
 import { isReservedHandle } from './lib/reserved-handles.js';
 import * as keyStatements from './lib/key-statements.js';
 import { reserveWaveId, checkWaveIdReservation } from './lib/wave-id-reservation.js';
+import { createFreshAsks } from './lib/fresh-asks.js';
 import { parseTrustProxy, clientAddress, addressKey } from './lib/client-address.js';
 import { RateWindows } from './lib/rate-windows.js';
 import { Jobs, catchAsyncHandlers, createStopper } from './lib/process-life.js';
@@ -9477,7 +9478,7 @@ async function remoteUserKeys(nodeName, userId, { force = false } = {}) {
   return db.getRemoteUserKeys(nodeName, userId);
 }
 
-const remoteKeysAskedAt = new Map(); // when a device last had someone's asked for now
+const mayAskRemoteKeysNow = createFreshAsks();
 
 // A device asks for someone's keys on another server, through its own. Only
 // for a server you share an encrypted wave with.
@@ -9494,15 +9495,11 @@ app.get('/api/e2ee/keys/remote', authenticateToken, async (req, res) => {
     return res.status(404).json({ error: 'You share no encrypted conversation with that server', code: 'NOT_SHARED' });
   }
   // v2.185.12: `fresh=1` asks their server now, at most every 10 seconds a
-  // person. `confirmed` says that it answered: before a device calls a key
-  // forged it needs that, not a day-old copy from before they replaced theirs.
+  // person and 30 a minute for each of us (lib/fresh-asks.js). `confirmed` says
+  // that it answered: before a device calls a key forged it needs that, not a
+  // day-old copy from before they replaced theirs.
   const askedAt = Date.now();
-  const person = `${nodeName}|${userId}`;
-  const force = req.query.fresh === '1' && askedAt - (remoteKeysAskedAt.get(person) || 0) >= 10000;
-  if (force) {
-    if (remoteKeysAskedAt.size > 5000) remoteKeysAskedAt.clear();
-    remoteKeysAskedAt.set(person, askedAt);
-  }
+  const force = req.query.fresh === '1' && mayAskRemoteKeysNow(nodeName, userId, req.user.userId, askedAt);
   const keys = await remoteUserKeys(nodeName, userId, { force });
   if (!keys?.publicKey) return res.status(404).json({ error: 'No keys for that person', code: 'NO_KEYS' });
   const latest = keys.statements.reduce((a, b) => (!a || b.seq > a.seq ? b : a), null);

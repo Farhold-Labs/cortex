@@ -43,6 +43,8 @@ the old one is kept.** The same handshake as every other key here.
    (`tried`), or whose sender can't be checked just now (`unchecked`), is set
    aside: it stays to be tried again, at most 20 of them, and holds no place a
    good one needs. After the first look at each, the others are asked again.
+   One that is `tried` never goes back to `unchecked`: once the pings it failed
+   on are gone, that is all that tells it from a good one.
 
 A device reports only what is wrong with the copy: it doesn't open
 (`KEY_UNREADABLE`), or its sender's fingerprint never signed the key it was

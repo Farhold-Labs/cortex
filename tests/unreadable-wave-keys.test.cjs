@@ -141,6 +141,40 @@ test('counterfactual: with nothing said of it, the wrong key keeps its place', T
   assert.deepEqual(await crowdedOut(t, LEFT_WAITING), { value: undefined, again: 0, more: 0 });
 });
 
+/**
+ * kay's wrong key failed on zoe's ping. Then every ping is gone, and once kay
+ * can't be checked (review round 2, R2-01).
+ */
+const triedThenUnsure = async (t, patchDb, patch) => {
+  const s = await startServer(t, patchDb); const v = await wave(t, s);
+  v.spoil(v.wash);
+  const look = async (fault) => {
+    const b = await v.app(v.wash, { patch, fault });
+    const opens = !!(await asked(b, e => e.getWaveKey(v.waveId))).value;
+    await b.act(() => sleep(300)); await b.close();
+    return [opens, v.others(v.wash)[0]?.state, v.rows(v.wash)[0].reported];
+  };
+  const b = await v.app(v.wash, { patch }); await v.notices(b); await b.close();
+  await wrongKeyFromKay(v);
+  const looks = [await look()];
+  s.sql("UPDATE pings SET deleted = 1, content = '' WHERE wave_id = ?", v.waveId);
+  looks.push(await look());
+  looks.push(await look((p) => (p === '/e2ee/key-records' ? { status: 500, body: {} } : undefined)));
+  looks.push(await look());
+  return looks;
+};
+const STILL_WRONG = [false, 'tried', 1];
+test('a key that failed on the pings stays wrong when they are gone and its sender can\'t be checked', T, async (t) => {
+  assert.deepEqual(await triedThenUnsure(t), [STILL_WRONG, STILL_WRONG, STILL_WRONG, STILL_WRONG]);
+});
+const FORGETS_DB = (src) => swap(src, "      if (offer.state === 'tried' && state === 'unchecked') return false;\n", '', 'stays tried');
+const FORGETS = { name: 'forgets-it-failed', file: CLIENT, apply: (src) => swap(src, "(offer.state === later || offer.state === 'tried')", 'offer.state === later', 'known wrong') };
+test('counterfactual: were that forgotten, the wrong key is taken', T, async (t) => {
+  const looks = await triedThenUnsure(t, FORGETS_DB, FORGETS);
+  assert.deepEqual(looks.slice(0, 3), [STILL_WRONG, STILL_WRONG, [false, 'unchecked', 1]]);
+  assert.deepEqual([looks[3][0], looks[3][2]], [true, 0]);
+});
+
 const justReplaced = async (t, patch) => {
   const s = await startServer(t); const v = await wave(t, s);
   const b = await v.app(v.wash, { patch });
@@ -426,6 +460,35 @@ test('those looked at in vain make room, stay to be tried again, and end as refu
   assert.deepEqual(await states(), ['offered', 'offered', 'offered', 'tried', 'tried'], 'the oldest set aside is refused');
   assert.equal((await v.answer('bea', two.id, true)).status, 200, 'one set aside can still turn out right');
   assert.equal(v.row('bea').k, two.encryptedWaveKey);
+});
+
+test('one found wrong stays so, its first look counts, and new ones come first', T, async (t) => {
+  const v = await plain(t); await v.report('bea'); const { requestId } = (await v.ask('bea')).body;
+  await v.give('cat', requestId); const [{ id }] = await v.offers('bea');
+  const now = () => v.s.sql('SELECT state, changed_at AS at FROM wave_key_offers WHERE id = ?', id)[0];
+  await v.answer('bea', id, false, 'unchecked'); const { at } = now(); await sleep(5);
+  await v.answer('bea', id, false, 'tried');
+  assert.deepEqual({ ...now() }, { state: 'tried', at });
+  assert.equal((await v.answer('bea', id, false, 'unchecked')).body.first, false);
+  assert.deepEqual({ ...now() }, { state: 'tried', at });
+  await sleep(5); await v.give('dan', requestId);
+  assert.deepEqual((await v.offers('bea')).map(o => o.senderUserId), [v.dan.id, v.cat.id]);
+  await v.answer('bea', id, false);
+  assert.deepEqual({ ...now() }, { state: 'refused', at });
+});
+
+test('an ally is asked afresh so often, and no more when many are asked about', async () => {
+  const { createFreshAsks } = await import('../server/lib/fresh-asks.js');
+  const may = createFreshAsks({ perMinute: 3, most: 5 });
+  assert.deepEqual([may('n', 'a', 'me', 0), may('n', 'a', 'you', 9999), may('n', 'a', 'you', 10000)], [true, false, true]);
+  assert.deepEqual([may('n', 'b', 'me', 10001), may('n', 'c', 'me', 10002), may('n', 'd', 'me', 10003)], [true, true, false], 'three a minute');
+  assert.equal(may('m', 'd', 'me', 10003), true, 'of each ally');
+  assert.equal(may('n', 'd', 'me', 60000), true, 'and again a minute later');
+  const full = createFreshAsks({ perMinute: 100, most: 5 });
+  for (let i = 0; i < 5; i++) assert.equal(full('n', `x${i}`, 'me', 1000 + i), true);
+  assert.equal(full('n', 'x5', 'me', 1010), false, 'full');
+  assert.equal(full('n', 'x0', 'me', 1011), false, 'and the waits still hold');
+  assert.equal(full('n', 'x5', 'me', 11000), true, 'room once one is over');
 });
 
 test('refused, the same person may offer again after a day', T, async (t) => {
