@@ -90,8 +90,9 @@ async function fakeServer(answer) {
   peer.of = (type) => peer.got.filter(m => m.body?.type === type).map(m => m.body.payload);
   return peer;
 }
+const UNNAMED = "asked.has(k.keyVersion) && !gaveInVain(remoteReq.given, k.keyVersion, sender.userId, sender.nodeName))";
 
-async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnqueuedRelay = false } = {}) {
+async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnqueuedRelay = false, givenIgnored = false } = {}) {
   const c = await import(path.join(root, 'client/crypto.js'));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-relay-'));
   const peer = await fakeServer({ ok: true, accepted: true, wave: { title: 'Their wave', audience: 'people', encrypted: true, keyVersion: 1, servers: ['peer.example', 'third.example', 'host.example'] } });
@@ -116,6 +117,10 @@ async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnque
       // v2.185.11: and the check of the person, which now refuses it too.
       assert.ok(src.includes(GIVER_CHECK), 'counterfactual: giver check not found');
       src = src.split(GIVER_CHECK).join('');
+    }
+    if (givenIgnored) {
+      assert.ok(src.includes(UNNAMED), 'counterfactual: who gave in vain not found');
+      src = src.split(UNNAMED).join('asked.has(k.keyVersion))');
     }
     if (ackUnqueuedRelay) {
       assert.ok(src.includes(RELAY_UNQUEUED), 'counterfactual: relayed grant queue check not found');
@@ -248,6 +253,28 @@ async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnque
     r.settled = { peer: peer.of('wave_key_request_settled').length, third: third.of('wave_key_request_settled').length,
       offered: (await api('GET', '/api/e2ee/key-requests', { token: alice })).body.requests.filter(q => q.remote?.userId === 'u-yan').length };
 
+    // v2.185.12: zed's key was no use to yan, whose server says so when asking
+    // again. Neither zed nor alice (who gave too) is asked or counted.
+    {
+      clear();
+      const given = [{ userId: 'u-zed', nodeName: 'peer.example', keyVersion: 1 }, { userId: 'u-alice', nodeName: 'host.example', keyVersion: 1 }];
+      const askFor = (list) => inbox('third.example', 'wave_key_request', { originWaveId: waveId, user: { id: 'u-yan', handle: 'yan' }, versions: [1], given: list });
+      const toAlice = async () => (await api('GET', '/api/e2ee/key-requests', { token: alice })).body.requests.filter(q => q.remote?.userId === 'u-yan');
+      await askFor(given); await settle();
+      const passed = peer.of('wave_key_request_relay').pop();
+      const listed = (await toAlice()).length;
+      const direct = await api('POST', `/api/waves/${waveId}/key-grant-remote`, { token: alice, body: { requestId: passed?.requestId, senderPublicKey: enc.alice.publicKey, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }] } });
+      const again = () => inbox('peer.example', 'wave_key_grant_relay', { originWaveId: waveId, requestId: passed?.requestId, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: zedKey, sender: { userId: 'u-zed' } });
+      await again(); await settle();
+      r.inVain = { passed: passed?.given?.length, listed, direct: direct.body?.stored, sent: third.of('wave_key_grant').length, settled: third.of('wave_key_request_settled').length,
+        open: raw("SELECT status FROM remote_wave_key_requests WHERE id = ?", passed?.requestId)[0].status };
+      // Rubbish in place of the list, as from any other server, names nobody.
+      await askFor([null, 7, { userId: 5 }, { userId: 'u-alice', nodeName: 'host.example', keyVersion: 'x' }]);
+      r.inVain.rubbish = (await toAlice()).length;
+      await again(); await settle();
+      r.inVain.after = third.of('wave_key_grant').length;
+    }
+
     // a newcomer here: offered to peer and third too, and stored from peer's grant
     await api('POST', `/api/waves/${waveId}/participants`, { token: alice, body: { userId: 'u-bob' } });
     for (const i of ((await api('GET', '/api/wave-invitations', { token: bob })).body?.invitations || [])) await api('POST', `/api/wave-invitations/${i.id}/accept`, { token: bob });
@@ -311,6 +338,16 @@ async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnque
       await api('POST', `/api/waves/${copyId}/key-offers/${o?.id}`, { token: cy, body: { accept: true } });
       r.badCopyThere.replaced = mine()[0].k === o?.encryptedWaveKey;
       r.badCopyThere.open = raw("SELECT COUNT(*) AS n FROM wave_key_requests WHERE wave_id = ? AND status = 'pending'", copyId)[0].n;
+      // That one won't open either: refused, and asked again, its giver is named.
+      await api('POST', `/api/waves/${copyId}/key/unreadable`, { token: cy, body: { publicKey: enc.cy.publicKey, keys: [{ keyVersion: 1, encryptedWaveKey: mine()[0].k }] } });
+      await api('POST', `/api/waves/${copyId}/key-request`, { token: cy }); await grant();
+      const [o2] = (await api('GET', `/api/waves/${copyId}/key-offers`, { token: cy })).body.offers;
+      await api('POST', `/api/waves/${copyId}/key-offers/${o2?.id}`, { token: cy, body: { accept: false } });
+      clear(); await api('POST', `/api/waves/${copyId}/key-request`, { token: cy }); await settle();
+      r.badCopyThere.named = peer.of('wave_key_request').pop()?.given;
+      raw('UPDATE wave_encryption_keys SET reported_at = NULL WHERE wave_id = ? AND user_id = ?', copyId, 'u-cy');
+      raw("UPDATE wave_key_requests SET status = 'granted' WHERE wave_id = ?", copyId);
+
     }
 
     // relayed requests: from peer for yan@third (kept), from far (not), for someone on a server we aren't allied with (not)
@@ -354,12 +391,13 @@ test('key requests are relayed to every server in the wave, and answered through
     'a grant that can\'t be passed on yet is not acknowledged, and the request stays open');
   assert.deepEqual(r.grant, { to: 'u-yan', versions: [1], sender: 'u-zed@peer.example', key: true }, 'the retry of the same message: third gets it wrapped by zed, named by his own server, only versions asked');
   assert.deepEqual(r.settled, { peer: 1, third: 1, offered: 0 }, 'settled everywhere');
+  assert.deepEqual(r.inVain, { passed: 2, listed: 0, direct: 0, sent: 0, settled: 0, open: 'pending', rubbish: 1, after: 1 }, 'whoever gave in vain isn\'t counted again, and the request stays open for others');
   assert.deepEqual(r.localRelay, { status: 200, node: 'host.example', user: 'u-bob', third: 1 }, 'a newcomer here is offered elsewhere too');
   assert.deepEqual(r.localStored, ['1:2:u-zed@peer.example'], 'stored with who wrapped it');
   assert.equal(r.localNotOverwritten, true, 'never over a key they have');
   assert.deepEqual(r.badCopyHere, { asked: [1], relayed: [1], offers: ['1:u-zed@peer.example'], same: true, replaced: true, settledAt: [1, 1] },
     'a copy that won\'t open is asked for elsewhere too, replaced only when their device says so, and settled everywhere (v2.185.12)');
-  assert.deepEqual(r.badCopyThere, { unasked: [], asked: [1], offers: ['1:u-zed@peer.example'], same: true, replaced: true, open: 0 }, 'and so on a copy of the wave');
+  assert.deepEqual(r.badCopyThere, { unasked: [], asked: [1], offers: ['1:u-zed@peer.example'], same: true, replaced: true, open: 0, named: [{ userId: 'u-zed', nodeName: 'peer.example', keyVersion: 1 }] }, 'and so on a copy of the wave');
   assert.deepEqual(r.copyServers, ['peer.example', 'third.example'], 'a copy knows the wave\'s servers');
   assert.deepEqual(r.lookups, { third: ['u-cy'], far: [] }, 'a server in the wave may look up people here; one not in it may not');
   assert.equal(r.relayAhead, '409:NOT_YET', 'a relay naming a version the copy has not reached is held for later (Batch 3C)');
@@ -383,4 +421,9 @@ test('counterfactual: acknowledging a relayed grant that could not be passed on 
   const r = await run({ ackUnqueuedRelay: true });
   assert.deepEqual(r.heldRelay, { status: 200, rejected: false, receipt: 'processed', toThird: 0, rows: 0, offered: 1 },
     'with the check stripped, peer is told it arrived, and nothing goes on to third');
+});
+
+test('counterfactual: without the names, the same giver settles it again for nothing', { timeout: 180000 }, async () => {
+  const r = await run({ givenIgnored: true });
+  assert.deepEqual([r.inVain.sent, r.inVain.settled, r.inVain.open], [1, 1, 'granted']);
 });

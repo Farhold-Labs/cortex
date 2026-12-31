@@ -32,19 +32,29 @@ the old one is kept.** The same handshake as every other key here.
    servers too.
 3. **Offer.** `giveWaveKey()` is where every grant ends. No copy: stored. A
    reported one: put in `wave_key_offers`, format 2 only. Otherwise nothing. One
-   offer per giver, five open per version, and a giver whose offer was refused
-   may make another after a day.
+   offer per giver, and after it was looked at in vain, another a day later.
+   Five may wait per version. Only those the device hasn't looked at count.
 4. **Try.** `GET /api/waves/:id/key-offers` gives the offers and up to ten sealed
    pings of that version, the newest of each author. The device checks who
    wrapped an offer, opens it, and tries it on those pings.
-5. **Answer.** `POST /api/waves/:id/key-offers/:offerId { accept }`. Accepted, the
-   two copies change places in one transaction and the old one is `kept`.
-   Refused, it is out of the way and the request stays open.
+5. **Answer.** `POST /api/waves/:id/key-offers/:offerId { accept, later }`.
+   Accepted, the two copies change places in one transaction and the old one is
+   `kept`. One that doesn't open is `refused`. One that opens nothing in the wave
+   (`tried`), or whose sender can't be checked just now (`unchecked`), is set
+   aside: it stays to be tried again, at most 20 of them, and holds no place a
+   good one needs. After the first look at each, the others are asked again.
 
 A device reports only what is wrong with the copy: it doesn't open
 (`KEY_UNREADABLE`), or its sender's fingerprint never signed the key it was
 wrapped with (`KEY_UNTRUSTED`). When something can't be fetched, or none of the
-sender's statements can be had, it reports nothing. If a reported copy opens
+sender's statements can be had, it reports nothing.
+
+**"Never signed" is said only on statements read after the check began.** The key
+was wrapped before that, so if its sender signed it, the statement is in there.
+Judged by older ones, someone who has just replaced their keys looks like a
+forger. For someone on another server, theirs is asked at that moment
+(`/api/e2ee/keys/remote?fresh=1`), and only its answer (`confirmed`) counts, not
+a copy kept from before. If a reported copy opens
 after all, the device takes the report back.
 
 **What counts as proof.** A ping by whoever offers the key proves nothing: they
@@ -77,13 +87,18 @@ person reads and writes from then on. What was sealed before stays sealed.
 
 ## Between servers
 
-No new message. A copy's server keeps the report and the offers for its own
-people. The wave's server closes a request at the first full answer. If that one
-was bad, the device asks again, and since the same giver can't offer again for a
-day, another's answer is taken when it comes. A hostile server that always
-answers first can still keep others from being asked. Leaving givers out of a
-request would settle it and needs a protocol change. Until then, remove its
-people from the wave.
+No new message, one new field. A copy's server keeps the report and the offers
+for its own people. The wave's server closes a request at the first full answer.
+If that one was no use, the device asks again, and the request names who has
+given which version already (`given`, on `wave_key_request` and
+`wave_key_request_relay`). Those people aren't asked, and an answer from them
+isn't passed on or counted, so the request stays open for others. An older server
+ignores the field, and there the same giver can still close it.
+
+A hostile server can answer once for each of its people in the wave, and its
+own word is all there is on who signed what there. If it hands out a key that
+opens but won't say who made it, that copy is neither used nor reported. Remove
+its people from the wave.
 
 ## Step 2, not built
 

@@ -106,7 +106,7 @@ test('a wrong key is not taken for a good one, and the giver\'s own ping is no p
   assert.equal((await v.read(b)).value, 'hello all');
   assert.equal(v.rows(v.wash)[0].by, v.zoe.id);
 });
-const NO_PROOF = { name: 'takes-any-key', file: CLIENT, apply: (src) => swap(src, "        if (!(await opensWhatWasSealed(waveId, waveKey, samples[keyVersion], offer))) continue;\n", '', 'tried on pings') };
+const NO_PROOF = { name: 'takes-any-key', file: CLIENT, apply: (src) => swap(src, "        if (!(await opensWhatWasSealed(waveId, waveKey, samples[keyVersion], offer))) { await setAside('tried'); continue; }\n", '', 'tried on pings') };
 test('counterfactual: not tried on a ping, the wrong key is taken', T, async (t) => {
   const s = await startServer(t); const v = await wave(t, s);
   v.spoil(v.wash);
@@ -115,6 +115,84 @@ test('counterfactual: not tried on a ping, the wrong key is taken', T, async (t)
   await wrongKeyFromKay(v);
   await v.looksAgain(b); await v.read(b);
   assert.equal(v.rows(v.wash)[0].by, v.kay.id);
+});
+
+// Room for one offer instead of five: kay's fills it.
+const ROOM_FOR_ONE = (src) => swap(src, 'const MAX_KEY_OFFERS = 5;', 'const MAX_KEY_OFFERS = 1;', 'room');
+const crowdedOut = async (t, patch) => {
+  const s = await startServer(t, ROOM_FOR_ONE); const v = await wave(t, s);
+  v.spoil(v.wash);
+  const b = await v.app(v.wash, { patch });
+  await v.notices(b); await wrongKeyFromKay(v);
+  const asked = () => b.calls.filter(c => c.startsWith(`/waves/${v.waveId}/key-request`)).length;
+  const before = asked();
+  await v.looksAgain(b); await v.read(b); await b.act(() => sleep(600));
+  const again = asked() - before;
+  await v.looksAgain(b); await v.read(b); await b.act(() => sleep(600));
+  const more = asked() - before - again;
+  await v.answers(v.zoe); await v.looksAgain(b);
+  return { value: (await v.read(b)).value, again, more };
+};
+test('wrong keys don\'t keep a good one out, and the others are asked again, once', T, async (t) => {
+  assert.deepEqual(await crowdedOut(t), { value: 'hello all', again: 1, more: 0 });
+});
+const LEFT_WAITING = { name: 'says-nothing', file: CLIENT, apply: (src) => swap(src, "{ await setAside('tried'); continue; }", 'continue;', 'set aside') };
+test('counterfactual: with nothing said of it, the wrong key keeps its place', T, async (t) => {
+  assert.deepEqual(await crowdedOut(t, LEFT_WAITING), { value: undefined, again: 0, more: 0 });
+});
+
+const justReplaced = async (t, patch) => {
+  const s = await startServer(t); const v = await wave(t, s);
+  const b = await v.app(v.wash, { patch });
+  assert.equal((await v.read(b)).value, 'hello all'); // zoe's statements are remembered
+  const z = await v.app(v.zoe);
+  assert.equal((await asked(z, e => e.replaceKeys({ password: PASSWORD, recoveryKey: v.zoe.recoveryKey }))).value?.success, true);
+  assert.equal((await asked(z, e => e.rotateWaveKey(v.waveId))).error, undefined);
+  const said = await v.say(z, v.zoe, 'with new keys'); await z.close();
+  await v.looksAgain(b);
+  const read = await v.read(b, said); await b.act(() => sleep(600));
+  return { value: read.value, reported: v.rows(v.wash).map(r => r.reported) };
+};
+test('a key from someone who has just replaced theirs is a good one', T, async (t) => {
+  assert.deepEqual(await justReplaced(t), { value: 'with new keys', reported: [0, 0] });
+});
+// As it was: with what was read before, and never read again within ten seconds (here, a minute).
+const FROM_OLD_ONES = { name: 'judges-by-old-ones', file: CLIENT, apply: (src) => swap(src,
+  "        if (!row.senderNode && (statementsReadRef.current.get(row.senderUserId) || 0) >= started) return verdict({ list: statements, sure: true });",
+  "        if (!row.senderNode && Date.now() - (statementsReadRef.current.get(row.senderUserId) || 0) < 60000) return verdict({ list: statements, sure: true });", 'read since') };
+test('counterfactual: judged by statements read before, it is reported', T, async (t) => {
+  assert.deepEqual(await justReplaced(t, FROM_OLD_ONES), { value: undefined, reported: [0, 1] });
+});
+
+/** wash's keys are from zoe, now said to be on another server; `now` is what that server answers when asked afresh. */
+const elsewhere = async (t, now, patch) => {
+  const s = await startServer(t); const v = await wave(t, s);
+  const statements = async () => (await s.api('GET', `/e2ee/keys/user/${v.zoe.id}/statements`, v.wash.token)).body.statements;
+  const old = await statements();
+  const z = await v.app(v.zoe);
+  assert.equal((await asked(z, e => e.replaceKeys({ password: PASSWORD, recoveryKey: v.zoe.recoveryKey }))).value?.success, true);
+  assert.equal((await asked(z, e => e.rotateWaveKey(v.waveId))).error, undefined); await z.close();
+  const all = await statements(); assert.deepEqual([old.length, all.length], [1, 2]);
+  s.sql("UPDATE wave_encryption_keys SET sender_node = 'ally.example' WHERE user_id = ?", v.wash.id);
+  const answer = (statements, confirmed) => ({ status: 200, body: { nodeName: 'ally.example', userId: v.zoe.id, publicKey: 'x', statements, sealNodeName: null, confirmed } });
+  const b = await v.app(v.wash, { patch, fault: (p, n, opts, full) => {
+    if (p !== '/e2ee/keys/remote') return undefined;
+    return full.includes('fresh=1') ? answer(...now(old, all)) : answer(old, false);
+  } });
+  const key = await asked(b, e => e.getWaveKey(v.waveId)); await b.act(() => sleep(600));
+  return { opens: !!key.value, reported: v.rows(v.wash)[1].reported };
+};
+test('nor is someone elsewhere judged by what was remembered of them', T, async (t) => {
+  const [replaced, down, forged] = await Promise.all([
+    elsewhere(t, (old, all) => [all, true]), elsewhere(t, (old) => [old, false]), elsewhere(t, (old) => [old, true])]);
+  assert.deepEqual(replaced, { opens: true, reported: 0 }, 'asked again, their server names the new key');
+  assert.deepEqual(down, { opens: false, reported: 0 }, 'it didn\'t answer: not known');
+  assert.deepEqual(forged, { opens: false, reported: 1 }, 'it answered, and never signed it');
+});
+const REMEMBERED = { name: 'judges-by-remembered', file: CLIENT, apply: (src) => swap(src,
+  'if (row.senderNode) return verdict(await remoteStatementsNow(row.senderUserId, row.senderNode));', 'if (row.senderNode) return verdict({ list: statements, sure: true });', 'asked now') };
+test('counterfactual: by what was remembered, their good key is reported', T, async (t) => {
+  assert.deepEqual(await elsewhere(t, (old, all) => [all, true], REMEMBERED), { opens: false, reported: 1 });
 });
 
 test('rubbish offered first is refused, and the next one is still taken', T, async (t) => {
@@ -209,7 +287,8 @@ test('counterfactual: together, one bad copy keeps back them all', T, async (t) 
   s.sql('UPDATE wave_encryption_keys SET encrypted_wave_key = ? WHERE wave_id = ? AND user_id = ? AND key_version = 1', wrapped(), v.waveId, v.zoe.id);
   s.sql('DELETE FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ?', v.waveId, v.wash.id);
   await s.api('POST', `/waves/${v.waveId}/key-request`, v.wash.token);
-  await v.answers(v.zoe, { patch: ALL_OR_NONE });
+  // Her report doesn't arrive: with version 1 reported, she'd be asked for 2 alone the next time.
+  await v.answers(v.zoe, { patch: ALL_OR_NONE, fault: (p) => (/key\/unreadable$/.test(p) ? 'network' : undefined) });
   assert.deepEqual(v.rows(v.wash), []);
 });
 
@@ -269,7 +348,7 @@ async function plain(t, { patchDb, patchServer } = {}) {
   v.ask = (who) => s.api('POST', `/waves/${v.waveId}/key-request`, v[who].token);
   v.give = (from, requestId, more = {}) => s.api('POST', `/waves/${v.waveId}/key-grant`, v[from].token, { requestId, senderPublicKey: v[from].publicKey, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2, ...more }] });
   v.offers = async (who) => (await s.api('GET', `/waves/${v.waveId}/key-offers`, v[who].token)).body?.offers;
-  v.answer = (who, id, accept) => s.api('POST', `/waves/${v.waveId}/key-offers/${id}`, v[who].token, { accept });
+  v.answer = (who, id, accept, later) => s.api('POST', `/waves/${v.waveId}/key-offers/${id}`, v[who].token, { accept, later });
   v.pending = async (who) => (await s.api('GET', '/e2ee/key-requests', v[who].token)).body.requests.map(r => r.versions);
   return v;
 }
@@ -315,8 +394,8 @@ test('one offer each, five at most, and only the holder answers', T, async (t) =
   const offers = await v.offers('bea'); assert.equal(offers.length, 5);
   assert.deepEqual(await v.offers('cat'), []);
   assert.equal((await v.answer('cat', offers[0].id, true)).body.code, 'OFFER_GONE', 'not cat\'s to take');
-  assert.equal((await v.answer('cat', offers[0].id, false)).body.refused, false, 'nor to refuse');
-  assert.equal((await v.answer('bea', offers[0].id, false)).body.refused, true);
+  assert.equal((await v.answer('cat', offers[0].id, false)).body.first, false, 'nor to refuse');
+  assert.equal((await v.answer('bea', offers[0].id, false)).body.first, true);
   assert.equal((await v.answer('bea', offers[0].id, true)).status, 404, 'refused is refused');
   assert.equal((await v.give('gus', requestId)).body.stored, 1, 'which makes room');
   assert.equal(v.row('bea').k, bad.k);
@@ -327,6 +406,26 @@ test('one offer each, five at most, and only the holder answers', T, async (t) =
   assert.equal((await v.answer('bea', offers[2].id, true)).status, 404, 'the rest are gone');
   assert.deepEqual(v.s.sql('SELECT state, encrypted_wave_key AS k FROM wave_key_offers').map(o => [o.state, o.k]), [['kept', bad.k]]);
   assert.deepEqual(v.s.sql('SELECT status FROM wave_key_requests').map(r => r.status), ['granted']);
+});
+
+test('those looked at in vain make room, stay to be tried again, and end as refused', T, async (t) => {
+  const v = await plain(t, { patchDb: (src) => swap(src, 'const MAX_SET_ASIDE_OFFERS = 20;', 'const MAX_SET_ASIDE_OFFERS = 2;', 'set aside') });
+  await v.report('bea'); const { requestId } = (await v.ask('bea')).body;
+  const states = async () => (await v.offers('bea')).map(o => o.state).sort();
+  for (const m of ['cat', 'dan', 'eve', 'fay', 'gus']) assert.equal((await v.give(m, requestId)).body.stored, 1);
+  assert.equal((await v.give('ann', requestId)).body.stored, 0, 'full');
+  const [one, two, three] = await v.offers('bea');
+  assert.equal((await v.answer('bea', one.id, false, 'later')).status, 400);
+  assert.equal((await v.answer('cat', one.id, false, 'tried')).body.first, false, 'not cat\'s to say');
+  assert.equal((await v.answer('bea', one.id, false, 'unchecked')).body.first, true);
+  assert.equal((await v.answer('bea', one.id, false, 'tried')).body.first, false, 'the others are asked once for each');
+  assert.equal((await v.give('ann', requestId)).body.stored, 1, 'and it holds no place');
+  assert.equal((await v.give('cat', requestId)).body.stored, 0, 'its giver waits a day all the same');
+  assert.deepEqual(await states(), ['offered', 'offered', 'offered', 'offered', 'offered', 'tried']);
+  await sleep(5); await v.answer('bea', two.id, false, 'tried'); await sleep(5); await v.answer('bea', three.id, false, 'tried');
+  assert.deepEqual(await states(), ['offered', 'offered', 'offered', 'tried', 'tried'], 'the oldest set aside is refused');
+  assert.equal((await v.answer('bea', two.id, true)).status, 200, 'one set aside can still turn out right');
+  assert.equal(v.row('bea').k, two.encryptedWaveKey);
 });
 
 test('refused, the same person may offer again after a day', T, async (t) => {
@@ -410,7 +509,7 @@ test('a database from before v2.185.12 is brought up to date, keys untouched, on
   const first = new DatabaseSQLite({ dbPath });
   first.createUser({ id: 'u1', handle: 'ann', email: 'ann@example.test', passwordHash: 'x', displayName: 'ann' });
   const wave = first.createWave({ title: 'Old', privacy: 'private', createdBy: 'u1', encrypted: true, participants: [] });
-  first.db.exec('DROP TABLE wave_key_offers; ALTER TABLE wave_encryption_keys DROP COLUMN reported_at;');
+  first.db.exec('DROP TABLE wave_key_offers; ALTER TABLE wave_encryption_keys DROP COLUMN reported_at; ALTER TABLE remote_wave_key_requests DROP COLUMN given;');
   first.db.prepare("INSERT INTO wave_encryption_keys (id, wave_id, user_id, encrypted_wave_key, sender_public_key, key_version, created_at) VALUES ('k1', ?, 'u1', 'copy:nonce', 'pk', 1, '2026-01-01')").run(wave.id);
   first.db.close();
   for (let i = 0; i < 2; i++) {
@@ -418,6 +517,7 @@ test('a database from before v2.185.12 is brought up to date, keys untouched, on
     const row = d.db.prepare("SELECT encrypted_wave_key AS k, reported_at AS at FROM wave_encryption_keys WHERE id = 'k1'").get();
     assert.deepEqual({ ...row }, { k: 'copy:nonce', at: null });
     assert.equal(d.db.prepare('SELECT COUNT(*) AS n FROM wave_key_offers').get().n, 0);
+    assert.ok(d.db.prepare('PRAGMA table_info(remote_wave_key_requests)').all().some(c => c.name === 'given'));
     d.db.close();
   }
 });

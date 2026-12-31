@@ -1659,7 +1659,7 @@ CREATE TABLE IF NOT EXISTS remote_wave_key_requests (
         status     TEXT NOT NULL DEFAULT 'pending',
         created_at TEXT NOT NULL,
         granted_at TEXT,
-        granted_by TEXT, origin_request_id TEXT, origin_round TEXT, round INTEGER NOT NULL DEFAULT 1,
+        granted_by TEXT, origin_request_id TEXT, origin_round TEXT, round INTEGER NOT NULL DEFAULT 1, given TEXT,
         UNIQUE (wave_id, node_name, user_id)
       );
 

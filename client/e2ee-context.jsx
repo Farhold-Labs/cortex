@@ -901,10 +901,15 @@ export function E2EEProvider({ children, token, API_URL }) {
     // key must be one their fingerprint signed.
     if (row.originWaveId) originIdsRef.current.set(waveId, row.originWaveId);
     const origin = row.originWaveId || originIdsRef.current.get(waveId) || waveId;
-    if (checkWrapperRef.current) await checkWrapperRef.current(row);
+    let unsure = null;
+    if (checkWrapperRef.current) await checkWrapperRef.current(row).catch((err) => { if (err.code) throw err; unsure = err; });
     const me = await getSealIdentity();
     const context = crypto.waveKeyContext(origin, keyVersion, crypto.personAddress(me.userId, me.nodeName));
-    return crypto.decryptWaveKey(encKeyBase64, nonceBase64, senderPubKey, privateKey, { format: 2, context });
+    const key = await crypto.decryptWaveKey(encKeyBase64, nonceBase64, senderPubKey, privateKey, { format: 2, context });
+    // Who wrapped it can't be told just now, so it isn't used. One that doesn't
+    // open is no use whoever wrapped it, and said so above (v2.185.12).
+    if (unsure) throw unsure;
+    return key;
   }, [privateKey, publicKeyBase64, getSealIdentity]);
 
   // ============ A copy that won't open (v2.185.12) ============
@@ -933,7 +938,9 @@ export function E2EEProvider({ children, token, API_URL }) {
    * the only thing to try a good key on, and would keep it out.
    */
   const opensWhatWasSealed = useCallback(async (waveId, waveKey, samples, offer) => {
-    if (!samples?.length) return true; // nothing was sealed with it yet
+    // Nothing sealed with it yet. If this one failed on something that has
+    // expired or been deleted since, it is still the wrong one.
+    if (!samples?.length) return offer.state !== 'tried';
     const me = await getSealIdentity();
     const giver = `${offer.senderUserId}@${offer.senderNode && offer.senderNode !== me.nodeName ? offer.senderNode : ''}`;
     // A ping by whoever offers it proves nothing, unless nobody else wrote any.
@@ -961,7 +968,7 @@ export function E2EEProvider({ children, token, API_URL }) {
   /** The key from an offer that opens, now this person's copy; or null, with the bad copy reported. */
   const replaceBadCopy = useCallback(async (waveId, row, keyVersion, bad) => {
     const id = `${waveId}:${keyVersion}`;
-    let refused = false;
+    let askAgain = false;
     if (row.reported) {
       const res = await fetchAPI(`/waves/${waveId}/key-offers`).catch(() => null);
       // Not known what was offered (offline, or a hidden wave's PIN not given yet): looked up again next time.
@@ -970,17 +977,24 @@ export function E2EEProvider({ children, token, API_URL }) {
       if (originWaveId) originIdsRef.current.set(waveId, originWaveId);
       for (const offer of offers) {
         if (offer.keyVersion !== keyVersion || offer.format !== 2) continue;
-        const answer = (accept) => fetchAPI(`/waves/${waveId}/key-offers/${offer.id}`, { method: 'POST', body: JSON.stringify({ accept }) });
+        const answer = (body) => fetchAPI(`/waves/${waveId}/key-offers/${offer.id}`, { method: 'POST', body: JSON.stringify(body) });
+        // No use, or not now. Said to the server, so that it holds no place a
+        // good one needs, and the others are asked again, once for each offer.
+        const setAside = async (later) => {
+          if (later && offer.state === later) return;
+          const res = await answer({ accept: false, later }).catch(() => null);
+          if (res?.ok && (await res.json()).first) askAgain = true;
+        };
         let waveKey;
         try {
           waveKey = await unwrapWaveKey(waveId, { ...offer, originWaveId }, keyVersion);
         } catch (err) {
-          if (isBadCopy(err)) { refused = true; await answer(false).catch(() => {}); }
-          else bad.recheck = Date.now() + 30000; // can't be checked just now: it waits
+          if (isBadCopy(err)) await setAside();
+          else { bad.recheck = Date.now() + 30000; await setAside('unchecked'); }
           continue;
         }
-        if (!(await opensWhatWasSealed(waveId, waveKey, samples[keyVersion], offer))) continue;
-        const res = await answer(true).catch(() => null);
+        if (!(await opensWhatWasSealed(waveId, waveKey, samples[keyVersion], offer))) { await setAside('tried'); continue; }
+        const res = await answer({ accept: true }).catch(() => null);
         // No answer: it may be in place already. It opens either way, and the
         // next time this device looks, it finds it there or takes it again.
         if (res && !res.ok) continue;
@@ -998,7 +1012,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       if (!res || res.status >= 500) throw new Error("The server couldn't be told"); // tried again next time
       if (!res.ok) return null; // not this device's to say (KEYS_CHANGED)
     }
-    if (first || refused) askForNewCopy(waveId);
+    if (first || askAgain) askForNewCopy(waveId);
     return null;
   }, [fetchAPI, unwrapWaveKey, opensWhatWasSealed, askForNewCopy, publicKeyBase64]);
 
@@ -1247,6 +1261,9 @@ export function E2EEProvider({ children, token, API_URL }) {
   }, [fetchAPI]);
   remoteInfoFnRef.current = remoteInfo;
 
+  /** Someone elsewhere replaced their keys (v2.185.12): what is remembered of theirs is out of date. */
+  const forgetRemoteKeys = useCallback((userId, nodeName) => { remoteInfoRef.current.delete(`${userId}@${nodeName}`); }, []);
+
   const inspectKey = useCallback(async (userId, nodeName = null) => {
     let body;
     if (nodeName) {
@@ -1386,14 +1403,26 @@ export function E2EEProvider({ children, token, API_URL }) {
   }, []);
 
   /** Someone elsewhere's statements, each checked, by seq (v2.153.0). */
-  const remoteStatements = useCallback(async (userId, nodeName) => {
-    const info = await remoteInfo(userId, nodeName);
+  const checkedStatements = useCallback(async (userId, info) => {
     const checked = new Map();
     for (const st of info?.statements || []) {
       if (await crypto.verifyKeyStatement(st.identityKey, userId, st)) checked.set(st.seq, st);
     }
     return checked;
-  }, [remoteInfo]);
+  }, []);
+  const remoteStatements = useCallback(async (userId, nodeName) => checkedStatements(userId, await remoteInfo(userId, nodeName)), [remoteInfo, checkedStatements]);
+
+  /**
+   * The same, asked of their server now (v2.185.12). `sure`: it answered, so
+   * a key that isn't there was never signed. What is remembered is replaced.
+   */
+  const remoteStatementsNow = useCallback(async (userId, nodeName) => {
+    const res = await fetchAPI(`/e2ee/keys/remote?node=${encodeURIComponent(nodeName)}&userId=${encodeURIComponent(userId)}&fresh=1`);
+    if (!res.ok) return { list: new Map(), sure: false };
+    const info = await res.json();
+    remoteInfoRef.current.set(`${userId}@${nodeName}`, Promise.resolve(info));
+    return { list: await checkedStatements(userId, info), sure: info.confirmed === true };
+  }, [fetchAPI, checkedStatements]);
 
   /**
    * Ask for a local person's statements now, and remember them checked. Fails
@@ -1443,11 +1472,18 @@ export function E2EEProvider({ children, token, API_URL }) {
   // v2.185.8 [SECURITY] (NEON-009): judged by this device's own record of them
   // first (wrapperIsTheirs), once that record has been read. `signed`: a
   // signature is required, whoever they are (GM keys, below).
+  //
+  // v2.185.12: "never signed" is said only on statements read after the check
+  // began. The key was wrapped before then, so one signed by them is in there;
+  // with older ones, someone who has just replaced their keys looks like a
+  // forger. When they can't be read, or were just asked for, it isn't known.
   const wrapperChecksRef = useRef(new Map());
+  const wrapperAskedRef = useRef(new Map());
   const checkWrapper = useCallback(async (row, { signed = false } = {}) => {
     if (!row.senderUserId) throw Object.assign(new Error('A bound wave key must say who wrapped it'), { code: 'KEY_UNTRUSTED' });
     const id = `${row.senderUserId}@${row.senderNode || ''}:${row.senderPublicKey}${signed ? ':signed' : ''}`;
     if (!wrapperChecksRef.current.has(id)) {
+      const started = Date.now();
       const check = (async () => {
         const [state, statements] = await Promise.all([
           loadKeyRecords(),
@@ -1460,12 +1496,15 @@ export function E2EEProvider({ children, token, API_URL }) {
           wrapperKey: row.senderPublicKey, statements: [...list.values()], signed,
         });
         if (theirs(statements)) return true;
+        const verdict = ({ list, sure }) => theirs(list) || (sure && list.size ? false : null);
+        if (!row.senderNode && (statementsReadRef.current.get(row.senderUserId) || 0) >= started) return verdict({ list: statements, sure: true });
         // They may have replaced their keys since theirs were read (v2.185.10);
-        // asked again, but not for every key that fails.
-        const none = (list) => (list.size ? false : null); // none of theirs to be had: no verdict on the key (v2.185.12)
-        if (row.senderNode || Date.now() - (statementsReadRef.current.get(row.senderUserId) || 0) < 10000) return none(statements);
+        // asked again, but not each time the same key fails.
+        if (started - (wrapperAskedRef.current.get(id) || 0) < 10000) return null;
+        wrapperAskedRef.current.set(id, started);
+        if (row.senderNode) return verdict(await remoteStatementsNow(row.senderUserId, row.senderNode));
         const again = await loadStatements(row.senderUserId);
-        return theirs(again) || none(again);
+        return verdict({ list: again, sure: true });
       })();
       wrapperChecksRef.current.set(id, check);
       check.catch(() => wrapperChecksRef.current.delete(id));
@@ -1475,7 +1514,7 @@ export function E2EEProvider({ children, token, API_URL }) {
       wrapperChecksRef.current.delete(id);
       throw Object.assign(new Error("This wave key was wrapped with a key its sender's fingerprint never signed"), verdict === false ? { code: 'KEY_UNTRUSTED' } : {});
     }
-  }, [remoteStatements, localStatements, loadStatements, loadKeyRecords]);
+  }, [remoteStatements, remoteStatementsNow, localStatements, loadStatements, loadKeyRecords]);
   checkWrapperRef.current = checkWrapper;
 
   // A page of pings decrypts at once; redraw marks once for all of them.
@@ -2683,6 +2722,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     messageIdsRef.current.clear();
     originIdsRef.current.clear();
     remoteInfoRef.current.clear();
+    wrapperAskedRef.current.clear();
     wrapperChecksRef.current.clear();
     signerRef.current = null;
     setMyIdentity(null);
@@ -2937,6 +2977,7 @@ export function E2EEProvider({ children, token, API_URL }) {
     requestWaveKey,
     grantWaveKey,
     hasUnreadableKey, // v2.185.12
+    forgetRemoteKeys,
     createWaveWithEncryption,
     invalidateWaveKey,
     rotateWaveKey,

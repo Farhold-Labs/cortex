@@ -123,7 +123,7 @@ async function browser(t, s, handle, password, { reload = false, fault = () => u
     const p = String(url).replace('https://cortex.test/api', '');
     const bare = p.split('?')[0];
     seen[bare] = (seen[bare] || 0) + 1;
-    const f = await g.fault(bare, seen[bare], opts);
+    const f = await g.fault(bare, seen[bare], opts, p);
     if (f === 'network') throw new window.TypeError('Failed to fetch');
     if (f) { g.calls.push(`${bare} ${f.status}*`); const r = { ok: f.status < 300, status: f.status, json: async () => { if (f.text) throw new SyntaxError('html'); return f.body ?? {}; }, clone() { return this; } }; return r; }
     const res = await fetch(`${s.base}/api${p}`, { method: opts.method || 'GET', headers: { ...opts.headers }, body: opts.body });
