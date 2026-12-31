@@ -8838,15 +8838,15 @@ app.get('/api/e2ee/key-requests', authenticateToken, (req, res) => {
     const requests = [];
     for (const r of db.pendingWaveKeyRequestsFor(me)) {
       if (!canAccessWaveFromCache(r.wave_id, me) || !canAccessWaveFromCache(r.wave_id, r.requester_id)) continue;
-      const mine = new Set(db.getAllWaveKeysForUser(r.wave_id, me).map(k => k.keyVersion));
-      const versions = db.missingWaveKeyVersions(r.wave_id, r.requester_id).filter(v => mine.has(v));
+      const mine = new Set(db.getAllWaveKeysForUser(r.wave_id, me).filter(k => !k.reported).map(k => k.keyVersion));
+      const versions = db.missingWaveKeyVersions(r.wave_id, r.requester_id).filter(v => mine.has(v) && !db.hasOfferedWaveKey(r.wave_id, r.requester_id, v, me));
       if (versions.length) requests.push({ requestId: r.id, waveId: r.wave_id, requesterId: r.requester_id, versions });
     }
     // v2.153.0: from people on other servers, in this server's waves.
     for (const r of db.pendingRemoteWaveKeyRequests()) {
       // v2.154.0: or passed on by the wave's own server, which checked them.
       if (!canAccessWaveFromCache(r.waveId, me) || (!r.originRequestId && !remoteWaveMember(r.waveId, r.nodeName, r.userId))) continue;
-      const mine = new Set(db.getAllWaveKeysForUser(r.waveId, me).map(k => k.keyVersion));
+      const mine = new Set(db.getAllWaveKeysForUser(r.waveId, me).filter(k => !k.reported).map(k => k.keyVersion));
       const versions = r.versions.filter(v => mine.has(v));
       if (versions.length) requests.push({ requestId: r.id, waveId: r.waveId, remote: { nodeName: r.nodeName, userId: r.userId, handle: r.handle }, versions });
     }
@@ -9175,6 +9175,7 @@ app.post('/api/e2ee/keys/reset', authenticateToken, (req, res) => {
       // A waiting recovery key or keypair wraps the keys being wiped (v2.146.1).
       db.db.prepare("DELETE FROM credential_handovers WHERE subject_id = ? AND kind IN ('e2ee-recovery-key', 'e2ee-keypair')").run(userId);
       db.db.prepare('DELETE FROM wave_encryption_keys WHERE user_id = ?').run(userId);
+      db.deleteWaveKeyOffersFor(userId); // v2.185.12
       const tables = db.deleteGmKeysFor(userId); // v2.185.10: they open with the keypair being wiped
       if (tables.length) afterReset = () => tellGmsOf(tables);
       announceKeyChange(userId, sharing);
@@ -9346,7 +9347,7 @@ app.post('/api/e2ee/keys/replace', authenticateToken, (req, res) => {
     // Each wave key you hold, rewrapped for the new keypair, or `drop` for one
     // that wouldn't open (a member's device gives it again on request).
     if (!Array.isArray(waveKeys) || waveKeys.length > 20000 || !waveKeys.every(k =>
-      k && typeof k.waveId === 'string' && Number.isInteger(k.keyVersion) && (k.drop === true || (
+      k && typeof k.waveId === 'string' && Number.isInteger(k.keyVersion) && ((k.drop === true && (k.was === undefined || typeof k.was === 'string')) || (
         typeof k.encryptedWaveKey === 'string' && k.encryptedWaveKey.length <= 1000
         && /^[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(k.encryptedWaveKey)
         // v2.185.8: a format-1 key the device couldn't trace stays traceable
@@ -19988,6 +19989,7 @@ app.post('/api/admin/users/:id/reset-encryption', authenticateToken, (req, res) 
       // A waiting recovery key or keypair wraps the keys being wiped (v2.146.1).
       db.db.prepare("DELETE FROM credential_handovers WHERE subject_id = ? AND kind IN ('e2ee-recovery-key', 'e2ee-keypair')").run(targetUserId);
       db.db.prepare('DELETE FROM wave_encryption_keys WHERE user_id = ?').run(targetUserId);
+      db.deleteWaveKeyOffersFor(targetUserId); // v2.185.12
       const tables = db.deleteGmKeysFor(targetUserId); // v2.185.10: they open with the keypair being wiped
       if (tables.length) afterReset = () => tellGmsOf(tables);
       announceKeyChange(targetUserId, sharing);
@@ -23912,9 +23914,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         let stored = 0;
         db.db.transaction(() => {
           for (const k of gKeys) {
-            if (k.keyVersion > current || db.hasWaveKeyRow(ours.id, localReq.requester_id, k.keyVersion)) continue;
-            db.createWaveEncryptionKey(ours.id, localReq.requester_id, k.encryptedWaveKey, gSender, k.keyVersion, null, k.format === 2 ? 2 : 1, { userId: sender.userId, node: sender.nodeName });
-            stored++;
+            if (k.keyVersion > current) continue;
+            // v2.185.12: beside the one they have, if their device can't open that.
+            if (db.giveWaveKey(ours.id, localReq.requester_id, k.encryptedWaveKey, gSender, k.keyVersion, k.format === 2 ? 2 : 1, { userId: sender.userId, node: sender.nodeName })) stored++;
           }
           if (db.missingWaveKeyVersions(ours.id, localReq.requester_id).length === 0) db.grantWaveKeyRequest(localReq.id, null);
         })();
@@ -23966,9 +23968,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           // them nothing more.
           if (kKeys.some(k => k.keyVersion > current)) throw new FederationNotYet('a key version this copy has not reached yet');
           for (const k of kKeys) {
-            if (k.keyVersion > current || db.hasWaveKeyRow(copy.id, userId, k.keyVersion)) continue;
-            db.createWaveEncryptionKey(copy.id, userId, k.encryptedWaveKey, kSender, k.keyVersion, null, k.format === 2 ? 2 : 1, sender);
-            stored.add(userId);
+            if (k.keyVersion > current) continue;
+            // v2.185.12: beside the one they have, if their device can't open that.
+            if (db.giveWaveKey(copy.id, userId, k.encryptedWaveKey, kSender, k.keyVersion, k.format === 2 ? 2 : 1, sender)) stored.add(userId);
           }
           if (stored.size) {
             const local = db.db.prepare("SELECT id FROM wave_key_requests WHERE wave_id = ? AND requester_id = ? AND status = 'pending'").get(copy.id, userId);
@@ -30012,6 +30014,7 @@ app.get('/api/waves/:id/key', authenticateToken, (req, res) => {
       senderPublicKey: keyData.senderPublicKey,
       keyVersion: keyData.keyVersion,
       format: keyData.format || 1,
+      reported: keyData.reported, // v2.185.12
       currentKeyVersion: keyData.currentKeyVersion,
       // v2.153.0: format-2 seals name the wave by its id on its own server.
       originWaveId: originWaveIdOf(wave),
@@ -30091,7 +30094,7 @@ app.post('/api/waves/:id/key/distribute', authenticateToken, (req, res) => {
     // is never replaced, and locked the person out or had them seal with it.
     if (!db.isWaveEncrypted(waveId)) return res.status(400).json({ error: 'Wave is not encrypted' });
     const currentVersion = db.getWaveKeyVersion(waveId);
-    if (!db.hasWaveKeyRow(waveId, req.user.userId, currentVersion)) {
+    if (!db.canGiveWaveKey(waveId, req.user.userId, currentVersion)) {
       return res.status(403).json({ error: 'You do not hold this key', code: 'KEY_NOT_HELD' });
     }
     if (!validWrappedKeys([{ keyVersion: currentVersion, encryptedWaveKey, format }])) return res.status(400).json({ error: 'Invalid keys' });
@@ -30246,10 +30249,9 @@ app.post('/api/waves/:id/key-grant', authenticateToken, (req, res) => {
     commitWithOutbox(() => {
       for (const k of keys) {
         if (k.keyVersion > currentVersion) continue;
-        if (!db.hasWaveKeyRow(waveId, granterId, k.keyVersion)) continue;
-        if (db.hasWaveKeyRow(waveId, request.requester_id, k.keyVersion)) continue;
-        db.createWaveEncryptionKey(request.wave_id, request.requester_id, k.encryptedWaveKey, senderPublicKey, k.keyVersion, null, k.format, { userId: granterId });
-        stored++;
+        if (!db.canGiveWaveKey(waveId, granterId, k.keyVersion)) continue;
+        // v2.185.12: beside the one they have, if their device can't open that.
+        if (db.giveWaveKey(waveId, request.requester_id, k.encryptedWaveKey, senderPublicKey, k.keyVersion, k.format, { userId: granterId })) stored++;
       }
       // Settled once they lack nothing; otherwise it waits for someone who
       // holds the rest.
@@ -30272,6 +30274,107 @@ app.post('/api/waves/:id/key-grant', authenticateToken, (req, res) => {
   } catch (err) {
     console.error('Wave key grant error:', err);
     res.status(500).json({ error: 'Failed to grant wave key' });
+  }
+});
+
+// ============ A wave key that won't open (v2.185.12) ============
+// docs/federated-e2ee/03-unreadable-keys.md. Only for one's own keys: a
+// person's device reports a copy it can't open, which makes that version one
+// they lack; what others then give waits beside it (giveWaveKey) until the
+// device says which one opened. Nothing is written over.
+
+/** Encrypted, theirs to read; or the refusal, sent. */
+function encryptedWaveFor(req, res) {
+  const wave = db.getWave(req.params.id);
+  if (!wave || !canAccessWaveFromCache(wave.id, req.user.userId)) { res.status(403).json({ error: 'Access denied' }); return null; }
+  if (!db.isWaveEncrypted(wave.id)) { res.status(400).json({ error: 'Wave is not encrypted' }); return null; }
+  return wave;
+}
+
+/** Their request is settled once they lack nothing, as after a grant. Inside commitWithOutbox. */
+function settleKeyRequestOf(wave, userId) {
+  const missing = wave.federationState === 'participant' ? copyMissingKeyVersions(wave.id, userId) : db.missingWaveKeyVersions(wave.id, userId);
+  if (missing.length) return;
+  const open = db.db.prepare("SELECT id FROM wave_key_requests WHERE wave_id = ? AND requester_id = ? AND status = 'pending'").get(wave.id, userId);
+  if (!open) return;
+  db.grantWaveKeyRequest(open.id, null);
+  if (wave.federationState === 'origin') announceRequestSettled(wave.id, open.id);
+}
+
+// `keys: [{ keyVersion, encryptedWaveKey }]`: the copies themselves, so one that
+// was replaced meanwhile isn't reported. `readable: true` takes a report back.
+// `publicKey`: whose keypair couldn't open them. A device that still has an
+// older one can't open any key, and would report them all.
+app.post('/api/waves/:id/key/unreadable', authenticateToken, (req, res) => {
+  try {
+    const wave = encryptedWaveFor(req, res);
+    if (!wave) return;
+    const userId = req.user.userId;
+    const { keys, publicKey, readable } = req.body || {};
+    if (!validWrappedKeys(keys)) return res.status(400).json({ error: 'Invalid keys' });
+    if (!publicKey || publicKey !== db.getUserPublicKey(userId)) {
+      return res.status(409).json({ error: 'Your keys changed on another device', code: 'KEYS_CHANGED' });
+    }
+    let changed = 0;
+    commitWithOutbox(() => {
+      for (const k of keys) {
+        const done = readable === true
+          ? db.withdrawWaveKeyReport(wave.id, userId, k.keyVersion, k.encryptedWaveKey)
+          : db.reportWaveKey(wave.id, userId, k.keyVersion, k.encryptedWaveKey);
+        if (done) changed++;
+      }
+      if (readable === true && changed) settleKeyRequestOf(wave, userId);
+    });
+    if (readable !== true && changed) console.log(`🔑 ${changed} wave key version(s) reported unreadable by their holder in ${wave.id}`);
+    res.json({ success: true, [readable === true ? 'withdrawn' : 'reported']: changed });
+  } catch (err) {
+    console.error('Unreadable key report error:', err);
+    res.status(500).json({ error: 'Failed to report the key' });
+  }
+});
+
+// What others gave for the reported versions, and sealed pings to try it on.
+// Not among the key routes that skip a hidden wave's PIN (WAVE_KEY_ROUTE):
+// this one says something of what is in the wave.
+app.get('/api/waves/:id/key-offers', authenticateToken, (req, res) => {
+  try {
+    const wave = encryptedWaveFor(req, res);
+    if (!wave) return;
+    const offers = db.waveKeyOffers(wave.id, req.user.userId)
+      .map(o => ({ ...o, giverMayRenew: !o.senderNode && canRotateWaveKey(wave, o.senderUserId) }));
+    const samples = {};
+    for (const { keyVersion } of offers) samples[keyVersion] ??= db.sealedSamples(wave.id, keyVersion);
+    res.json({ offers, samples, originWaveId: originWaveIdOf(wave) });
+  } catch (err) {
+    console.error('Key offers error:', err);
+    res.status(500).json({ error: 'Failed to get the offered keys' });
+  }
+});
+
+// `accept: true`: their device opened it, and it becomes their copy. Otherwise it didn't.
+app.post('/api/waves/:id/key-offers/:offerId', authenticateToken, (req, res) => {
+  try {
+    const wave = encryptedWaveFor(req, res);
+    if (!wave) return;
+    const userId = req.user.userId;
+    if (req.body?.accept !== true) {
+      return res.json({ success: true, refused: db.refuseWaveKeyOffer(wave.id, userId, req.params.offerId) });
+    }
+    const result = commitWithOutbox(() => {
+      const r = db.acceptWaveKeyOffer(wave.id, userId, req.params.offerId);
+      if (r === 'accepted') settleKeyRequestOf(wave, userId);
+      return r;
+    });
+    if (!result) return res.status(404).json({ error: 'That key is no longer offered', code: 'OFFER_GONE' });
+    if (result === 'accepted') {
+      // Their other devices read the wave again.
+      broadcastToUser(userId, { type: 'wave_key_granted', waveId: wave.id });
+      console.log(`🔑 A wave key that wouldn't open was replaced in ${wave.id}`);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Key offer answer error:', err);
+    res.status(500).json({ error: 'Failed to answer the offered key' });
   }
 });
 
@@ -30316,7 +30419,7 @@ function newestKeyVersions(versions) {
  */
 function copyMissingKeyVersions(waveId, userId) {
   const current = db.getWaveKeyVersion(waveId);
-  const held = new Set(db.getAllWaveKeysForUser(waveId, userId).map(k => k.keyVersion));
+  const held = new Set(db.getAllWaveKeysForUser(waveId, userId).filter(k => !k.reported).map(k => k.keyVersion));
   const missing = new Set();
   const add = (v) => {
     if (missing.size < MAX_KEY_REQUEST_VERSIONS && Number.isInteger(v) && v >= 1 && v <= current && !held.has(v)) missing.add(v);
@@ -30474,7 +30577,7 @@ app.post('/api/waves/:id/key-grant-remote', authenticateToken, guardAsyncRoute('
       if (!request.originRequestId) return res.status(404).json({ error: 'Key request not found' });
       const copyVersion = db.getWaveKeyVersion(waveId);
       const asked = new Set(request.versions);
-      const give = keys.filter(k => k.keyVersion <= copyVersion && asked.has(k.keyVersion) && db.hasWaveKeyRow(waveId, granterId, k.keyVersion))
+      const give = keys.filter(k => k.keyVersion <= copyVersion && asked.has(k.keyVersion) && db.canGiveWaveKey(waveId, granterId, k.keyVersion))
         .map(k => ({ keyVersion: k.keyVersion, encryptedWaveKey: k.encryptedWaveKey, format: k.format === 2 ? 2 : 1 }));
       if (!give.length) return res.json({ success: true, stored: 0 });
       // The message and the settlement commit together (CORTEX-FED-002). The
@@ -30503,7 +30606,7 @@ app.post('/api/waves/:id/key-grant-remote', authenticateToken, guardAsyncRoute('
     // Only versions the granter holds and the request asked for, none beyond the current.
     const current = db.getWaveKeyVersion(waveId);
     const asked = new Set(request.versions);
-    const give = keys.filter(k => k.keyVersion <= current && asked.has(k.keyVersion) && db.hasWaveKeyRow(waveId, granterId, k.keyVersion))
+    const give = keys.filter(k => k.keyVersion <= current && asked.has(k.keyVersion) && db.canGiveWaveKey(waveId, granterId, k.keyVersion))
       .map(k => ({ keyVersion: k.keyVersion, encryptedWaveKey: k.encryptedWaveKey, format: k.format === 2 ? 2 : 1 }));
     if (!give.length) return res.json({ success: true, stored: 0 });
     // The grant, the settlement and its notice commit together (CORTEX-FED-002).
@@ -35285,6 +35388,12 @@ wss.on('connection', (ws, req) => {
                 waveId: req.wave_id,
                 requestId: req.id
               }));
+            }
+
+            // v2.185.12: and of copies offered for one they couldn't open.
+            const offered = db.db.prepare("SELECT DISTINCT wave_id FROM wave_key_offers WHERE user_id = ? AND state = 'offered'").all(userId);
+            for (const { wave_id } of offered) {
+              if (!grantedRequests.some(r => r.wave_id === wave_id)) ws.send(JSON.stringify({ type: 'wave_key_granted', waveId: wave_id }));
             }
           } catch (_) {}
         } catch (err) {

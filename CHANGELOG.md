@@ -5,6 +5,30 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.12] - 2026-12-31
+
+A wave key that can't be opened is replaced, and nothing is lost on the way. The other half of finding 030 of the independent audit of 2026-12-24 (F-02 of the review of v2.185.11). Design: `docs/federated-e2ee/03-unreadable-keys.md`.
+
+### Security
+- **One bad copy of a wave's key no longer locks its holder out for good.** A copy is never written over, so that nobody can swap someone's key, and the app could ask only for versions it had none of. A member who wrapped rubbish on purpose, or a hostile server in the wave, could shut someone out of it that way. So could a key wrapped at the moment its holder replaced their keys.
+  - The app tells the server which copy it can't open, and asks for another. What others give is put beside the old copy. The person's own device tries it on messages in the wave and says whether it works; then the two change places, and the old copy is kept.
+  - A key that opens nothing anyone else wrote isn't taken, and a message by whoever offers it is no proof, unless they are the wave's owner or a moderator.
+  - Someone who says they can't open their key still counts as having it when they leave the wave, so it is renewed as always.
+- A device that still has an older keypair can't report keys: it opens none of them.
+
+### Fixed
+- **One bad copy no longer keeps back the good ones.** Asked for several versions of a key, a member's app stopped at the first of its own that didn't open and gave none.
+- Replacing your encryption keys no longer throws away a good copy that arrived in the meantime.
+
+### Changed
+- The wave says when your key for part of it can't be opened, and that the others were asked. An answer comes once one of them is online.
+
+### Tested
+- `tests/unreadable-wave-keys.test.cjs` runs the app's own encryption against a real server, and the server's rules directly, with counterfactuals for the replacement itself, trying a key on messages, giving versions one by one, renewing after someone leaves, and a hidden wave's PIN. `tests/e2ee-key-relay.test.cjs` covers both directions between servers.
+
+### Upgrading
+- Migration: a new table (`wave_key_offers`) and a column (`wave_encryption_keys.reported_at`). Back up the database first.
+
 ## [2.185.11] - 2026-12-30
 
 Three medium findings of the independent audit of 2026-12-24 (026, 027 and 030), and what v2.185.10 left over.

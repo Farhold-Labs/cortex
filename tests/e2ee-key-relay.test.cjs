@@ -263,6 +263,23 @@ async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnque
     await inbox('peer.example', 'wave_key_grant_relay', { originWaveId: waveId, requestId: local?.requestId, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: zedKey, sender: { userId: 'u-zed' } });
     r.localNotOverwritten = bobRows()[0]?.k === first[0]?.k;
 
+    // v2.185.12: bob's device can't open it. Asked for again, and what peer
+    // passes on then waits beside it.
+    const offers = async (token, id) => (await api('GET', `/api/waves/${id}/key-offers`, { token })).body.offers.map(o => `${o.keyVersion}:${o.senderUserId}@${o.senderNode}`);
+    await api('POST', `/api/waves/${waveId}/key/unreadable`, { token: bob, body: { publicKey: enc.bob.publicKey, keys: [{ keyVersion: 1, encryptedWaveKey: first[0].k }] } });
+    clear();
+    const again = await api('POST', `/api/waves/${waveId}/key-request`, { token: bob });
+    await settle();
+    const relayedAgain = peer.of('wave_key_request_relay')[0];
+    await inbox('peer.example', 'wave_key_grant_relay', { originWaveId: waveId, requestId: relayedAgain?.requestId, keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: zedKey, sender: { userId: 'u-zed' } });
+    r.badCopyHere = { asked: again.body?.versions, relayed: relayedAgain?.versions, offers: await offers(bob, waveId), same: bobRows()[0].k === first[0].k };
+    clear();
+    const [offered1] = (await api('GET', `/api/waves/${waveId}/key-offers`, { token: bob })).body.offers;
+    await api('POST', `/api/waves/${waveId}/key-offers/${offered1?.id}`, { token: bob, body: { accept: true } });
+    await settle();
+    r.badCopyHere.replaced = bobRows()[0].k === offered1?.encryptedWaveKey && bobRows().length === 1;
+    r.badCopyHere.settledAt = [peer, third].map(p => p.of('wave_key_request_settled').length);
+
     // ===== host holds a copy of peer's wave =====
     await inbox('peer.example', 'wave_invite', { wave: { id: 'their-wave', title: 'Their wave', encrypted: true }, participants: [], invitedUserHandle: 'cy', invitedBy: { id: 'u-zed', handle: 'zed', displayName: 'Zed' }, memberCount: 1 });
     const inv = ((await api('GET', '/api/wave-invitations', { token: cy })).body?.invitations || [])[0];
@@ -274,6 +291,27 @@ async function run({ noInWaveCheck = false, relayCopyByIdAlone = false, ackUnque
 
     // cy holds version 1 of the copy's key
     await inbox('peer.example', 'wave_key_grant', { originWaveId: 'their-wave', userId: 'u-cy', keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+
+    // v2.185.12: cy's copy of it can't be opened. Asked of the wave's server,
+    // whose answer waits beside it; unasked, it would have been dropped.
+    {
+      const mine = () => raw('SELECT encrypted_wave_key k FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ?', copyId, 'u-cy');
+      const grant = () => inbox('peer.example', 'wave_key_grant', { originWaveId: 'their-wave', userId: 'u-cy', keys: [{ keyVersion: 1, encryptedWaveKey: wrapped(), format: 2 }], senderPublicKey: zedKey, sender: { userId: 'u-zed', nodeName: 'peer.example' } });
+      const bad = mine()[0].k;
+      await grant();
+      const unasked = await offers(cy, copyId);
+      await api('POST', `/api/waves/${copyId}/key/unreadable`, { token: cy, body: { publicKey: enc.cy.publicKey, keys: [{ keyVersion: 1, encryptedWaveKey: bad }] } });
+      clear();
+      await api('POST', `/api/waves/${copyId}/key-request`, { token: cy });
+      await settle();
+      const sent = peer.of('wave_key_request')[0];
+      await grant();
+      r.badCopyThere = { unasked, asked: sent?.versions, offers: await offers(cy, copyId), same: mine()[0].k === bad };
+      const [o] = (await api('GET', `/api/waves/${copyId}/key-offers`, { token: cy })).body.offers;
+      await api('POST', `/api/waves/${copyId}/key-offers/${o?.id}`, { token: cy, body: { accept: true } });
+      r.badCopyThere.replaced = mine()[0].k === o?.encryptedWaveKey;
+      r.badCopyThere.open = raw("SELECT COUNT(*) AS n FROM wave_key_requests WHERE wave_id = ? AND status = 'pending'", copyId)[0].n;
+    }
 
     // relayed requests: from peer for yan@third (kept), from far (not), for someone on a server we aren't allied with (not)
     // Batch 3C (review): a version the copy hasn't reached yet is "not yet", retried, not dropped
@@ -319,6 +357,9 @@ test('key requests are relayed to every server in the wave, and answered through
   assert.deepEqual(r.localRelay, { status: 200, node: 'host.example', user: 'u-bob', third: 1 }, 'a newcomer here is offered elsewhere too');
   assert.deepEqual(r.localStored, ['1:2:u-zed@peer.example'], 'stored with who wrapped it');
   assert.equal(r.localNotOverwritten, true, 'never over a key they have');
+  assert.deepEqual(r.badCopyHere, { asked: [1], relayed: [1], offers: ['1:u-zed@peer.example'], same: true, replaced: true, settledAt: [1, 1] },
+    'a copy that won\'t open is asked for elsewhere too, replaced only when their device says so, and settled everywhere (v2.185.12)');
+  assert.deepEqual(r.badCopyThere, { unasked: [], asked: [1], offers: ['1:u-zed@peer.example'], same: true, replaced: true, open: 0 }, 'and so on a copy of the wave');
   assert.deepEqual(r.copyServers, ['peer.example', 'third.example'], 'a copy knows the wave\'s servers');
   assert.deepEqual(r.lookups, { third: ['u-cy'], far: [] }, 'a server in the wave may look up people here; one not in it may not');
   assert.equal(r.relayAhead, '409:NOT_YET', 'a relay naming a version the copy has not reached is held for later (Batch 3C)');

@@ -35,7 +35,7 @@ test('one shared by a GM who replaced their keys since this page was opened is c
 });
 const OLD_LOOK = { name: 'reads-statements-once', file: /e2ee-context\.jsx$/, apply: (src) => swap(swap(src,
   "        const known = await loadStatements(userId).catch(() => null);\n        if (!known || (userId === me.userId && !known.size)) throw notNow('What your keys are checked against');", '', 'afresh'),
-  '        return theirs(await loadStatements(row.senderUserId));', '        return false;', 'asked again') };
+  '        const again = await loadStatements(row.senderUserId);\n        return theirs(again) || none(again);', '        return false;', 'asked again') };
 test('counterfactual: by the statements read before, it is not', T, async (t) => {
   const s = await startServer(t); const v = await table(t, s, { second: true });
   const b = await v.app('wash', { patch: OLD_LOOK });

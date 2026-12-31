@@ -409,7 +409,7 @@ CREATE TABLE IF NOT EXISTS wave_encryption_keys (
     sender_public_key TEXT NOT NULL,       -- Base64 SPKI of key used to encrypt
     key_version INTEGER DEFAULT 1,         -- Version of wave key
     created_at TEXT NOT NULL,
-    user_key_id TEXT, format INTEGER NOT NULL DEFAULT 1, sender_user_id TEXT, sender_node TEXT,                      -- Blinded user key id (v2.27.0); also added via migration for pre-existing DBs
+    user_key_id TEXT, format INTEGER NOT NULL DEFAULT 1, sender_user_id TEXT, sender_node TEXT, reported_at TEXT,                      -- Blinded user key id (v2.27.0); also added via migration for pre-existing DBs
     UNIQUE(wave_id, user_id, key_version)
 );
 CREATE INDEX IF NOT EXISTS idx_wave_encryption_keys_wave ON wave_encryption_keys(wave_id);
@@ -1898,6 +1898,22 @@ CREATE INDEX IF NOT EXISTS idx_pings_video_feed
 CREATE INDEX IF NOT EXISTS idx_pings_event_id ON pings(event_id) WHERE event_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_pings_pinned ON pings(wave_id, pinned_at) WHERE pinned_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_pings_expires ON pings(expires_at) WHERE expires_at IS NOT NULL AND deleted = 0;
+
+CREATE TABLE IF NOT EXISTS wave_key_offers (
+        id                 TEXT PRIMARY KEY,
+        wave_id            TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
+        user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        key_version        INTEGER NOT NULL,
+        encrypted_wave_key TEXT NOT NULL,
+        sender_public_key  TEXT NOT NULL,
+        format             INTEGER NOT NULL DEFAULT 2,
+        sender_user_id     TEXT,
+        sender_node        TEXT,
+        state              TEXT NOT NULL DEFAULT 'offered',
+        created_at         TEXT NOT NULL,
+        changed_at         TEXT NOT NULL
+      );
+CREATE INDEX IF NOT EXISTS idx_wave_key_offers_holder ON wave_key_offers(user_id, wave_id, key_version);
 
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS trg_broadcasts_recording_cleanup
