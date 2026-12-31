@@ -386,8 +386,9 @@ test('the deprecated routes do not log the caller\'s token', { timeout: 60000 },
   const { res, body } = await legacyPostWithQueryToken(server);
   const marked = await legacyCallWithMarkers(server);
 
-  await t.test('behaviour is unchanged: query-token auth still works, the post is made', () => {
-    assert.equal(res.status, 201, JSON.stringify(body));
+  await t.test('query-token auth still works, and the address says it is retired (v2.185.11)', () => {
+    assert.equal(res.status, 410, JSON.stringify(body));
+    assert.equal(body.code, 'ENDPOINT_RETIRED');
     assert.equal(res.headers.get('x-deprecated'), 'true');
     assert.ok(res.headers.get('sunset'));
   });
@@ -417,7 +418,7 @@ test('counterfactual: the pre-batch-1 log line leaks the token', { timeout: 6000
   t.after(() => { server.stop(); fs.rmSync(temp, { recursive: true, force: true }); });
 
   const { res } = await legacyPostWithQueryToken(server);
-  assert.equal(res.status, 201);
+  assert.equal(res.status, 410);
   assert.ok(server.logs.text.includes(server.token),
     'without the fix the token should be in the log; if not, the test above is not testing the fix');
 });

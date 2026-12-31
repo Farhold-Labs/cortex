@@ -6157,7 +6157,7 @@ const loginOf = (req) => loginKey(req.user.userId, currentFamilyId(req) || req.s
 // nothing of what a wave holds.
 const WAVE_ROUTE = /^\/api\/waves\/:(?:id|waveId)(?:\/|$)/;
 const WAVE_KEY_ROUTE = /^\/api\/waves\/:(?:id|waveId)\/(?:keys?|key-request|key-grant|key-grant-remote|participants\/keys|encryption-status)(?:\/|$)/;
-const PING_ROUTE = /^\/api\/(?:pings|messages)\/:(?:id|pingId)(?:\/|$)/;
+const PING_ROUTE = /^\/api\/pings\/:(?:id|pingId)(?:\/|$)/;
 // Things that belong to a wave and have addresses of their own (review round 2).
 const WAVE_OF = [
   [PING_ROUTE, (id) => db.getPing?.(id)?.waveId],
@@ -6202,6 +6202,33 @@ function lockedFor(req, waveId) {
   return isHiddenFor(req.user.userId, waveId) && !ghostUnlocks.isOpen(loginOf(req));
 }
 
+// ============ Posting without signing in (v2.185.11 [SECURITY], NEON-026) ============
+// A posting address, an incoming webhook and a bot act for the person who made
+// them. Whether that person may still do so was never asked again: a banned
+// account, or someone removed from the wave, went on posting through them.
+
+/** Whether an account may act at all: it exists, isn't disabled or banned, and its home server still vouches for it. */
+function inGoodStanding(userId) {
+  const user = db.findUserById(userId);
+  return !!user && (user.accountStatus || 'active') === 'active' && !crossPortStandingWithdrawn(user);
+}
+
+/** Whether a posting address or incoming webhook still works: its maker could post here now, and it isn't suspended. */
+function postingLinkWorks(link, wave) {
+  return !isWaveCopy(wave) // v2.185.9: only its owner could make one, and a copy's owner isn't here
+    && inGoodStanding(link.created_by)
+    && canAccessWaveFromCache(wave.id, link.created_by) && canPostToWave(wave, link.created_by)
+    && db.getBot(link.bot_id)?.status === 'active';
+}
+
+const BOT_OWNER_OFF = { error: 'The account this bot belongs to is not active', code: 'BOT_OWNER_INACTIVE' };
+
+/** Plain text can't go into an encrypted wave from outside either: nobody there sealed it. */
+function outsideTextRefusal(waveId) {
+  if (!db.waveEncryptionState?.(waveId)) return null;
+  return { error: `This ${T_WAVE()} is end-to-end encrypted, so nothing can be posted into it from outside`, code: 'ENCRYPTION_REQUIRED' };
+}
+
 // ============ Bot Authentication Middleware (v2.1.0) ============
 
 /**
@@ -6230,8 +6257,19 @@ function authenticateBotToken(req, res, next) {
   // atomically, whether or not it has a revision: a key regenerated before
   // revisions existed still works on first use (Codex C1).
   if (!bot && db.promoteHandoverMatching) {
-    const done = db.promoteHandoverMatching('bot-key', 'keyHash', tokenHash, (pending, botId) => db.regenerateBotApiKey(botId, pending.keyHash));
-    if (done) bot = db.findBotByApiKeyHash(tokenHash);
+    // Not for a bot that may not act (v2.185.11): its waiting key stays waiting,
+    // and the one it has is not retired.
+    const refused = Symbol('refused');
+    try {
+      const done = db.promoteHandoverMatching('bot-key', 'keyHash', tokenHash, (pending, botId) => {
+        const waiting = db.getBot(botId);
+        if (waiting?.status !== 'active' || !inGoodStanding(waiting.owner_user_id)) throw refused;
+        return db.regenerateBotApiKey(botId, pending.keyHash);
+      });
+      if (done) bot = db.findBotByApiKeyHash(tokenHash);
+    } catch (err) {
+      if (err !== refused) throw err;
+    }
   }
 
   if (!bot) {
@@ -6241,6 +6279,7 @@ function authenticateBotToken(req, res, next) {
   if (bot.status !== 'active') {
     return res.status(403).json({ error: `Bot is ${bot.status}` });
   }
+  if (!inGoodStanding(bot.owner_user_id)) return res.status(403).json(BOT_OWNER_OFF);
 
   // Update bot stats (async, don't block request)
   setImmediate(() => {
@@ -16172,8 +16211,8 @@ app.delete('/api/admin/bots/:id/permissions/:waveId', authenticateToken, (req, r
 // v2.185.1: a reply's parent must be in its wave (or be the wave's root
 // ping), here or from another server. pings.parent_id no longer has a
 // foreign key, because that refused a parent from another server, so every
-// route that takes a parent from the caller checks it here: /api/pings, the
-// deprecated /api/messages, /api/bot/ping and the bot webhook (Codex, r1).
+// route that takes a parent from the caller checks it here: /api/pings,
+// /api/bot/ping and the bot webhook (Codex, r1).
 const PARENT_NOT_IN_WAVE = Object.freeze({ error: 'That message is not in this wave', code: 'PARENT_NOT_IN_WAVE' });
 function replyParentRefused(waveId, parentId) {
   if (!parentId) return false;
@@ -16214,6 +16253,8 @@ app.post('/api/bot/ping', authenticateBotToken, botLimiter, (req, res) => {
     if (req.body.encrypted && (!req.body.nonce || !req.body.keyVersion)) {
       return res.status(400).json({ error: 'Encrypted pings require nonce and keyVersion' });
     }
+    const plainRefusal = req.body.encrypted ? encryptedPingRefusal(waveId, req.body) : outsideTextRefusal(waveId);
+    if (plainRefusal) return sendRefusal(res, plainRefusal);
 
     const parentId = req.body.parentId ? sanitizeInput(req.body.parentId) : null;
     if (replyParentRefused(waveId, parentId)) return res.status(400).json(PARENT_NOT_IN_WAVE);
@@ -16417,7 +16458,10 @@ app.get('/api/bot/waves/:id/key', authenticateBotToken, botLimiter, (req, res) =
  * Allows external services to post to waves via webhook
  * Format: POST /api/webhooks/:botId/:webhookSecret
  */
-app.post('/api/webhooks/:botId/:webhookSecret', express.json({ limit: '50kb' }), botLimiter, (req, res) => {
+app.post('/api/webhooks/:botId/:webhookSecret', express.json({ limit: '50kb' }), botLimiter, (req, res, next) => {
+  // The TEST button of an outgoing webhook, further down, has an address of the
+  // same shape and never got there. No secret is this short.
+  if (req.params.webhookSecret === 'test') return next('route');
   try {
     const botId = sanitizeInput(req.params.botId);
     const webhookSecret = sanitizeInput(req.params.webhookSecret);
@@ -16429,7 +16473,7 @@ app.post('/api/webhooks/:botId/:webhookSecret', express.json({ limit: '50kb' }),
     }
 
     // Validate webhook secret
-    if (!bot.webhook_secret || bot.webhook_secret !== webhookSecret) {
+    if (!sameSecret(bot.webhook_secret, webhookSecret)) {
       // Log potential security issue (use bot owner's user ID to satisfy FK constraint)
       if (db.logActivity) {
         db.logActivity(bot.owner_user_id, 'webhook_auth_failed', 'bot', botId, {
@@ -16440,6 +16484,7 @@ app.post('/api/webhooks/:botId/:webhookSecret', express.json({ limit: '50kb' }),
       }
       return res.status(403).json({ error: 'Invalid webhook secret' });
     }
+    if (!inGoodStanding(bot.owner_user_id)) return res.status(403).json(BOT_OWNER_OFF);
 
     // Extract payload
     const { waveId, content, parentId } = req.body;
@@ -16457,6 +16502,9 @@ app.post('/api/webhooks/:botId/:webhookSecret', express.json({ limit: '50kb' }),
     if (!wave) {
       return res.status(404).json({ error: 'Wave not found' });
     }
+
+    const encryptedRefusal = outsideTextRefusal(waveId);
+    if (encryptedRefusal) return sendRefusal(res, encryptedRefusal);
 
     const replyTo = parentId ? sanitizeInput(parentId) : null;
     if (replyParentRefused(waveId, replyTo)) return res.status(400).json(PARENT_NOT_IN_WAVE);
@@ -16571,6 +16619,9 @@ app.post('/api/waves/:id/tokens', authenticateToken, (req, res) => {
     if (!name) return res.status(400).json({ error: 'Token name is required' });
     if (name.length > 64) return res.status(400).json({ error: 'Token name too long (max 64 chars)' });
 
+    const encryptedRefusal = outsideTextRefusal(wave.id);
+    if (encryptedRefusal) return sendRefusal(res, encryptedRefusal);
+
     const existing = db.getWaveTokens(wave.id);
     if (existing.length >= 10) return res.status(400).json({ error: 'Maximum 10 tokens per wave' });
 
@@ -16621,12 +16672,10 @@ app.post('/api/post/:token', express.json({ limit: '50kb' }), botLimiter, (req, 
 
     const wave = db.getWave(tokenRow.wave_id);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
-    // v2.185.9: only its owner could make one, and a copy's owner isn't here.
-    if (isWaveCopy(wave)) return res.status(403).json({ error: 'Invalid token' });
-
-    // Confirm creator still has access (they may have left the wave)
+    if (!postingLinkWorks(tokenRow, wave)) return res.status(403).json({ error: 'Invalid token' });
+    const encryptedRefusal = outsideTextRefusal(wave.id);
+    if (encryptedRefusal) return sendRefusal(res, encryptedRefusal);
     const creator = db.findUserById(tokenRow.created_by);
-    if (!creator) return res.status(403).json({ error: 'Token owner not found' });
 
     const content = req.body.content;
     if (!content || typeof content !== 'string') return res.status(400).json({ error: 'content is required' });
@@ -17035,7 +17084,8 @@ app.get('/api/webhooks/discord/:id/:token', (req, res) => {
     const id = sanitizeInput(req.params.id);
     const token = sanitizeInput(req.params.token);
     const hook = db.getIncomingWebhook(id, token);
-    if (!hook) return res.status(401).json({ message: '401: Unauthorized', code: 0 });
+    const wave = hook && db.getWave(hook.wave_id);
+    if (!wave || !postingLinkWorks(hook, wave)) return res.status(401).json({ message: '401: Unauthorized', code: 0 });
     res.json({
       id: hook.id,
       name: hook.name,
@@ -17063,7 +17113,9 @@ app.post('/api/webhooks/discord/:id/:token', express.json({ limit: '50kb' }), bo
 
     const wave = db.getWave(hook.wave_id);
     if (!wave) return res.status(404).json({ error: 'Wave not found' });
-    if (isWaveCopy(wave)) return res.status(401).json({ message: '401: Unauthorized', code: 0 }); // as a posting token (v2.185.9)
+    if (!postingLinkWorks(hook, wave)) return res.status(401).json({ message: '401: Unauthorized', code: 0 });
+    const encryptedRefusal = outsideTextRefusal(wave.id);
+    if (encryptedRefusal) return sendRefusal(res, encryptedRefusal);
 
     // Build content from Discord payload: content + embeds
     const parts = [];
@@ -17104,7 +17156,6 @@ app.post('/api/webhooks/discord/:id/:token', express.json({ limit: '50kb' }), bo
       : hook.name;
 
     const creator = db.findUserById(hook.created_by);
-    if (!creator) return res.status(403).json({ error: 'Webhook owner not found' });
 
     const ping = db.createMessage({
       waveId: wave.id,
@@ -17159,6 +17210,9 @@ app.post('/api/waves/:id/incoming-webhooks', authenticateToken, (req, res) => {
     const name = sanitizeInput(String(req.body.name || '')).trim();
     if (!name) return res.status(400).json({ error: 'Webhook name is required' });
     if (name.length > 64) return res.status(400).json({ error: 'Name too long (max 64 chars)' });
+
+    const encryptedRefusal = outsideTextRefusal(wave.id);
+    if (encryptedRefusal) return sendRefusal(res, encryptedRefusal);
 
     const existing = db.listIncomingWebhooksForWave(wave.id);
     if (existing.length >= 10) return res.status(400).json({ error: 'Maximum 10 incoming webhooks per wave' });
@@ -19002,14 +19056,15 @@ app.get('/api/embeds/info', authenticateToken, (req, res) => {
 
 // Create report (rate limited: 10 per hour)
 app.post('/api/reports', authenticateToken, reportLimiter, (req, res) => {
-  const { type, targetId, reason, details } = req.body;
+  const { targetId, reason, details } = req.body;
+  const type = req.body.type === 'ping' ? 'message' : req.body.type;
 
   // Validate required fields
   if (!type || !targetId || !reason) {
     return res.status(400).json({ error: 'Missing required fields' });
   }
 
-  // Validate type
+  // Validate type. The app has always said 'ping' for a message, and was refused.
   if (!['message', 'wave', 'user'].includes(type)) {
     return res.status(400).json({ error: 'Invalid report type. Must be: message, wave, or user' });
   }
@@ -19024,7 +19079,7 @@ app.post('/api/reports', authenticateToken, reportLimiter, (req, res) => {
   if (typeof targetId !== 'string') return res.status(400).json({ error: 'Invalid target' });
   const target = sanitizeInput(targetId);
   if (type !== 'user') {
-    const waveId = type === 'wave' ? target : db.getPing?.(target)?.waveId;
+    const waveId = type === 'wave' ? target : (db.getPing?.(target) || db.getRemotePing?.(target))?.waveId;
     if (!waveId || !canAccessWaveFromCache(waveId, req.user.userId)) return res.status(404).json({ error: 'Not found' });
     if (lockedFor(req, waveId)) return res.status(403).json({ error: 'This is hidden. Enter your Ghost Protocol PIN to open it.', code: 'GHOST_LOCKED' });
   }
@@ -19110,7 +19165,9 @@ app.post('/api/support/ticket', supportTicketLimiter, (req, res) => {
         }
       }
 
-      if (wave && authorId) {
+      const sealed = wave && authorId && outsideTextRefusal(wave.id);
+      if (sealed) console.warn('[Support] The support wave is encrypted, so tickets are not posted into it. They are in the admin panel.');
+      if (wave && authorId && !sealed) {
         const fromParts = [sanitizedHandle ? `@${sanitizedHandle}` : null, sanitizedEmail].filter(Boolean);
         const from = fromParts.length ? fromParts.join(' / ') : '(anonymous)';
         const content = `New support ticket submitted.\n\nID: ${id}\nFrom: ${from}\n\nMessage:\n${sanitizedMessage}`;
@@ -23820,6 +23877,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         if (typeof gId !== 'string' || !keyStatements.p384Key(gSender) || !validWrappedKeys(gKeys) || typeof gWho?.userId !== 'string') { reject('malformed grant'); break; }
         // Whoever wrapped it is one of the sender's own people.
         const sender = { userId: gWho.userId.slice(0, 100), nodeName: sourceNode.nodeName };
+        // v2.185.11 [SECURITY] (NEON-030): and is in this wave. Its server could
+        // name anyone, and what they gave was kept for good.
+        if (!remoteWaveMember(ours.id, sender.nodeName, sender.userId)) { reject('grant by someone not in the wave'); break; }
         const current = db.getWaveKeyVersion(ours.id);
         const remoteReq = db.getRemoteWaveKeyRequest(gId);
         if (remoteReq) {
@@ -29756,8 +29816,9 @@ function federatedCiphertextRefusal(localWaveId, p) {
 // v2.143.0 — what a ping sent or edited in an encrypted wave must look like.
 // The server cannot read it, but it can insist that it is ciphertext: the
 // focus view and the thread panel sent plain text into encrypted waves for
-// years and nothing refused it. Bots and the server's own pings are not
-// user-authored and do not come through these routes.
+// years and nothing refused it. A bot's sealed ping comes through here too
+// (v2.185.11); everything else posted from outside is plain text, and goes
+// through outsideTextRefusal().
 function encryptedPingRefusal(waveId, body) {
   if (!db.waveEncryptionState?.(waveId)) return null;
   const fail = (error) => ({ error, code: 'ENCRYPTION_REQUIRED' });
@@ -30025,8 +30086,15 @@ app.post('/api/waves/:id/key/distribute', authenticateToken, (req, res) => {
       return res.status(400).json({ error: 'The key must be wrapped with your own key', code: 'SENDER_KEY_MISMATCH' });
     }
 
-    // Get current key version
+    // v2.185.11 [SECURITY] (NEON-030): only a key the sender holds, as a grant
+    // asks. One made up by a member who has none was kept for good, since a key
+    // is never replaced, and locked the person out or had them seal with it.
+    if (!db.isWaveEncrypted(waveId)) return res.status(400).json({ error: 'Wave is not encrypted' });
     const currentVersion = db.getWaveKeyVersion(waveId);
+    if (!db.hasWaveKeyRow(waveId, req.user.userId, currentVersion)) {
+      return res.status(403).json({ error: 'You do not hold this key', code: 'KEY_NOT_HELD' });
+    }
+    if (!validWrappedKeys([{ keyVersion: currentVersion, encryptedWaveKey, format }])) return res.status(400).json({ error: 'Invalid keys' });
     if (db.hasWaveKeyRow(waveId, userId, currentVersion)) {
       return res.status(409).json({ error: 'They already have this key', code: 'KEY_EXISTS' });
     }
@@ -30135,9 +30203,8 @@ app.post('/api/waves/:id/key-grant', authenticateToken, (req, res) => {
     if (!requestId || !senderPublicKey || (!encryptedWaveKey && offered.length === 0)) {
       return res.status(400).json({ error: 'Missing required fields: requestId, keys or encryptedWaveKey, senderPublicKey' });
     }
-    if (offered.length > 1000 || offered.some(k => !k || !Number.isInteger(k.keyVersion) || k.keyVersion < 1
-        || typeof k.encryptedWaveKey !== 'string' || !k.encryptedWaveKey || k.encryptedWaveKey.length > 1000
-        || !isKeyFormat(k.format)) || !isKeyFormat(req.body.format)) {
+    // v2.185.11: in the form of a wrapped key, as from another server.
+    if (!validWrappedKeys(offered.length ? offered : [{ keyVersion: 1, encryptedWaveKey, format: req.body.format }])) {
       return res.status(400).json({ error: 'Invalid keys' });
     }
 
@@ -30980,7 +31047,6 @@ app.all('/api/droplets/:id/reparent', (req, res, next) => {
 });
 
 // ============ Ping Routes (v1.10.0, renamed from droplets in v2.42.0) ============
-// Note: /api/messages endpoints below are backward-compatible aliases
 // Note: /api/droplets/* aliases above rewrite to these routes
 
 // Create ping
@@ -32209,9 +32275,7 @@ app.post('/api/pings/:id/reparent', authenticateToken, (req, res) => {
 
 // Ripple/burst endpoints removed in v2.38.0 — replaced by threaded conversations
 
-// ============ Message Routes (Legacy - v1.9.0 backward compatibility) ============
-// DEPRECATED: These endpoints are deprecated as of v1.10.0. Use /api/pings/* instead.
-// They will be removed in a future version.
+// ============ Message Routes (v1.9.0, retired in v2.185.11) ============
 
 // The templates below are the routes that use deprecatedEndpoint; `token` is
 // authenticateToken's query fallback, the one parameter worth naming.
@@ -32221,7 +32285,7 @@ const DEPRECATED_QUERY_NAMES = ['token'];
 // Middleware to add deprecation headers and log usage
 const deprecatedEndpoint = (req, res, next) => {
   res.set('X-Deprecated', 'true');
-  res.set('X-Deprecated-Message', 'This endpoint is deprecated. Use /api/pings/* instead.');
+  res.set('X-Deprecated-Message', 'This endpoint is retired. Use /api/pings/* instead.');
   res.set('Sunset', 'Sat, 01 Mar 2026 00:00:00 GMT');
   // Fixed fields only (CORTEX-SEC-001, batch 1C): authenticateToken accepts
   // `?token=`, and a caller chooses the path segments and the query's
@@ -32232,169 +32296,15 @@ const deprecatedEndpoint = (req, res, next) => {
   next();
 };
 
-// ============ Message Routes (deprecated) ============
-
-app.post('/api/messages', authenticateToken, deprecatedEndpoint, (req, res) => {
-  const waveId = sanitizeInput(req.body.wave_id || req.body.thread_id);
-  const content = req.body.content;
-  if (!waveId || !content) return res.status(400).json({ error: 'Wave ID and content required' });
-
-  const wave = db.getWave(waveId);
-  if (!wave) return res.status(404).json({ error: 'Wave not found' });
-
-  const canAccess = canAccessWaveFromCache(waveId, req.user.userId);
-  if (!canAccess) return res.status(403).json({ error: 'Access denied' });
-  if (!canPostToWave(wave, req.user.userId)) {
-    return res.status(403).json({ error: 'Only the wave owner and moderators can post here', code: 'POSTING_RESTRICTED' });
-  }
-  if ((req.body.parent_id || req.body.isThreadReply) && !waveAllowsReplies(wave)) {
-    return res.status(403).json({ error: 'Replies are turned off in this wave', code: 'REPLIES_DISABLED' });
-  }
-
-
-  // Auto-join public waves - use crypto module for cache synchronization (v2.21.0)
-  const isParticipant = participation.isParticipant(waveId, req.user.userId);
-  if (!isParticipant && wave.privacy === 'public') {
-    participation.addParticipant(waveId, req.user.userId);
-  }
-
-  if (typeof content !== 'string') return res.status(400).json({ error: 'Content must be a string' });
-  if (content.length > 10000) return res.status(400).json({ error: 'Message too long' });
-
-  // For burst waves, default parent to root ping if no parent specified
-  let parentId = req.body.parent_id ? sanitizeInput(req.body.parent_id) : null;
-  const rootId = wave.rootPingId || wave.rootDropletId;
-  if (!parentId && rootId) {
-    parentId = rootId;
-  }
-  if (replyParentRefused(waveId, parentId)) return res.status(400).json(PARENT_NOT_IN_WAVE);
-
-  const message = db.createMessage({
-    waveId,
-    parentId,
-    authorId: req.user.userId,
-    content,
-    privacy: wave.privacy,
+// Retired in v2.185.11 [SECURITY] (NEON-027): a second copy of the ping routes
+// that missed what those had learned since. They took plain text into encrypted
+// waves and let an expired message be edited. Still logged, so that whoever runs
+// the server can tell when an old script calls.
+for (const route of DEPRECATED_ROUTES) {
+  app.all(route, authenticateToken, deprecatedEndpoint, (req, res) => {
+    res.status(410).json({ error: 'This address was retired. Use /api/pings instead.', code: 'ENDPOINT_RETIRED' });
   });
-
-  broadcastToWave(waveId, { type: 'new_message', data: message });
-
-  // Trigger outgoing webhooks (async, non-blocking)
-  triggerWaveWebhooks(waveId, message, wave);
-
-  res.status(201).json(message);
-});
-
-app.put('/api/messages/:id', authenticateToken, deprecatedEndpoint, (req, res) => {
-  const messageId = sanitizeInput(req.params.id);
-  const message = db.getMessage(messageId);
-  if (!message) return res.status(404).json({ error: 'Message not found' });
-  if (message.authorId !== req.user.userId || !canAccessWaveFromCache(message.waveId, req.user.userId)) return res.status(403).json({ error: 'Not authorized' });
-
-  const content = req.body.content;
-  if (typeof content !== 'string') return res.status(400).json({ error: 'Content must be a string' });
-  if (content.length > 10000) return res.status(400).json({ error: 'Message too long' });
-
-  const updated = db.updateMessage(messageId, content);
-  broadcastToWave(message.waveId, { type: 'message_edited', data: updated });
-  res.json(updated);
-});
-
-app.delete('/api/messages/:id', authenticateToken, deprecatedEndpoint, (req, res) => {
-  const messageId = sanitizeInput(req.params.id);
-  const message = db.getMessage(messageId);
-
-  if (!message) return res.status(404).json({ error: 'Message not found' });
-
-  // Same rule as the current route (v2.88.0). Legacy routes bypassing a new
-  // policy is exactly what the v2.86.0 review found for announcement waves and
-  // reactions, so this one moves with its replacement rather than after it.
-  const isAuthor = message.authorId === req.user.userId;
-  const refusal = isAuthor ? null : pingRemovalRefusal(db.getWave(message.waveId), message, req.user.userId);
-  if (refusal) return res.status(refusal.status).json(refusal.body);
-  const asStaff = !isAuthor;
-
-  const result = db.deleteMessage(messageId, req.user.userId, { asStaff });
-  if (!result.success) return res.status(400).json({ error: result.error });
-
-  // Broadcast deletion to all participants
-  broadcastToWave(result.waveId, {
-    type: 'message_deleted',
-    messageId: result.messageId,
-    waveId: result.waveId
-  });
-
-  res.json({ success: true });
-});
-
-// Toggle emoji reaction on message
-app.post('/api/messages/:id/react', authenticateToken, deprecatedEndpoint, (req, res) => {
-  const messageId = sanitizeInput(req.params.id);
-  const emoji = req.body.emoji;
-
-  if (!emoji || typeof emoji !== 'string' || emoji.length > 10) {
-    return res.status(400).json({ error: 'Invalid emoji' });
-  }
-
-  const target = db.getMessage(messageId);
-  if (!target) return res.status(404).json({ error: 'Message not found' });
-  if (!canAccessWaveFromCache(target.waveId, req.user.userId)) {
-    return res.status(403).json({ error: 'Access denied' });
-  }
-  if (!waveAllowsReactions(db.getWave(target.waveId))) {
-    return res.status(403).json({ error: 'Reactions are turned off in this wave', code: 'REACTIONS_DISABLED' });
-  }
-
-  const result = db.toggleMessageReaction(messageId, req.user.userId, emoji);
-  if (!result.success) return res.status(400).json({ error: result.error });
-
-  // Mark message as read since user has seen it (prevents unread indicator after reaction)
-  db.markMessageAsRead(messageId, req.user.userId);
-
-  // Broadcast reaction update to all participants
-  broadcastToWave(result.waveId, {
-    type: 'message_reaction',
-    messageId: result.messageId,
-    reactions: result.reactions,
-    waveId: result.waveId,
-  });
-
-  res.json({ success: true, reactions: result.reactions });
-});
-
-// Mark individual message as read (legacy endpoint)
-app.post('/api/messages/:id/read', authenticateToken, deprecatedEndpoint, (req, res) => {
-  const messageId = sanitizeInput(req.params.id);
-  const userId = req.user.userId;
-
-  console.log(`📖 Marking message ${messageId} as read for user ${userId}`);
-
-  // Get the message first to find the waveId
-  const message = db.getPing ? db.getPing(messageId) : db.getMessage?.(messageId);
-  const waveId = message?.wave_id || message?.waveId;
-  if (!message) return res.status(404).json({ error: 'Message not found' });
-  if (!canAccessWaveFromCache(waveId, userId)) {
-    return res.status(403).json({ error: 'Access denied' });
-  }
-
-  if (!db.markMessageAsRead(messageId, userId)) {
-    console.log(`❌ Failed to mark message ${messageId} as read`);
-    return res.status(404).json({ error: 'Message not found' });
-  }
-
-  // Also mark any notifications for this message as read
-  const notificationsMarked = db.markNotificationsReadByPing(messageId, userId);
-  if (notificationsMarked > 0) {
-    console.log(`🔔 Marked ${notificationsMarked} notification(s) as read for message ${messageId}`);
-    broadcast({ type: 'unread_count_update', userId }, [userId]);
-  }
-
-  // Broadcast message read event so all clients can update wave list
-  broadcast({ type: 'message_read', messageId, waveId, userId }, [userId]);
-
-  console.log(`✅ Message ${messageId} marked as read`);
-  res.json({ success: true });
-});
+}
 
 // Search messages
 app.get('/api/search', authenticateToken, (req, res) => {

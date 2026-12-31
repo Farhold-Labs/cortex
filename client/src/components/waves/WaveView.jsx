@@ -1640,7 +1640,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
     // Extract preview text from message content (strip HTML tags)
     const textContent = message.content?.replace(/<[^>]*>/g, '').slice(0, 100) || '';
     setReportTarget({
-      type: 'ping',
+      type: 'message',
       targetId: message.id,
       targetPreview: `${message.sender_name}: ${textContent}${message.content?.length > 100 ? '...' : ''}`,
     });
