@@ -670,6 +670,18 @@ export function KeyChangeNotice({ people, onAcknowledge }) {
   );
 }
 
+/** This person's own copy of the key, or of an older version of it, won't open (v2.185.12). */
+export function UnreadableKeyNotice() {
+  return (
+    <div role="status" style={noticeStyle('--accent-amber', '--overlay-amber')}>
+      <span>
+        🔑 Your key for some of this {T.wave} can't be opened, so some {T.pings} can't be read.
+        {' '}The others in it were asked for a new copy. It comes once one of them is online. Nothing has been deleted.
+      </span>
+    </div>
+  );
+}
+
 /** Someone who has left still holds the wave key until its owner or a moderator renews it. */
 export function RekeyPendingNotice({ canRotate }) {
   return (

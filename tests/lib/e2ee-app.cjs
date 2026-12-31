@@ -34,7 +34,7 @@ function swap(source, from, to, label) {
 // ---------------------------------------------------------------------------
 // The server
 
-async function startServer(t, patchDb = (s) => s) {
+async function startServer(t, patchDb = (s) => s, patchServer = (s) => s) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-recovery-'));
   let child = null;
   t.after(() => { if (child && child.exitCode === null) child.kill('SIGKILL'); fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 }); });
@@ -43,7 +43,9 @@ async function startServer(t, patchDb = (s) => s) {
   for (const n of fs.readdirSync(path.join(root, 'server'))) if (/\.(js|sql)$/.test(n) || n === 'package.json') fs.copyFileSync(path.join(root, 'server', n), path.join(dir, n));
   fs.cpSync(path.join(root, 'server/lib'), path.join(dir, 'lib'), { recursive: true });
   fs.symlinkSync(path.join(root, 'server/node_modules'), path.join(dir, 'node_modules'), 'dir');
-  fs.appendFileSync(path.join(dir, 'server.js'), "\nserver.on('listening', () => console.log('REC_PORT=' + server.address().port));\n");
+  const serverFile = path.join(dir, 'server.js');
+  fs.writeFileSync(serverFile, patchServer(fs.readFileSync(serverFile, 'utf8')));
+  fs.appendFileSync(serverFile, "\nserver.on('listening', () => console.log('REC_PORT=' + server.address().port));\n");
   const dbFile = path.join(dir, 'database-sqlite.js');
   fs.writeFileSync(dbFile, patchDb(fs.readFileSync(dbFile, 'utf8')));
   let output = '';
@@ -121,7 +123,7 @@ async function browser(t, s, handle, password, { reload = false, fault = () => u
     const p = String(url).replace('https://cortex.test/api', '');
     const bare = p.split('?')[0];
     seen[bare] = (seen[bare] || 0) + 1;
-    const f = await g.fault(bare, seen[bare], opts);
+    const f = await g.fault(bare, seen[bare], opts, p);
     if (f === 'network') throw new window.TypeError('Failed to fetch');
     if (f) { g.calls.push(`${bare} ${f.status}*`); const r = { ok: f.status < 300, status: f.status, json: async () => { if (f.text) throw new SyntaxError('html'); return f.body ?? {}; }, clone() { return this; } }; return r; }
     const res = await fetch(`${s.base}/api${p}`, { method: opts.method || 'GET', headers: { ...opts.headers }, body: opts.body });

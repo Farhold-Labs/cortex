@@ -113,6 +113,7 @@ async function run({ stripSharing = false, stripPlain = false } = {}) {
       setup.db.prepare(`INSERT INTO federation_nodes (id, node_name, base_url, public_key, status, created_at, protocol_version)
                         VALUES (?, ?, ?, ?, 'active', ?, 3)`).run(`fed-${node}`, node, base, keys[node].publicKey, now);
     }
+    for (let i = 0; i < 40; i++) setup.putRemoteUserKeys('peer.example', { userId: `u-known-${i}`, publicKey: p384() });
     setup.db.close();
 
     child = spawn(process.execPath, ['server.js'], {
@@ -219,11 +220,21 @@ async function run({ stripSharing = false, stripPlain = false } = {}) {
     const lookupsBefore = peer.lookups();
     await inbox('peer.example', 'e2ee_key_changed', { userId: 'u-zed' });
     await look(alice);
+    // v2.185.12: asked of their server now, and whether it answered.
+    const now2 = async (user) => (await api('GET', `/api/e2ee/keys/remote?node=peer.example&userId=${user}&fresh=1`, { token: alice })).body;
+    const n0 = peer.lookups();
+    const asked1 = await now2('u-zed'); const n1 = peer.lookups();
+    const asked2 = await now2('u-zed'); const n2 = peer.lookups();
+    r.askedNow = { first: [asked1.confirmed, n1 - n0], soonAfter: [asked2.confirmed, n2 - n1], remembered: second.body.confirmed };
     r.remote = {
       status: first.status, key: first.body.publicKey === peer.zed.publicKey, identity: first.body.identityKey === peer.zed.identityKey,
       statement: first.body.statement?.seq, seal: first.body.sealNodeName, cachedSecond: second.status === 200 && lookupsBefore === 1,
-      askedAgain: peer.lookups(), bob: (await look(bob)).body?.code,
+      askedAgain: n0, bob: (await look(bob)).body?.code,
     };
+    // One account asks an ally so many times a minute, whoever it asks about.
+    const m0 = peer.lookups();
+    const many = await Promise.all(Array.from({ length: 40 }, (_, i) => now2(`u-known-${i}`)));
+    r.many = { asked: peer.lookups() - m0, answered: many.filter(m => m.publicKey && m.confirmed === false).length };
     // A key change here goes to the allies that share a wave with her
     peer.got.length = 0;
     const identity = await c.generateSigningKeypair();
@@ -249,6 +260,8 @@ async function run({ stripSharing = false, stripPlain = false } = {}) {
 
 test('phase 2: protocol 3, key lookup between servers, encryption fields travel, plain text refused', { timeout: 180000 }, async () => {
   const r = await run();
+  assert.deepEqual(r.askedNow, { first: [true, 1], soonAfter: [false, 0], remembered: false }, 'only what their server has just said is confirmed (v2.185.12)');
+  assert.deepEqual(r.many, { asked: 29, answered: 40 }, '30 a minute with the one above; the rest get what is known');
   // Protocol 4 since v2.155.0 (encrypting a wave with people elsewhere).
   assert.deepEqual(r.identity, { protocol: 4, e2ee: true, seal: 'host.example' });
   assert.equal(r.farSpeaks, 4, 'an ally\'s signed envelope says what it speaks');

@@ -634,18 +634,23 @@ export async function decryptWaveKey(encryptedKeyBase64, nonceBase64, senderPubl
     ? await deriveBoundWrapKey(recipientPrivateKey, senderPublicKey, requireContext(context))
     : await deriveSharedKey(recipientPrivateKey, senderPublicKey);
 
-  // Decrypt
-  const encryptedKey = base64Decode(encryptedKeyBase64);
-  const nonce = base64Decode(nonceBase64);
+  // Decrypt. What fails from here on fails every time: this copy isn't a key
+  // for this person, and the code says so (v2.185.12).
+  try {
+    const encryptedKey = base64Decode(encryptedKeyBase64);
+    const nonce = base64Decode(nonceBase64);
 
-  const rawWaveKey = await crypto.subtle.decrypt(
-    format === 2 ? { name: 'AES-GCM', iv: nonce, additionalData: context } : { name: 'AES-GCM', iv: nonce },
-    sharedKey,
-    encryptedKey
-  );
+    const rawWaveKey = await crypto.subtle.decrypt(
+      format === 2 ? { name: 'AES-GCM', iv: nonce, additionalData: context } : { name: 'AES-GCM', iv: nonce },
+      sharedKey,
+      encryptedKey
+    );
 
-  // Import as AES-GCM key
-  return importWaveKey(rawWaveKey);
+    // Import as AES-GCM key
+    return await importWaveKey(rawWaveKey);
+  } catch (err) {
+    throw Object.assign(new Error("This wave key doesn't open", { cause: err }), { code: 'KEY_UNREADABLE' });
+  }
 }
 
 // ============ Ping Content Encryption ============

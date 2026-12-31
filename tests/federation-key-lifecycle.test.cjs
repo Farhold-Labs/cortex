@@ -1341,7 +1341,7 @@ test('counterfactual [3C R4-3]: newest first alone, the version a held ping need
 });
 
 const CF_R5_UNDATED = '    return unrevised ? d.createdAt : null;\n';
-const CF_R5_HELD = "      WHERE typeof(v) = 'integer' AND v BETWEEN 1 AND ?\n        AND v NOT IN (SELECT key_version FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version IS NOT NULL)\n";
+const CF_R5_HELD = "      WHERE typeof(v) = 'integer' AND v BETWEEN 1 AND ?\n        AND v NOT IN (SELECT key_version FROM wave_encryption_keys WHERE wave_id = ? AND user_id = ? AND key_version IS NOT NULL AND reported_at IS NULL)\n";
 
 test('counterfactual [3C R5-1]: falling back to the sending time takes an undated revision', { timeout: 180000 }, async () => {
   const r = await withHost({ patches: [[CF_R5_UNDATED, '    return d.createdAt;\n']] }, r5Undated);
