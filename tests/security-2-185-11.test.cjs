@@ -201,7 +201,7 @@ test('[030] nor is a key kept for a wave that isn\'t encrypted', T, async (t) =>
   assert.deepEqual([(await give(s, 'ann', 'cat')).status, holds(s, 'cat')], [400, 0]);
 });
 test('[030] counterfactual: one made up by someone without it was kept, and then stood in the way of the real one', T, async (t) => {
-  const s = await startServer(t, { seed: keyed(), patch: { 'server.js': [swap('    if (!db.hasWaveKeyRow(waveId, req.user.userId, currentVersion)) {\n      return res.status(403)', '    if (false) {\n      return res.status(403)')] } });
+  const s = await startServer(t, { seed: keyed(), patch: { 'server.js': [swap('    if (!db.canGiveWaveKey(waveId, req.user.userId, currentVersion)) {\n      return res.status(403)', '    if (false) {\n      return res.status(403)')] } });
   assert.equal((await give(s, 'bob', 'cat')).status, 200);
   assert.deepEqual([(await give(s, 'ann', 'cat')).body.code, holds(s, 'cat')], ['KEY_EXISTS', 1]);
 });

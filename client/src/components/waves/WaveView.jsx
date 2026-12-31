@@ -7,7 +7,7 @@ import { SUCCESS, EMPTY, CONFIRM, CONFIRM_DIALOG, formatError, GHOST_PROTOCOL, K
 import { PersonKey, KeyStandingBadge } from '../ui/KeyFingerprint.jsx';
 import { waveAudience, BASE_URL, canAccess } from '../../config/constants.js';
 import { Avatar, GlowText, PrivacyBadge, LoadingSpinner } from '../ui/SimpleComponents.jsx';
-import { PartialEncryptionBanner, KeyChangeNotice, RekeyPendingNotice } from '../../../e2ee-components.jsx';
+import { PartialEncryptionBanner, KeyChangeNotice, RekeyPendingNotice, UnreadableKeyNotice } from '../../../e2ee-components.jsx';
 import ImageLightbox from '../ui/ImageLightbox.jsx';
 import Message from '../messages/Message.jsx';
 import DeleteConfirmModal from './DeleteConfirmModal.jsx';
@@ -2778,6 +2778,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           onAcknowledge={() => keyChangedPeople.forEach(p => e2ee.acknowledgeKeyChange(p.id))}
         />
       )}
+      {waveData?.encrypted && e2ee.isUnlocked && e2ee.hasUnreadableKey?.(wave.id) && <UnreadableKeyNotice />}
       {waveData?.encrypted && waveData?.rekeyNeeded && (
         <RekeyPendingNotice canRotate={!!waveData?.canRotateKey && e2ee.isUnlocked} />
       )}

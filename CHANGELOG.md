@@ -5,6 +5,34 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.12] - 2026-12-31
+
+A wave key that can't be opened is replaced, and nothing is lost on the way. The other half of finding 030 of the independent audit of 2026-12-24 (F-02 of the review of v2.185.11). Design: `docs/federated-e2ee/03-unreadable-keys.md`.
+
+### Security
+- **One bad copy of a wave's key no longer locks its holder out for good.** A copy is never written over, so that nobody can swap someone's key, and the app could ask only for versions it had none of. A member who wrapped rubbish on purpose, or a hostile server in the wave, could shut someone out of it that way. So could a key wrapped at the moment its holder replaced their keys.
+  - The app tells the server which copy it can't open, and asks for another. What others give is put beside the old copy. The person's own device tries it on messages in the wave and says whether it works; then the two change places, and the old copy is kept.
+  - A key that opens nothing anyone else wrote isn't taken, and a message by whoever offers it is no proof, unless they are the wave's owner or a moderator.
+  - Someone who says they can't open their key still counts as having it when they leave the wave, so it is renewed as always.
+- A device that still has an older keypair can't report keys: it opens none of them.
+- Copies that turn out to be no use hold no place that a good one needs. Five wrong ones would otherwise have kept everyone else's out (review, F-01). One that was found wrong stays so, even if its sender can't be checked later and the messages it failed on have expired (review round 2, R2-01).
+- One account can have another server asked for fresh keys 30 times a minute at most, and asking about many people no longer lifts the wait for each (review round 2, R2-02).
+- Between servers, asking again names who has already given in vain, so the same person can't close the request again before anyone else sees it (review, F-03).
+
+### Fixed
+- **One bad copy no longer keeps back the good ones.** Asked for several versions of a key, a member's app stopped at the first of its own that didn't open and gave none.
+- Replacing your encryption keys no longer throws away a good copy that arrived in the meantime.
+- **Someone who has just replaced their keys is no longer taken for a forger.** A wave key they wrapped was judged by what the app remembered of them, for someone on another server until the page was loaded again. The app now asks afresh first, and when it can't, it says so and tries again later (review, F-02). It also hears when someone on another server replaced their keys, which it had ignored.
+
+### Changed
+- The wave says when your key for part of it can't be opened, and that the others were asked. An answer comes once one of them is online.
+
+### Tested
+- `tests/unreadable-wave-keys.test.cjs` runs the app's own encryption against a real server, and the server's rules directly, with counterfactuals for the replacement itself, trying a key on messages, setting wrong ones aside, judging by fresh statements, giving versions one by one, renewing after someone leaves, and a hidden wave's PIN. `tests/e2ee-key-relay.test.cjs` covers both directions between servers.
+
+### Upgrading
+- Migration: a new table (`wave_key_offers`) and two columns (`wave_encryption_keys.reported_at`, `remote_wave_key_requests.given`). Back up the database first.
+
 ## [2.185.11] - 2026-12-30
 
 Three medium findings of the independent audit of 2026-12-24 (026, 027 and 030), and what v2.185.10 left over.
