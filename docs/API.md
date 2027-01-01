@@ -2384,7 +2384,7 @@ Every message upload route (`/api/uploads`, `/api/uploads/file`, `/api/uploads/m
 
 **Reading bound files.** `<img>` and `<video>` cannot send an `Authorization` header, so they use a cookie instead:
 
-- `POST /api/attachments/session` sets a 15-minute HttpOnly, `SameSite=Strict` cookie scoped to `/uploads`. The response is `{ expiresInSeconds }`.
+- `POST /api/attachments/session` sets a 15-minute HttpOnly, `SameSite=Strict` cookie scoped to `/uploads`. It opens nothing once the account is disabled, banned, or no longer vouched for by its home server (v2.185.13). The response is `{ expiresInSeconds }`.
 - Membership is checked on every request, not only at upload.
 - Files from before v2.104.0 have no binding and stay public.
 
@@ -4146,6 +4146,7 @@ curl -X POST https://other-server.com/api/federation/inbox \
 - The guest server can only redeem a code if it is a trusted active federation node on the home server.
 - Cross-port users receive 24-hour, non-renewable sessions (vs. the standard 7-day renewable local sessions) and cannot themselves grant cross-port access to other servers.
 - `state`/`nonce` are validated end-to-end to prevent CSRF/replay.
+- The home server is reached only at the address it was paired with, and only the home server a request was started for can finish it. Its standing is checked again after it answers, together with issuing the session (v2.185.13).
 
 ### POST /api/cross-port/initiate
 
@@ -4219,6 +4220,8 @@ Home server (A). Server-to-server redemption of an auth code for the user's iden
 ### POST /api/cross-port/session
 
 Guest server (B). Validates `state` against the pending request, exchanges the code via the home server's exchange endpoint, creates a local stub user, and issues a 24-hour JWT. No prior auth required.
+
+Since v2.185.13 `homeServerUrl` is optional and decides nothing: the home server is the one the request was started for, at its paired address. A different one answers 400. 403 if that server isn't an active ally, also when that changed while it was asked.
 
 **Request Body:**
 ```json

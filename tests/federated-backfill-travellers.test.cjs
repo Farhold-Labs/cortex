@@ -35,7 +35,7 @@ const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const password = 'Backfill-1!';
-const OWN_NODE_CHECK = 'if (authorNode === currentNodeName()) { failed++;';
+const OWN_NODE_CHECK = 'if (isOurNodeName(authorNode)) { failed++;';
 
 function signedRequest({ method, pathname, host, body, privateKey, nodeName }) {
   const bodyString = JSON.stringify(body);
