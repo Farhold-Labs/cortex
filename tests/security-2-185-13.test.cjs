@@ -19,7 +19,9 @@ const http = require('node:http');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { startServer, ally, swap, swapAll, SECRET, T, root } = require('./lib/batch-2-185-9.cjs');
-const jwt = createRequire(path.join(root, 'server/package.json'))('jsonwebtoken');
+const serverRequire = createRequire(path.join(root, 'server/package.json'));
+const jwt = serverRequire('jsonwebtoken');
+const WebSocket = serverRequire('ws');
 
 const at = (ms) => new Date(Date.now() + ms).toISOString();
 const HOUR = 3600_000;
@@ -102,6 +104,84 @@ for (const how of ['paused', 'ended']) {
   });
 }
 
+// Review round 1, F-02: how many, how long, and what an admin turned off.
+const shownTo = async (s, token) => (await s.api('GET', '/api/alerts/active', { token })).body.alerts.filter(a => a.originNode).map(a => a.title).sort();
+
+test('[028] an alert needs something to read and a time it is shown, and is not put up for more than 30 days', T, async (t) => {
+  const { near, seed } = two(subscribed('near.example'));
+  const s = await startServer(t, { seed, ...FED });
+  for (const bad of [{ title: '<script>x</script>' }, { content: '   ' }, { content: 7 }, { endTime: at(-1000) },
+    { startTime: at(HOUR), endTime: at(HOUR / 2) }, { startTime: '9999-01-01T00:00:00.000Z', endTime: '9999-12-31T00:00:00.000Z' }]) {
+    assert.ok(!taken(await near.send(s, 'alert_broadcast', alert(bad))), JSON.stringify(bad));
+  }
+  assert.deepEqual(alerts(s), []);
+  const ends = () => Date.parse(s.sql('SELECT end_time FROM alerts WHERE origin_node IS NOT NULL')[0].end_time) - Date.now();
+  const DAY = 24 * HOUR;
+  assert.ok(taken(await near.send(s, 'alert_broadcast', alert({ endTime: '9999-12-31T00:00:00.000Z' }))));
+  assert.ok(ends() > 29 * DAY && ends() <= 30 * DAY);
+  assert.ok(taken(await near.send(s, 'alert_update', { alertId: 'a1', updates: { title: [], content: '  ', endTime: '9999-12-31T00:00:00.000Z' } })));
+  assert.ok(ends() > 29 * DAY && ends() <= 30 * DAY);
+  assert.deepEqual(alerts(s).map(a => [a.title, a.content]), [['Water off', 'Until noon']], 'a change to nothing changes nothing');
+});
+
+/** near.example puts up 22 alerts, then far.example one. */
+async function flood(t, patch) {
+  const { near, far, seed } = two(subscribed('near.example', 'far.example'));
+  const s = await startServer(t, { seed, ...FED, patch });
+  let kept = 0;
+  for (let i = 0; i < 22; i++) if (taken(await near.send(s, 'alert_broadcast', alert({ alertId: `f${i}` })))) kept++;
+  return { s, near, kept, far: taken(await far.send(s, 'alert_broadcast', alert({ alertId: 'x' }))) };
+}
+test('[028] a server has at most 20 alerts up here, and its ended ones don\'t pile up', T, async (t) => {
+  const { s, near, ...r } = await flood(t, {});
+  assert.deepEqual(r, { kept: 20, far: true }, 'and takes nobody else\'s room');
+  // One that ended makes room; once that is taken, it can't be brought back.
+  s.sql("UPDATE alerts SET end_time = ? WHERE origin_alert_id = 'f0'", at(-HOUR));
+  assert.ok(taken(await near.send(s, 'alert_broadcast', alert({ alertId: 'next' }))));
+  assert.ok(!taken(await near.send(s, 'alert_update', { alertId: 'f0', updates: { endTime: at(HOUR) } })));
+  assert.ok(taken(await near.send(s, 'alert_delete', { alertId: 'next' })));
+  assert.ok(taken(await near.send(s, 'alert_update', { alertId: 'f0', updates: { endTime: at(HOUR) } })), 'with room it can');
+  // Sixty that ended, as if sent short: fifty stay.
+  for (let i = 0; i < 60; i++) s.sql(`INSERT INTO alerts (id, title, content, start_time, end_time, created_at, origin_node, origin_alert_id) VALUES ('o${i}', 't', 'c', ?, ?, ?, 'near.example', 'o${i}')`, at(-3 * HOUR), at(-2 * HOUR), at(0));
+  await near.send(s, 'alert_broadcast', alert({ alertId: 'again' }));
+  assert.equal(s.sql("SELECT COUNT(*) n FROM alerts WHERE origin_node = 'near.example' AND end_time < ?", at(0))[0].n, 50);
+});
+test('[028] counterfactual: it had as many as it sent', T, async (t) => {
+  assert.equal((await flood(t, { 'server.js': [swap('if (!db.roomForAlertFrom(sourceNode.nodeName)) {', 'if (false) {')] })).kept, 22);
+});
+
+/** What ann is shown of an alert after each thing an admin can do about it, and whether near.example can still change it. */
+async function turnedOff(t, patch) {
+  const { near, seed } = two(subscribed('near.example'));
+  const s = await startServer(t, { seed, ...FED, patch });
+  const [ann, adm] = [await s.login('ann'), await s.login('adm')];
+  await near.send(s, 'alert_broadcast', alert({ category: 'emergency' }));
+  const id = s.sql('SELECT id FROM alert_subscriptions')[0].id;
+  const set = async (body) => { const r = await s.api('PUT', `/api/admin/alert-subscriptions/${id}`, { token: adm, body }); assert.equal(r.status, 200, r.text); return (await shownTo(s, ann)).length; };
+  const out = { first: (await shownTo(s, ann)).length };
+  out.narrowed = await set({ categories: ['system'] });
+  out.changed = taken(await near.send(s, 'alert_update', { alertId: 'a1', updates: { title: 'Changed' } }));
+  out.widened = await set({ categories: ['system', 'emergency'] });
+  out.paused = await set({ status: 'paused' });
+  out.resumed = await set({ status: 'active' });
+  s.sql("UPDATE federation_nodes SET status = 'suspended' WHERE node_name = 'near.example'");
+  out.suspended = (await shownTo(s, ann)).length;
+  s.sql("UPDATE federation_nodes SET status = 'active' WHERE node_name = 'near.example'");
+  assert.equal((await s.api('DELETE', `/api/admin/alert-subscriptions/${id}`, { token: adm })).status, 200);
+  out.ended = (await shownTo(s, ann)).length;
+  out.left = alerts(s).length;
+  return out;
+}
+test('[028] alerts are not shown once the subscription is narrowed, paused or ended, or their server suspended', T, async (t) => {
+  assert.deepEqual(await turnedOff(t, {}), { first: 1, narrowed: 0, changed: false, widened: 1, paused: 0, resumed: 1, suspended: 0, ended: 0, left: 0 });
+});
+test('[028] counterfactual: they stayed up, and could still be changed', T, async (t) => {
+  assert.deepEqual(await turnedOff(t, {
+    'server.js': [swap('if (!subscription.categories.includes(existing.category)) {', 'if (false) {')],
+    'database-sqlite.js': [swap('AND (a.origin_node IS NULL OR EXISTS (', 'AND (1 OR EXISTS ('), swap("      this.db.prepare('DELETE FROM alerts WHERE origin_node = ?').run(sub.sourceNode);\n", '')],
+  }), { first: 1, narrowed: 1, changed: true, widened: 1, paused: 1, resumed: 1, suspended: 1, ended: 1, left: 1 });
+});
+
 // ---------------------------------------------------------------------------
 // 029: who someone on another server is
 
@@ -145,12 +225,71 @@ test('[029] someone known only through a relay: the one who told us may update h
   // near.example gives one of far.example's ids to someone else; far.example then speaks.
   await near.send(s, 'new_ping', ping(yan('Squatter', { id: 'far-zed', handle: 'squat' })));
   await far.send(s, 'user_profile', { user: { id: 'far-zed', handle: 'zed', displayName: 'Zed' } });
-  assert.deepEqual(known(s), ['far-zed far.example zed Zed', 'third-yan third.example yan Yan B.']);
+  assert.deepEqual(known(s), ['far-zed far.example zed Zed', 'far-zed third.example squat Squatter', 'third-yan third.example yan Yan B.']);
   // A handle that changes hands at home, and a profile that isn't one.
   await far.send(s, 'user_profile', { user: { id: 'far-amy', handle: 'amy', displayName: 'Amy' } });
   assert.equal((await far.send(s, 'user_profile', { user: { id: 'far-zed', handle: 'amy', displayName: 'Zed' } })).status, 200);
   assert.equal((await far.send(s, 'user_profile', { user: { id: 'x' } })).status, 200);
-  assert.deepEqual(known(s), ['far-zed far.example amy Zed', 'third-yan third.example yan Yan B.']);
+  assert.deepEqual(known(s), ['far-zed far.example amy Zed', 'far-zed third.example squat Squatter', 'third-yan third.example yan Yan B.']);
+});
+
+/**
+ * Review round 1, F-01: near.example's wave has two people of third.example in
+ * it. far.example, which isn't in the wave, uses their ids for its own.
+ */
+async function claim(t, patch) {
+  const { near, far, seed } = two((db) => { copy(db); return {}; });
+  const s = await startServer(t, { seed, ...FED, patch });
+  const ann = await s.login('ann');
+  const third = (who) => ping({ id: `third-${who}`, nodeName: 'third.example', handle: who, displayName: who.toUpperCase() });
+  await near.send(s, 'new_ping', third('yan'));
+  await near.send(s, 'new_ping', third('kim'));
+  assert.equal((await s.api('POST', '/api/contacts/follow', { token: ann, body: { userId: 'third-yan' } })).status, 200);
+  for (const who of ['yan', 'kim']) await far.send(s, 'user_profile', { user: { id: `third-${who}`, handle: 'burner', displayName: 'Hijacker' } });
+  await far.send(s, 'user_profile', { user: { id: 'third-yan', handle: 'burner2', displayName: 'Hijacker' } });
+  await near.send(s, 'new_ping', third('kim'));
+  const wave = await s.api('GET', '/api/waves/copy', { token: ann });
+  const profile = async (id) => { const r = await s.api('GET', `/api/users/${id}/profile`, { token: ann }); return r.status === 200 ? `${r.body.displayName}@${r.body.nodeName}` : r.status; };
+  const contacts = (await s.api('GET', '/api/contacts', { token: ann })).body;
+  return {
+    wave: wave.body.all_messages.map(p => p.sender_name).sort(), yan: await profile('third-yan'), kim: await profile('third-kim'),
+    contacts: (contacts.contacts || contacts).filter(c => c.id === 'third-yan').map(c => `${c.name}@${c.nodeName}`),
+  };
+}
+test('[029] a server using another server\'s ids pushes nobody out, in waves, profiles or contacts', T, async (t) => {
+  assert.deepEqual(await claim(t, {}), { wave: ['KIM', 'KIM', 'YAN'], yan: 'YAN@third.example', kim: 'KIM@third.example', contacts: ['YAN@third.example'] });
+});
+test('[029] counterfactual: it did, when it could take an id from whoever had it', T, async (t) => {
+  const r = await claim(t, { 'database-sqlite.js': [swap("      // The handle may be held for someone who had it before.\n", "      this.db.prepare('DELETE FROM remote_users WHERE id = ? AND node_name != ?').run(id, nodeName);\n")] });
+  assert.equal(r.yan, 'Hijacker@far.example');
+  assert.ok(r.wave.includes('Unknown'));
+});
+
+/** near.example names someone who isn't held as it says: what ann sees as it arrives, and once the wave is loaded again. */
+async function asItArrives(t, patch) {
+  const { near, far, seed } = two((db) => { copy(db); db.addWaveParticipant('copy', 'ann'); return {}; });
+  const s = await startServer(t, { seed, ...FED, patch });
+  const ann = await s.login('ann');
+  await far.send(s, 'user_profile', { user: { id: 'far-zed', handle: 'zed', displayName: 'Zed' } });
+  const ws = new WebSocket(`ws://${s.host}`); const got = [];
+  t.after(() => ws.terminate());
+  ws.on('message', d => got.push(JSON.parse(d.toString())));
+  await new Promise(r => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'auth', token: ann }));
+  const wait = async (ok) => { const end = Date.now() + 5000; while (!ok()) { assert.ok(Date.now() < end, 'nothing came'); await new Promise(r => setTimeout(r, 20)); } };
+  await wait(() => got.some(m => m.type === 'auth_success'));
+  for (const author of [zed({ displayName: 'Spoofed' }), zed({ id: 'bogus', displayName: 'Impostor' }), { id: 'near-nell', handle: 'nell', displayName: 'Nell' }]) await near.send(s, 'new_ping', ping(author));
+  const live = () => got.filter(m => m.type === 'new_ping').map(m => m.ping.sender_name);
+  await wait(() => live().length === 3);
+  const loaded = (await s.api('GET', '/api/waves/copy', { token: ann })).body.all_messages.map(p => p.sender_name);
+  return { live: live().sort(), loaded: loaded.sort() };
+}
+test('[029] a message shows the same name as it arrives as when the wave is loaded again', T, async (t) => {
+  assert.deepEqual(await asItArrives(t, {}), { live: ['Nell', 'Unknown', 'Zed'], loaded: ['Nell', 'Unknown', 'Zed'] });
+});
+test('[029] counterfactual: it showed what the message said', T, async (t) => {
+  const r = await asItArrives(t, { 'server.js': [swap('const shown = db.getRemoteUser(cachedPing.authorId, cachedPing.authorNode);', 'const shown = db.getRemoteUser(cachedPing.authorId, cachedPing.authorNode) || author;')] });
+  assert.deepEqual(r.live, ['Impostor', 'Nell', 'Zed']);
 });
 
 test('[029] a name is shown only for the server it belongs to', T, async (t) => {
@@ -159,7 +298,7 @@ test('[029] a name is shown only for the server it belongs to', T, async (t) => 
   await far.send(s, 'user_profile', { user: { id: 'far-zed', handle: 'zed', displayName: 'Zed' } });
   await near.send(s, 'new_ping', ping({ id: 'far-zed', nodeName: 'near.example', handle: 'eve', displayName: 'Eve' }));
   const r = await s.api('GET', '/api/waves/copy', { token: await s.login('ann') });
-  assert.deepEqual(r.body.all_messages.map(p => [p.sender_name, p.authorNode]), [['Unknown', 'near.example']]);
+  assert.deepEqual(r.body.all_messages.map(p => [p.sender_name, p.authorNode]), [['Eve', 'near.example']]);
 });
 
 /** near.example sends messages as if by ann, who is here: in its wave, and as a new wave's history. */
@@ -185,6 +324,7 @@ test('[029] what this server broadcasts names people on other servers as being t
   const { near, far, seed } = two((db) => {
     const wave = db.createWave({ title: 'Ours', createdBy: 'ann', participants: [], privacy: 'private' }).id;
     db.createPing({ waveId: wave, authorId: 'ann', content: 'mine' });
+    db.cacheRemoteUser({ id: 'far-zed', nodeName: 'near.example', toldBy: 'near.example', handle: 'eve', displayName: 'Eve' });
     db.cacheRemoteUser({ id: 'far-zed', nodeName: 'far.example', toldBy: 'far.example', handle: 'zed', displayName: 'Zed' });
     db.cacheRemotePing({ id: 'z1', waveId: wave, originWaveId: wave, originNode: 'far.example', authorId: 'far-zed', authorNode: 'far.example', content: 'theirs', createdAt: at(0) });
     return { wave };
@@ -406,11 +546,20 @@ test('a database from v2.185.12 is brought up to date, and what it held is kept'
   const dbPath = path.join(temp, 'x.db');
   let db = new DatabaseSQLite({ dbPath });
   db.cacheRemoteUser({ id: 'far-zed', nodeName: 'far.example', toldBy: 'far.example', handle: 'zed', displayName: 'Zed' });
-  db.db.exec('ALTER TABLE remote_users DROP COLUMN told_by; ALTER TABLE cross_port_requests DROP COLUMN home_node;');
+  // The table as v2.185.12 has it, with a row without an id, which it allowed.
+  db.db.exec(`ALTER TABLE cross_port_requests DROP COLUMN home_node;
+    CREATE TABLE old (id TEXT PRIMARY KEY, node_name TEXT NOT NULL, handle TEXT NOT NULL, display_name TEXT, avatar TEXT, avatar_url TEXT, bio TEXT,
+      cached_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(node_name, handle));
+    INSERT INTO old SELECT id, node_name, handle, display_name, avatar, avatar_url, 'a bio', '2026-01-02T00:00:00.000Z', updated_at FROM remote_users;
+    INSERT INTO old (node_name, handle) VALUES ('far.example', 'nobody');
+    DROP TABLE remote_users; ALTER TABLE old RENAME TO remote_users;`);
   db.db.close();
   db = new DatabaseSQLite({ dbPath });
   const name = () => db.getRemoteUser('far-zed').displayName;
   assert.equal(name(), 'Zed');
+  assert.deepEqual(db.db.prepare('SELECT id, handle, bio, cached_at, told_by FROM remote_users').all(),
+    [{ id: 'far-zed', handle: 'zed', bio: 'a bio', cached_at: '2026-01-02T00:00:00.000Z', told_by: null }]);
+  assert.deepEqual(db.db.prepare('PRAGMA table_info(remote_users)').all().filter(c => c.pk).map(c => c.name).sort(), ['id', 'node_name']);
   // Nobody kept who told us, so only their own server changes it.
   db.cacheRemoteUser({ id: 'far-zed', nodeName: 'far.example', toldBy: 'near.example', handle: 'zed', displayName: 'False' });
   db.cacheRemoteUser({ id: 'far-zed', nodeName: 'far.example', handle: 'zed', displayName: 'False' });

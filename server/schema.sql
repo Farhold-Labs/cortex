@@ -571,21 +571,6 @@ CREATE TABLE IF NOT EXISTS federation_requests (
 CREATE INDEX IF NOT EXISTS idx_federation_requests_status ON federation_requests(status);
 CREATE INDEX IF NOT EXISTS idx_federation_requests_to_node ON federation_requests(to_node_name);
 
-CREATE TABLE IF NOT EXISTS remote_users (
-    id TEXT PRIMARY KEY,
-    node_name TEXT NOT NULL,
-    handle TEXT NOT NULL,
-    display_name TEXT,
-    avatar TEXT,
-    avatar_url TEXT,
-    bio TEXT,
-    cached_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT DEFAULT CURRENT_TIMESTAMP, told_by TEXT,
-    UNIQUE(node_name, handle)
-);
-CREATE INDEX IF NOT EXISTS idx_remote_users_node ON remote_users(node_name);
-CREATE INDEX IF NOT EXISTS idx_remote_users_handle ON remote_users(node_name, handle);
-
 CREATE TABLE IF NOT EXISTS wave_federation (
     wave_id TEXT NOT NULL REFERENCES waves(id) ON DELETE CASCADE,
     node_name TEXT NOT NULL,
@@ -1914,6 +1899,24 @@ CREATE TABLE IF NOT EXISTS wave_key_offers (
         changed_at         TEXT NOT NULL
       );
 CREATE INDEX IF NOT EXISTS idx_wave_key_offers_holder ON wave_key_offers(user_id, wave_id, key_version);
+
+CREATE TABLE IF NOT EXISTS "remote_users" (
+            id TEXT NOT NULL,
+            node_name TEXT NOT NULL,
+            handle TEXT NOT NULL,
+            display_name TEXT,
+            avatar TEXT,
+            avatar_url TEXT,
+            bio TEXT,
+            cached_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            told_by TEXT,
+            PRIMARY KEY (node_name, id),
+            UNIQUE (node_name, handle)
+          );
+CREATE INDEX IF NOT EXISTS idx_remote_users_node ON remote_users(node_name);
+CREATE INDEX IF NOT EXISTS idx_remote_users_handle ON remote_users(node_name, handle);
+CREATE INDEX IF NOT EXISTS idx_remote_users_id ON remote_users(id);
 
 -- ============ Full-text search triggers ============
 CREATE TRIGGER IF NOT EXISTS trg_broadcasts_recording_cleanup

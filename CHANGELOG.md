@@ -13,8 +13,11 @@ Three medium findings of the independent audit of 2026-12-24 (028, 029 and 031),
 - **An alert from another server is its sender's** (028). The message names an "origin" server, and that was believed. An ally could put up an alert as another server's, and change or take down the ones that server had sent. The signature says who sent it, and nothing else is read now.
   - A change needs an active subscription, as a new alert already did. A server can still withdraw an alert of its own after the subscription is paused or ended, so that it doesn't stay up.
   - An alert's text is held to the lengths ours have, and a time that isn't one is ignored.
+  - Now that they arrive, they are kept within bounds (review, F-02). A server can have 20 alerts up here at once, each for at most 30 days ahead, and each with a title and text. They are shown only while that server is an active ally and we subscribe to that kind of alert from it, so pausing, narrowing or suspending hides them at once. Ending the subscription removes them.
 - **A server speaks for its own people** (029).
   - The server a wave belongs to hands on everyone's messages, with who wrote them. So it could rewrite the name, picture and id held here for someone on a third server. What someone's own server said of them is changed only by that server. Someone known only through a relay is shown as the server that told us says, until their own speaks (`cacheRemoteUser()`, `toldBy`).
+  - What is known of people on other servers is kept by server and id together (review, F-01). The id alone was the key, so a server could use the id of someone on another server and take their place, or keep them out.
+  - A message shows the same name as it arrives as it does once the wave is loaded again. It showed what the message said, even where that had just been refused (review, F-03).
   - Nobody can send a message as if by someone here. The pulled history of a wave already refused that; new messages and a new wave's history didn't.
   - The name shown for a message from another server is looked up by server as well as id, so that using someone else's id doesn't borrow their name.
   - What this server broadcasts or relays says which server each author is on. In a broadcast, people on other servers were passed off as ours.
@@ -30,7 +33,7 @@ Three medium findings of the independent audit of 2026-12-24 (028, 029 and 031),
 - `tests/security-2-185-13.test.cjs` runs each against a real server with allies that sign what they send, and the fixes again with the fix taken out.
 
 ### Upgrading
-- Migration: two columns (`remote_users.told_by`, `cross_port_requests.home_node`). Back up the database first.
+- Migration: two columns (`remote_users.told_by`, `cross_port_requests.home_node`), and `remote_users` is rebuilt under its new key. Back up the database first.
 - A sign-in from another server that is under way during the restart has to be started again.
 - For people on other servers known before this version, nobody recorded who told us. Only their own server can bring their name up to date.
 

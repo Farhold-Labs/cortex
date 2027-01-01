@@ -4626,6 +4626,35 @@ export class DatabaseSQLite {
     {
       const known = this.db.prepare('PRAGMA table_info(remote_users)').all().map(c => c.name);
       if (known.length && !known.includes('told_by')) this.db.exec('ALTER TABLE remote_users ADD COLUMN told_by TEXT');
+      // Review round 1, F-01: an id is its server's own. It was the whole key,
+      // so whoever used an id first kept another server's person out, or a
+      // server could push out someone else's. Nothing refers to this table.
+      if (this.db.prepare('PRAGMA table_info(remote_users)').all().filter(c => c.pk).length === 1) {
+        this.db.transaction(() => this.db.exec(`
+          CREATE TABLE remote_users_new (
+            id TEXT NOT NULL,
+            node_name TEXT NOT NULL,
+            handle TEXT NOT NULL,
+            display_name TEXT,
+            avatar TEXT,
+            avatar_url TEXT,
+            bio TEXT,
+            cached_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            told_by TEXT,
+            PRIMARY KEY (node_name, id),
+            UNIQUE (node_name, handle)
+          );
+          INSERT INTO remote_users_new (id, node_name, handle, display_name, avatar, avatar_url, bio, cached_at, updated_at, told_by)
+            SELECT id, node_name, handle, display_name, avatar, avatar_url, bio, cached_at, updated_at, told_by
+            FROM remote_users WHERE id IS NOT NULL ORDER BY rowid;
+          DROP TABLE remote_users;
+          ALTER TABLE remote_users_new RENAME TO remote_users;
+          CREATE INDEX idx_remote_users_node ON remote_users(node_name);
+          CREATE INDEX idx_remote_users_handle ON remote_users(node_name, handle);
+          CREATE INDEX idx_remote_users_id ON remote_users(id);
+        `))();
+      }
       const asked = this.db.prepare('PRAGMA table_info(cross_port_requests)').all().map(c => c.name);
       if (asked.length && !asked.includes('home_node')) this.db.exec('ALTER TABLE cross_port_requests ADD COLUMN home_node TEXT');
     }
@@ -6554,7 +6583,7 @@ export class DatabaseSQLite {
     const remoteRows = this.db.prepare(`
       SELECT ru.id, ru.handle, ru.display_name, ru.avatar, ru.avatar_url, 'online' as status, ru.node_name
       FROM contacts c
-      JOIN remote_users ru ON c.contact_id = ru.id
+      JOIN remote_users ru ON ru.rowid = (SELECT r.rowid FROM remote_users r WHERE r.id = c.contact_id ORDER BY r.cached_at, r.rowid LIMIT 1)
       WHERE c.user_id = ?
     `).all(userId);
 
@@ -7241,7 +7270,7 @@ export class DatabaseSQLite {
     const remoteRows = this.db.prepare(`
       SELECT rb.id, rb.user_id, COALESCE(rb.remote_user_id, rb.id) AS blocked_user_id, rb.blocked_at,
              rb.handle, ru.display_name, rb.node_name
-      FROM remote_blocks rb LEFT JOIN remote_users ru ON ru.id = rb.remote_user_id
+      FROM remote_blocks rb LEFT JOIN remote_users ru ON ru.id = rb.remote_user_id AND ru.node_name = rb.node_name
       WHERE rb.user_id = ?
     `).all(userId);
 
@@ -7414,7 +7443,7 @@ export class DatabaseSQLite {
     const remoteRows = this.db.prepare(`
       SELECT rm.id, rm.user_id, COALESCE(rm.remote_user_id, rm.id) AS muted_user_id, rm.muted_at,
              rm.handle, ru.display_name, rm.node_name
-      FROM remote_mutes rm LEFT JOIN remote_users ru ON ru.id = rm.remote_user_id
+      FROM remote_mutes rm LEFT JOIN remote_users ru ON ru.id = rm.remote_user_id AND ru.node_name = rm.node_name
       WHERE rm.user_id = ?
     `).all(userId);
 
@@ -11657,8 +11686,16 @@ export class DatabaseSQLite {
 
   // ============ Federation - Remote Users Methods ============
 
-  getRemoteUser(id) {
-    const row = this.db.prepare('SELECT * FROM remote_users WHERE id = ?').get(id);
+  /**
+   * Someone on another server. Ids are each server's own, so two servers may
+   * use the same one: say whose it is wherever that is known. Without it, the
+   * one known here longest is meant, so that a server can't put its own person
+   * in the place of someone already known by using their id.
+   */
+  getRemoteUser(id, nodeName = null) {
+    const row = nodeName
+      ? this.db.prepare('SELECT * FROM remote_users WHERE id = ? AND node_name = ?').get(id, nodeName)
+      : this.db.prepare('SELECT * FROM remote_users WHERE id = ? ORDER BY cached_at, rowid LIMIT 1').get(id);
     if (!row) return null;
     return {
       id: row.id,
@@ -11724,19 +11761,19 @@ export class DatabaseSQLite {
           WHERE id = ? AND node_name = ? AND handle = ? AND told_by = ?
         `).run(...shown, now, id, nodeName, handle, toldBy);
       }
-      return this.getRemoteUser(id);
+      return this.getRemoteUser(id, nodeName);
     }
 
-    // Their own server. Someone else's word never keeps its people out: a row
-    // holding this id for another server goes, if that server never said so.
-    this.db.prepare('DELETE FROM remote_users WHERE id = ? AND node_name != ? AND told_by IS NOT NULL AND told_by != node_name')
-      .run(id, nodeName);
-    try {
+    // Their own server, about its own people only: another server's are kept
+    // under that server's name, whatever ids they have (review round 1, F-01).
+    this.db.transaction(() => {
+      // The handle may be held for someone who had it before.
+      this.db.prepare('DELETE FROM remote_users WHERE node_name = ? AND handle = ? AND id != ?').run(nodeName, handle, id);
       this.db.prepare(`
         INSERT INTO remote_users (id, node_name, handle, display_name, avatar, avatar_url, bio, cached_at, updated_at, told_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (node_name, handle) DO UPDATE SET
-          id = excluded.id,
+        ON CONFLICT (node_name, id) DO UPDATE SET
+          handle = excluded.handle,
           display_name = excluded.display_name,
           avatar = excluded.avatar,
           avatar_url = excluded.avatar_url,
@@ -11744,31 +11781,9 @@ export class DatabaseSQLite {
           updated_at = excluded.updated_at,
           told_by = excluded.told_by
       `).run(id, nodeName, handle, ...shown, now, now, toldBy);
-    } catch (err) {
-      // The upsert only resolves the (node_name, handle) unique constraint. A
-      // different (node_name, handle) can still map to an already-cached primary
-      // key `id` (e.g. a handle change on the origin), which raises a UNIQUE
-      // constraint on remote_users.id. Fall back to updating the existing row by
-      // id so a single author never aborts a whole wave-broadcast sync.
-      if (!/remote_users\.id/.test(String(err && err.message))) throw err;
-      // Scoped to the node that already owns the row (CORTEX-COMM-007). The
-      // fallback exists for a handle change at the origin; without the
-      // node_name predicate it also let one peer rewrite another peer's
-      // cached user by naming their id.
-      if (this.db.prepare('SELECT node_name FROM remote_users WHERE id = ?').get(id)?.node_name !== nodeName) {
-        console.warn(`[federation] ${nodeName} tried to rewrite cached user ${id}, which belongs to another node`);
-        return this.getRemoteUser(id);
-      }
-      // The handle they took may be held for someone who had it before.
-      this.db.prepare('DELETE FROM remote_users WHERE node_name = ? AND handle = ? AND id != ?').run(nodeName, handle, id);
-      this.db.prepare(`
-        UPDATE remote_users
-        SET handle = ?, display_name = ?, avatar = ?, avatar_url = ?, bio = ?, updated_at = ?, told_by = ?
-        WHERE id = ? AND node_name = ?
-      `).run(handle, ...shown, now, toldBy, id, nodeName);
-    }
+    })();
 
-    return this.getRemoteUser(id);
+    return this.getRemoteUser(id, nodeName);
   }
 
   // ============ Federation - Wave Federation Methods ============
@@ -13111,6 +13126,21 @@ export class DatabaseSQLite {
     return alert ? this.getAlert(alert.id) : null;
   }
 
+  /**
+   * May this server have one more alert up here? It may have 20 that haven't
+   * ended. Of its ended ones the newest 50 are kept, in case one is extended:
+   * nothing else clears them, and short ones could pile up without end
+   * (v2.185.13, review F-02).
+   */
+  roomForAlertFrom(originNode) {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      DELETE FROM alerts WHERE origin_node = ? AND end_time < ? AND id NOT IN (
+        SELECT id FROM alerts WHERE origin_node = ? AND end_time < ? ORDER BY end_time DESC LIMIT 50)
+    `).run(originNode, now, originNode, now);
+    return this.db.prepare('SELECT COUNT(*) AS n FROM alerts WHERE origin_node = ? AND end_time >= ?').get(originNode, now).n < 20;
+  }
+
   updateAlert(alertId, updates) {
     const now = new Date().toISOString();
     const alert = this.getAlert(alertId);
@@ -13146,7 +13176,9 @@ export class DatabaseSQLite {
     const now = new Date().toISOString();
 
     // Get alerts that are currently active (now between start_time and end_time)
-    // and not dismissed by this user
+    // and not dismissed by this user. One from another server shows only while
+    // that server is an active ally and we subscribe to that kind of alert from
+    // it: pausing, narrowing or suspending hides it (v2.185.13, review F-02).
     const alerts = this.db.prepare(`
       SELECT a.* FROM alerts a
       WHERE a.start_time <= ? AND a.end_time >= ?
@@ -13154,6 +13186,12 @@ export class DatabaseSQLite {
           SELECT 1 FROM alert_dismissals ad
           WHERE ad.alert_id = a.id AND ad.user_id = ?
         )
+        AND (a.origin_node IS NULL OR EXISTS (
+          SELECT 1 FROM alert_subscriptions s
+          JOIN federation_nodes n ON n.node_name = s.source_node AND n.status = 'active'
+          JOIN json_each(s.categories) c ON c.value = a.category
+          WHERE s.source_node = a.origin_node AND s.status = 'active'
+        ))
       ORDER BY
         CASE a.priority WHEN 'critical' THEN 1 WHEN 'warning' THEN 2 ELSE 3 END,
         a.start_time DESC
@@ -13299,7 +13337,12 @@ export class DatabaseSQLite {
     const sub = this.getAlertSubscription(subscriptionId);
     if (!sub) return false;
 
-    this.db.prepare('DELETE FROM alert_subscriptions WHERE id = ?').run(subscriptionId);
+    // What came through it goes too: that server no longer tells us when one
+    // is changed or withdrawn (v2.185.13, review F-02).
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM alerts WHERE origin_node = ?').run(sub.sourceNode);
+      this.db.prepare('DELETE FROM alert_subscriptions WHERE id = ?').run(subscriptionId);
+    })();
     return true;
   }
 

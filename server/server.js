@@ -4718,9 +4718,9 @@ class Database {
 
   // ============ Federation - Remote Users Methods ============
 
-  getRemoteUser(id) {
+  getRemoteUser(id, nodeName = null) {
     const data = this.loadFile(DATA_FILES.federation, { identity: null, nodes: [], remoteUsers: [], waveFederation: [], remoteDroplets: [], queue: [], inboxLog: [] });
-    const user = (data.remoteUsers || []).find(u => u.id === id);
+    const user = (data.remoteUsers || []).find(u => u.id === id && (!nodeName || u.nodeName === nodeName));
     if (!user) return null;
     return { ...user, isRemote: true };
   }
@@ -4884,7 +4884,7 @@ class Database {
     return (data.remoteDroplets || [])
       .filter(d => d.waveId === waveId && !d.deleted)
       .map(d => {
-        const author = (data.remoteUsers || []).find(u => u.id === d.authorId);
+        const author = (data.remoteUsers || []).find(u => u.id === d.authorId && u.nodeName === d.authorNode);
         return {
           ...d,
           authorDisplayName: author?.displayName,
@@ -21385,8 +21385,7 @@ function federatedPingTarget(sourceNode, originWaveId) {
 function travellerPingRefusal(wave, ping, sourceNode, { editing }) {
   if (ping.authorNode !== sourceNode.nodeName) return 'not a ping of the sender\'s people';
   if (editing) {
-    const who = db.getRemoteUser(ping.authorId);
-    const handle = who && who.nodeName === sourceNode.nodeName ? who.handle : null;
+    const handle = db.getRemoteUser(ping.authorId, sourceNode.nodeName)?.handle || null;
     if (db.isWaveRemoteMemberRemoved(wave.id, sourceNode.nodeName, { handle, userId: ping.authorId })) {
       return 'author is no longer in this wave';
     }
@@ -23568,11 +23567,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           });
         }
 
-        // Cache the author if remote
-        if (author && author.nodeName) {
+        // Keep who wrote it, under the server the ping is filed under below.
+        if (author) {
           db.cacheRemoteUser({
             id: author.id,
-            nodeName: author.nodeName,
+            nodeName: author.nodeName || sourceNode.nodeName,
             toldBy: sourceNode.nodeName,
             handle: author.handle,
             displayName: author.displayName,
@@ -23641,9 +23640,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // Broadcast to local WebSocket clients on this wave
         if (isNews) {
           // Shown as it will be once the wave is loaded again: by what is held
-          // of them, which a relaying server may not have been let change.
-          const held = db.getRemoteUser(cachedPing.authorId);
-          const shown = held && held.nodeName === cachedPing.authorNode ? held : author;
+          // of them and nothing else. What the message says of its author may
+          // just have been refused (review round 1, F-03).
+          const shown = db.getRemoteUser(cachedPing.authorId, cachedPing.authorNode);
           broadcastToWave(localWave.id, {
             type: 'new_ping',
             ping: {
@@ -24214,15 +24213,24 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           break;
         }
 
+        // Review round 1, F-02: something to read, a time it can be shown, and
+        // room for it.
+        const shownTitle = alertText(title, 100), shownContent = alertText(content, 1000);
+        const startTime = alertTime(payload.startTime) || new Date().toISOString();
+        const endTime = alertTime(payload.endTime) || new Date(Math.max(Date.now(), Date.parse(startTime)) + 24 * 60 * 60 * 1000).toISOString();
+        if (!shownTitle || !shownContent) { reject('alert without a title or text'); break; }
+        if (Date.parse(endTime) <= Math.max(Date.now(), Date.parse(startTime))) { reject('alert that is never shown'); break; }
+        if (!db.roomForAlertFrom(sourceNode.nodeName)) { reject('too many alerts from this server'); break; }
+
         // Create the federated alert locally
         db.createAlert({
-          title: alertText(title, 100),
-          content: alertText(content, 1000),
+          title: shownTitle,
+          content: shownContent,
           priority: ['info', 'warning', 'critical'].includes(priority) ? priority : 'info',
           category, // one we subscribed to
           scope: 'local', // Don't re-federate
-          startTime: alertTime(payload.startTime) || new Date().toISOString(),
-          endTime: alertTime(payload.endTime) || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+          startTime,
+          endTime,
           createdBy: null, // No local creator for federated alerts
           originNode: sourceNode.nodeName,
           originAlertId: alertId,
@@ -24237,7 +24245,8 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         console.log(`📨 Alert update from ${sourceNode.nodeName}`);
         const { alertId } = payload;
         if (typeof alertId !== 'string' || !alertId) { reject('malformed payload'); break; }
-        if (db.getAlertSubscriptionByNode(sourceNode.nodeName)?.status !== 'active') {
+        const subscription = db.getAlertSubscriptionByNode(sourceNode.nodeName);
+        if (subscription?.status !== 'active') {
           reject('not subscribed to this server');
           break;
         }
@@ -24249,16 +24258,23 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           reject('unknown alert');
           break;
         }
+        if (!subscription.categories.includes(existing.category)) { reject('not subscribed to this category'); break; }
 
         // The changes were always sent under `updates`, and looked for beside
         // it, so none was ever applied (found v2.185.13).
         const change = payload.updates && typeof payload.updates === 'object' ? payload.updates : payload;
         const updates = {};
-        if (change.title) updates.title = alertText(change.title, 100);
-        if (change.content) updates.content = alertText(change.content, 1000);
+        if (alertText(change.title, 100)) updates.title = alertText(change.title, 100);
+        if (alertText(change.content, 1000)) updates.content = alertText(change.content, 1000);
         if (['info', 'warning', 'critical'].includes(change.priority)) updates.priority = change.priority;
         if (alertTime(change.startTime)) updates.startTime = alertTime(change.startTime);
         if (alertTime(change.endTime)) updates.endTime = alertTime(change.endTime);
+        // One that had ended and is extended takes a place like a new one.
+        const over = (time) => Date.parse(time) < Date.now();
+        if (over(existing.endTime) && updates.endTime && !over(updates.endTime) && !db.roomForAlertFrom(sourceNode.nodeName)) {
+          reject('too many alerts from this server');
+          break;
+        }
 
         if (Object.keys(updates).length > 0) {
           db.updateAlert(existing.id, updates);
@@ -24269,8 +24285,8 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
 
       case 'alert_delete': {
         // A server takes down an alert of its own. Taken without a
-        // subscription too: what it put up here before the subscription was
-        // paused or ended should not outlive its withdrawal.
+        // subscription too: one withdrawn while the subscription is paused
+        // should not come back when it is resumed.
         console.log(`📨 Alert deletion from ${sourceNode.nodeName}`);
         const { alertId } = payload;
         if (typeof alertId !== 'string' || !alertId) { reject('malformed payload'); break; }
@@ -24329,13 +24345,18 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
   res.json({ success: true, processed: true });
 });
 
-/** Text and times of an alert from another server: plain, as long as ours may be, and null for a time that isn't one. */
+/**
+ * Text and times of an alert from another server: plain, as long as ours may
+ * be, and null for a time that isn't one. None is more than 30 days ahead: it
+ * can be extended while it is wanted, but not put up for good.
+ */
+const ALERT_HORIZON_MS = 30 * 24 * 60 * 60 * 1000;
 function alertText(value, max) {
   return typeof value === 'string' ? sanitizeInput(value.slice(0, max)) : '';
 }
 function alertTime(value) {
   const at = typeof value === 'string' ? Date.parse(value) : NaN;
-  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+  return Number.isFinite(at) ? new Date(Math.min(at, Date.now() + ALERT_HORIZON_MS)).toISOString() : null;
 }
 
 /**
@@ -27368,7 +27389,7 @@ function buildWaveBroadcastPayload(wave) {
           id: d.authorId || d.author_id,
           // Someone on another server is named as being there (v2.185.13).
           // They were passed off as ours, which filed them under our name.
-          handle: (d.isRemote && db.getRemoteUser(d.authorId)?.handle) || d.sender_handle,
+          handle: (d.isRemote && db.getRemoteUser(d.authorId, d.authorNode)?.handle) || d.sender_handle,
           displayName: d.sender_name,
           avatar: d.sender_avatar,
           avatarUrl: d.sender_avatar_url,
