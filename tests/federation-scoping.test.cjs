@@ -356,6 +356,7 @@ test('remote object caches are scoped by the node that owns them', async () => {
     const cached = db.getRemoteUser('user-x');
     assert.equal(cached.nodeName, 'a.example', 'one peer rewrote another peer\'s cached user');
     assert.equal(cached.displayName, 'Alice');
+    assert.equal(db.getRemoteUser('user-x', 'b.example').displayName, 'Mallory', 'each server has its own ids (v2.185.13)');
 
     db.db.close();
   } finally {
