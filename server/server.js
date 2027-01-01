@@ -329,6 +329,10 @@ function issueAuthCredentialsNow(user, req, { sessionDuration, supportsRefresh, 
   if (standing && (standing.accountStatus === 'disabled' || standing.accountStatus === 'banned')) {
     throw Object.assign(new Error('account moderated at issuance'), { accountModerated: standing });
   }
+  // Nor may its home server have been suspended or removed meanwhile (v2.185.13).
+  if (crossPortStandingWithdrawn(db.findUserById(user.id))) {
+    throw Object.assign(new Error('home server withdrawn at issuance'), { homeServerWithdrawn: true });
+  }
   // The password this sign-in proved must still be the account's (SEC-013): a
   // change that lands while it was being compared ends every login, and this
   // one must not be issued after that on the old password.
@@ -1272,6 +1276,10 @@ function atomically(fn) {
 function answerModeratedAtIssuance(err, res) {
   if (err?.passwordChanged) {
     res.status(401).json({ error: 'Invalid credentials' });
+    return true;
+  }
+  if (err?.homeServerWithdrawn) {
+    res.status(403).json({ error: 'Home server is not trusted' });
     return true;
   }
   const standing = err?.accountModerated;
@@ -4710,9 +4718,9 @@ class Database {
 
   // ============ Federation - Remote Users Methods ============
 
-  getRemoteUser(id) {
+  getRemoteUser(id, nodeName = null) {
     const data = this.loadFile(DATA_FILES.federation, { identity: null, nodes: [], remoteUsers: [], waveFederation: [], remoteDroplets: [], queue: [], inboxLog: [] });
-    const user = (data.remoteUsers || []).find(u => u.id === id);
+    const user = (data.remoteUsers || []).find(u => u.id === id && (!nodeName || u.nodeName === nodeName));
     if (!user) return null;
     return { ...user, isRemote: true };
   }
@@ -4724,16 +4732,22 @@ class Database {
     return { ...user, isRemote: true };
   }
 
-  cacheRemoteUser({ id, nodeName, handle, displayName, avatar, avatarUrl, bio }) {
+  // The same rule as in database-sqlite.js (v2.185.13, NEON-029).
+  cacheRemoteUser({ id, nodeName, handle, displayName, avatar, avatarUrl, bio, toldBy = null }) {
+    if (![id, nodeName, handle].every(v => typeof v === 'string' && v) || isOurNodeName(nodeName)) return null;
     const now = new Date().toISOString();
     const data = this.loadFile(DATA_FILES.federation, { identity: null, nodes: [], remoteUsers: [], waveFederation: [], remoteDroplets: [], queue: [], inboxLog: [] });
 
     data.remoteUsers = data.remoteUsers || [];
     const existingIndex = data.remoteUsers.findIndex(u => u.nodeName === nodeName && u.handle === handle);
 
+    const held = data.remoteUsers[existingIndex];
+    if (held && toldBy !== nodeName && !(held.toldBy === toldBy && toldBy && held.id === id)) return { ...held, isRemote: true };
+
     const user = {
       id,
       nodeName,
+      toldBy,
       handle,
       displayName: displayName || null,
       avatar: avatar || null,
@@ -4870,7 +4884,7 @@ class Database {
     return (data.remoteDroplets || [])
       .filter(d => d.waveId === waveId && !d.deleted)
       .map(d => {
-        const author = (data.remoteUsers || []).find(u => u.id === d.authorId);
+        const author = (data.remoteUsers || []).find(u => u.id === d.authorId && u.nodeName === d.authorNode);
         return {
           ...d,
           authorDisplayName: author?.displayName,
@@ -5796,6 +5810,10 @@ function attachmentRefusal(relative, getViewer) {
       if (!viewerId) {
         return [401, { error: 'Attachment access required', code: 'ATTACHMENT_AUTH' }];
       }
+      // Nor a banned or disabled account, or one its home server no longer
+      // vouches for (v2.185.13 [SECURITY]): the cookie /uploads goes by
+      // outlives that by up to 15 minutes.
+      if (!inGoodStanding(viewerId)) return [404, { error: 'Not found' }];
       // The same predicate that decides whether this person may read the
       // conversation itself. Membership of a crew wave is not recorded as
       // participation, so asking about participants alone would hide a
@@ -17328,15 +17346,20 @@ app.post('/api/cross-port/initiate', async (req, res) => {
       return res.status(403).json({ error: `${homeNode} is not a trusted federated server` });
     }
 
+    // Its address is the one it was paired with, never the one typed here
+    // (v2.185.13 [SECURITY], NEON-031): that could say http for an https server.
+    let homeOrigin;
+    try { homeOrigin = new URL(node.baseUrl).origin; } catch { return res.status(500).json({ error: 'That server has no usable address' }); }
+
     const id = crypto.randomUUID();
     const nonce = crypto.randomBytes(32).toString('hex');
     const guestBaseUrl = getAppBaseUrl();
 
     const browserSecret = crypto.randomBytes(32).toString('hex');
-    db.createCrossPortRequest({ id, guestNode: FEDERATION_NODE_NAME, guestBaseUrl, nonce, browserBinding: sha256Hex(browserSecret) });
+    db.createCrossPortRequest({ id, guestNode: FEDERATION_NODE_NAME, guestBaseUrl, nonce, browserBinding: sha256Hex(browserSecret), homeNode });
     setCrossPortCookie(req, res, browserSecret, CROSS_PORT_COOKIE_TTL_S);
 
-    const redirectUrl = `${homeUrl.origin}/cross-port-auth?` +
+    const redirectUrl = `${homeOrigin}/cross-port-auth?` +
       `from=${encodeURIComponent(FEDERATION_NODE_NAME)}` +
       `&from_url=${encodeURIComponent(guestBaseUrl)}` +
       `&request_id=${encodeURIComponent(id)}` +
@@ -17711,7 +17734,16 @@ app.post('/api/cross-port/step-up/complete', authenticateToken, async (req, res)
       return res.status(401).json({ error: 'Your home server did not re-check your password' });
     }
 
-    db.updateCrossPortRequestStatus(request.id, 'completed');
+    // v2.185.13 [SECURITY] (NEON-031): the session, the account and its home
+    // server are checked again, because the exchange above was a wait.
+    const refusal = atomically(() => {
+      const no = authorisationAtIssuance({ token: req.token, userId: req.user.userId, familyId: currentFamilyId(req) });
+      if (no) return no;
+      if (db.getCrossPortRequest(request.id)?.status !== 'pending') return { status: 400, body: { error: 'That confirmation was already used' } };
+      db.updateCrossPortRequestStatus(request.id, 'completed');
+      return null;
+    });
+    if (refusal) return res.status(refusal.status).json(refusal.body);
     setCrossPortCookie(req, res, '', 0);
     const policy = getSecurityPolicy();
     const stepUpToken = jwt.sign({ userId: req.user.userId, purpose: 'step-up' }, JWT_SECRET, { expiresIn: `${policy.stepUpMinutes}m` });
@@ -17730,7 +17762,7 @@ app.post('/api/cross-port/session', async (req, res) => {
     if (!FEDERATION_ENABLED) return res.status(400).json({ error: 'Federation is not enabled' });
 
     const { code, state, homeServerUrl } = req.body;
-    if (!code || !state || !homeServerUrl) return res.status(400).json({ error: 'code, state, and homeServerUrl required' });
+    if (!code || !state) return res.status(400).json({ error: 'code and state required' });
 
     // Validate state against our pending request
     const request = db.getCrossPortRequestByNonce(sanitizeInput(state));
@@ -17749,12 +17781,19 @@ app.post('/api/cross-port/session', async (req, res) => {
       return res.status(400).json({ error: 'This sign-in was started in a different browser. Please start again from this one.' });
     }
 
-    // Look up home node
-    let homeUrl;
-    try { homeUrl = new URL(homeServerUrl.startsWith('http') ? homeServerUrl : `https://${homeServerUrl}`); }
-    catch { return res.status(400).json({ error: 'Invalid homeServerUrl' }); }
-
-    const homeNode = homeUrl.host;
+    // The server this sign-in was started for, at the address it was paired
+    // with (v2.185.13 [SECURITY], NEON-031). Both used to come from the
+    // browser again here: another ally could finish it, and http:// sent the
+    // code, and brought back who they are, in the clear. A request from before
+    // names no server; it has minutes to live and is refused. The app still
+    // sends the address, which may only agree.
+    const homeNode = request.home_node;
+    if (!homeNode) return res.status(400).json({ error: 'Please start this sign-in again.' });
+    if (homeServerUrl) {
+      let named = null;
+      try { named = new URL(/^https?:\/\//i.test(homeServerUrl) ? homeServerUrl : `https://${homeServerUrl}`).host; } catch { /* refused below */ }
+      if (named !== homeNode) return res.status(400).json({ error: 'This sign-in was started for a different server. Please start again.' });
+    }
     const node = db.getFederationNodeByName(homeNode);
     if (!node || node.status !== 'active') return res.status(403).json({ error: 'Home server is not trusted' });
 
@@ -17762,7 +17801,7 @@ app.post('/api/cross-port/session', async (req, res) => {
     const identity = db.getServerIdentity();
     if (!identity) return res.status(500).json({ error: 'Server identity not configured' });
 
-    const exchangeUrl = `${homeUrl.origin}/api/federation/cross-port/exchange`;
+    const exchangeUrl = `${new URL(node.baseUrl).origin}/api/federation/cross-port/exchange`;
     const body = JSON.stringify({
       code: sanitizeInput(code), guestNode: FEDERATION_NODE_NAME,
       requestId: request.id, nonce: request.nonce,
@@ -17798,21 +17837,11 @@ app.post('/api/cross-port/session', async (req, res) => {
       return res.status(403).json({ error: 'Home server returned an identity it does not own' });
     }
 
-    // Create or update local stub user
-    const stubUser = db.upsertCrossPortUser({
-      homeUserId: exchangeData.userId,
-      homeNode,
-      handle: exchangeData.handle,
-      displayName: exchangeData.displayName,
-      avatar: exchangeData.avatar,
-      avatarUrl: exchangeData.avatarUrl,
-    });
-
-    if (!stubUser) return res.status(500).json({ error: 'Failed to create local user' });
-
-    db.updateCrossPortRequestStatus(request.id, 'completed');
-    setCrossPortCookie(req, res, '', 0); // spent: clear it
-
+    // Create or update the local account, finish the request and issue the
+    // credentials together, or none of it (v2.185.13 [SECURITY], NEON-031).
+    // The exchange above was a wait: the home server may have been suspended,
+    // removed, or paired anew meanwhile, or this request finished elsewhere.
+    //
     // Ordinary rotating credentials (v2.100.0), not the 24-hour dead end this
     // used to mint. Hand-rolling the token here also bypassed
     // issueAuthCredentials — the same class of mistake as the v2.81.2 bug,
@@ -17820,11 +17849,25 @@ app.post('/api/cross-port/session', async (req, res) => {
     //
     // Safe to renew because the refresh path re-asks the home node whether it
     // still vouches; see verifyCrossPortStanding.
-    db.markCrossPortVerified(stubUser.id);
-    const creds = issueAuthCredentials(stubUser, req, {
-      sessionDuration: getSessionDuration(),
-      supportsRefresh: true,
+    const { refuse, stubUser, creds } = atomically(() => {
+      const now = db.getFederationNodeByName(homeNode);
+      if (now?.status !== 'active' || now.id !== node.id) return { refuse: [403, 'Home server is not trusted'] };
+      if (db.getCrossPortRequest(request.id)?.status !== 'pending') return { refuse: [400, 'Request already completed'] };
+      const stubUser = db.upsertCrossPortUser({
+        homeUserId: exchangeData.userId,
+        homeNode,
+        handle: exchangeData.handle,
+        displayName: exchangeData.displayName,
+        avatar: exchangeData.avatar,
+        avatarUrl: exchangeData.avatarUrl,
+      });
+      if (!stubUser) return { refuse: [500, 'Failed to create local user'] };
+      db.updateCrossPortRequestStatus(request.id, 'completed');
+      db.markCrossPortVerified(stubUser.id);
+      return { stubUser, creds: issueAuthCredentialsNow(stubUser, req, { sessionDuration: getSessionDuration(), supportsRefresh: true }) };
     });
+    if (refuse) return res.status(refuse[0]).json({ error: refuse[1] });
+    setCrossPortCookie(req, res, '', 0); // spent: clear it
     const token = creds.token;
     db.logActivity(stubUser.id, 'cross_port_login', 'user', stubUser.id, { homeNode });
 
@@ -21342,8 +21385,7 @@ function federatedPingTarget(sourceNode, originWaveId) {
 function travellerPingRefusal(wave, ping, sourceNode, { editing }) {
   if (ping.authorNode !== sourceNode.nodeName) return 'not a ping of the sender\'s people';
   if (editing) {
-    const who = db.getRemoteUser(ping.authorId);
-    const handle = who && who.nodeName === sourceNode.nodeName ? who.handle : null;
+    const handle = db.getRemoteUser(ping.authorId, sourceNode.nodeName)?.handle || null;
     if (db.isWaveRemoteMemberRemoved(wave.id, sourceNode.nodeName, { handle, userId: ping.authorId })) {
       return 'author is no longer in this wave';
     }
@@ -22513,7 +22555,7 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
         if (plain) {
           failed++;
           // Missing here, and ours to hold (not one of our own people's).
-          const theirs = (typeof d?.author?.nodeName === 'string' && d.author.nodeName ? d.author.nodeName : wave.originNode) !== currentNodeName();
+          const theirs = !isOurNodeName(typeof d?.author?.nodeName === 'string' && d.author.nodeName ? d.author.nodeName : wave.originNode);
           if (d?.encrypted !== true && theirs && typeof d?.id === 'string' && !db.getRemotePing(d.id)) plainRefused++;
           console.warn(`⚠️ history: dropped ping ${d.id}: ${plain}`);
           continue;
@@ -22522,7 +22564,7 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
         // with its author's server. Never one claiming to be by someone here:
         // our own people's pings are ours, not the origin's to hand back.
         const authorNode = typeof d.author?.nodeName === 'string' && d.author.nodeName ? d.author.nodeName : wave.originNode;
-        if (authorNode === currentNodeName()) { failed++; console.warn(`⚠️ history: dropped ping ${d.id}: names an author on this server`); continue; }
+        if (isOurNodeName(authorNode)) { failed++; console.warn(`⚠️ history: dropped ping ${d.id}: names an author on this server`); continue; }
         if (onlyMissing && db.getRemotePing(d.id)) continue;
         // Batch 3C (K2, review 3C): history sealed with an older key is
         // taken by when it says it was written; one that would replace text
@@ -22540,6 +22582,7 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
           db.cacheRemoteUser({
             id: d.author.id,
             nodeName: authorNode,
+            toldBy: originNode.nodeName,
             handle: d.author.handle,
             displayName: d.author.displayName,
             avatar: d.author.avatar,
@@ -23054,7 +23097,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           nodeName: sourceNode.nodeName,
         };
         if (inviter.id && inviter.handle) {
-          db.cacheRemoteUser({ id: inviter.id, nodeName: sourceNode.nodeName, handle: inviter.handle,
+          db.cacheRemoteUser({ id: inviter.id, nodeName: sourceNode.nodeName, toldBy: sourceNode.nodeName, handle: inviter.handle,
             displayName: inviter.displayName, avatar: inviter.avatar, avatarUrl: inviter.avatarUrl });
         }
 
@@ -23311,10 +23354,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           // Cache any remote participants
           if (participants) {
             for (const p of participants) {
-              if (p.nodeName && p.nodeName !== db.getServerIdentity()?.nodeName) {
+              if (p?.nodeName && !isOurNodeName(p.nodeName)) {
                 db.cacheRemoteUser({
                   id: p.id,
                   nodeName: p.nodeName,
+                  toldBy: sourceNode.nodeName,
                   handle: p.handle,
                   displayName: p.displayName,
                   avatar: p.avatar,
@@ -23334,7 +23378,9 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
               // not caught here (CORTEX-FED-001): it rolls the whole message
               // back so the sender retries it. Catching it used to commit the
               // rest and mark the message processed, losing that history.
-              const why = broadcastPingDefect(d);
+              // v2.185.13 [SECURITY] (NEON-029): nor one said to be by someone
+              // here. What our people wrote is ours to say.
+              const why = broadcastPingDefect(d) || (isOurNodeName(d.author?.nodeName) ? 'names an author on this server' : null);
               if (why) {
                 failedCount++;
                 console.error(`⚠️ Skipped broadcast ping ${typeof d?.id === 'string' ? d.id.slice(0, 80) : '?'}: ${why}`);
@@ -23345,6 +23391,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
                 db.cacheRemoteUser({
                   id: d.author.id,
                   nodeName: d.author.nodeName,
+                  toldBy: sourceNode.nodeName,
                   handle: d.author.handle,
                   displayName: d.author.displayName,
                   avatar: d.author.avatar,
@@ -23472,6 +23519,15 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           break;
         }
 
+        // v2.185.13 [SECURITY] (NEON-029): and nobody hands us a message by
+        // someone here. A wave's server never sends our people's back to us, so
+        // one that says so made it up.
+        if (isOurNodeName(author?.nodeName)) {
+          console.warn(`[federation] ${sourceNode.nodeName} sent ping ${fedPing.id} as if by someone here — refused`);
+          reject('names an author on this server');
+          break;
+        }
+
         // Batch 3B: someone removed from the wave, or who left it, is not
         // put back by a post in their name: one queued before the removal
         // and delivered after it, or one their server sends anyway. It is
@@ -23511,11 +23567,12 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           });
         }
 
-        // Cache the author if remote
-        if (author && author.nodeName) {
+        // Keep who wrote it, under the server the ping is filed under below.
+        if (author) {
           db.cacheRemoteUser({
             id: author.id,
-            nodeName: author.nodeName,
+            nodeName: author.nodeName || sourceNode.nodeName,
+            toldBy: sourceNode.nodeName,
             handle: author.handle,
             displayName: author.displayName,
             avatar: author.avatar,
@@ -23582,14 +23639,18 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
 
         // Broadcast to local WebSocket clients on this wave
         if (isNews) {
+          // Shown as it will be once the wave is loaded again: by what is held
+          // of them and nothing else. What the message says of its author may
+          // just have been refused (review round 1, F-03).
+          const shown = db.getRemoteUser(cachedPing.authorId, cachedPing.authorNode);
           broadcastToWave(localWave.id, {
             type: 'new_ping',
             ping: {
               ...cachedPing,
-              sender_name: author?.displayName || 'Unknown',
-              sender_handle: author?.handle || 'unknown',
-              sender_avatar: author?.avatar || '?',
-              sender_avatar_url: author?.avatarUrl,
+              sender_name: shown?.displayName || 'Unknown',
+              sender_handle: shown?.handle || 'unknown',
+              sender_avatar: shown?.avatar || '?',
+              sender_avatar_url: shown?.avatarUrl,
             },
             isRemote: true,
           });
@@ -23607,7 +23668,10 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
             const node = db.getFederationNodeByName(fed.nodeName);
             if (!federationMayQueue(node)) continue;
 
-            const relayPayload = createFederationEnvelope(`relay-${fedPing.id}-${uuidv4()}`, 'new_ping', { ping: fedPing, originWaveId, author });
+            const relayPayload = createFederationEnvelope(`relay-${fedPing.id}-${uuidv4()}`, 'new_ping',
+              // Whose they are is said for them: without it the next server
+              // took them for ours (v2.185.13).
+              { ping: fedPing, originWaveId, author: { ...author, nodeName: sourceNode.nodeName } });
 
             // Written to the outbox inside this message's transaction, and
             // sent after the commit (CORTEX-FED-001, CORTEX-FED-002): a ping
@@ -24082,6 +24146,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           db.cacheRemoteUser({
             id: payload.user.id,
             nodeName: sourceNode.nodeName,
+            toldBy: sourceNode.nodeName,
             handle: payload.user.handle,
             displayName: payload.user.displayName,
             avatar: payload.user.avatar,
@@ -24117,9 +24182,15 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
 
       case 'alert_broadcast': {
         // Receiving an alert from a server we're subscribed to
-        // payload: { alertId, title, content, priority, category, startTime, endTime, originNode }
+        // payload: { alertId, title, content, priority, category, startTime, endTime }
+        //
+        // v2.185.13 [SECURITY] (NEON-028): an alert is its sender's. The
+        // payload also names an `originNode`, which was believed, so an ally
+        // could put up, change or take down an alert as another server's. It
+        // is no longer read, here or in the two below.
         console.log(`📨 Alert broadcast from ${sourceNode.nodeName}`);
-        const { alertId, title, content, priority, category, startTime, endTime, originNode } = payload;
+        const { alertId, title, content, priority, category } = payload;
+        if (typeof alertId !== 'string' || !alertId) { reject('malformed payload'); break; }
 
         // Verify we're subscribed to this category from this node
         const subscription = db.getAlertSubscriptionByNode(sourceNode.nodeName);
@@ -24128,78 +24199,105 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           reject('not subscribed to this server');
           break;
         }
-        const subscribedCategories = JSON.parse(subscription.categories || '[]');
-        if (!subscribedCategories.includes(category)) {
+        // Already a list: parsing it once more threw, so no alert from another
+        // server ever arrived (found v2.185.13).
+        if (!subscription.categories.includes(category)) {
           console.error(`Received alert category '${category}' but not subscribed to it`);
           reject('not subscribed to this category');
           break;
         }
 
         // Check if we already have this alert
-        const existing = db.getAlertByOrigin(originNode || sourceNode.nodeName, alertId);
-        if (existing) {
-          console.log(`Alert ${alertId} from ${originNode || sourceNode.nodeName} already exists`);
+        if (db.getAlertByOrigin(sourceNode.nodeName, alertId)) {
+          console.log(`Alert ${alertId} from ${sourceNode.nodeName} already exists`);
           break;
         }
 
+        // Review round 1, F-02: something to read, a time it can be shown, and
+        // room for it.
+        const shownTitle = alertText(title, 100), shownContent = alertText(content, 1000);
+        const startTime = alertTime(payload.startTime) || new Date().toISOString();
+        const endTime = alertTime(payload.endTime) || new Date(Math.max(Date.now(), Date.parse(startTime)) + 24 * 60 * 60 * 1000).toISOString();
+        if (!shownTitle || !shownContent) { reject('alert without a title or text'); break; }
+        if (Date.parse(endTime) <= Math.max(Date.now(), Date.parse(startTime))) { reject('alert that is never shown'); break; }
+        if (!db.roomForAlertFrom(sourceNode.nodeName)) { reject('too many alerts from this server'); break; }
+
         // Create the federated alert locally
-        const sanitizedContent = sanitizeHtml(content || '', sanitizeOptions);
         db.createAlert({
-          title: sanitizeHtml(title || '', { allowedTags: [], allowedAttributes: {} }),
-          content: sanitizedContent,
+          title: shownTitle,
+          content: shownContent,
           priority: ['info', 'warning', 'critical'].includes(priority) ? priority : 'info',
-          category: ['system', 'announcement', 'emergency'].includes(category) ? category : 'system',
+          category, // one we subscribed to
           scope: 'local', // Don't re-federate
-          startTime: startTime || new Date().toISOString(),
-          endTime: endTime || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+          startTime,
+          endTime,
           createdBy: null, // No local creator for federated alerts
-          originNode: originNode || sourceNode.nodeName,
+          originNode: sourceNode.nodeName,
           originAlertId: alertId,
         });
-        console.log(`✅ Created federated alert '${title}' from ${originNode || sourceNode.nodeName}`);
+        console.log(`✅ Created federated alert ${alertId} from ${sourceNode.nodeName}`);
         break;
       }
 
       case 'alert_update': {
         // Receiving an alert update from a server we're subscribed to
+        // payload: { alertId, updates: { title, content, priority, startTime, endTime } }
         console.log(`📨 Alert update from ${sourceNode.nodeName}`);
-        const { alertId, title, content, priority, startTime, endTime, originNode } = payload;
-
-        // Find the local copy of this alert
-        const existing = db.getAlertByOrigin(originNode || sourceNode.nodeName, alertId);
-        if (!existing) {
-          console.error(`Alert update for unknown alert ${alertId} from ${originNode || sourceNode.nodeName}`);
-          reject('unknown alert');
+        const { alertId } = payload;
+        if (typeof alertId !== 'string' || !alertId) { reject('malformed payload'); break; }
+        const subscription = db.getAlertSubscriptionByNode(sourceNode.nodeName);
+        if (subscription?.status !== 'active') {
+          reject('not subscribed to this server');
           break;
         }
 
-        // Update it
+        // Find the local copy of this alert
+        const existing = db.getAlertByOrigin(sourceNode.nodeName, alertId);
+        if (!existing) {
+          console.error(`Alert update for unknown alert ${alertId} from ${sourceNode.nodeName}`);
+          reject('unknown alert');
+          break;
+        }
+        if (!subscription.categories.includes(existing.category)) { reject('not subscribed to this category'); break; }
+
+        // The changes were always sent under `updates`, and looked for beside
+        // it, so none was ever applied (found v2.185.13).
+        const change = payload.updates && typeof payload.updates === 'object' ? payload.updates : payload;
         const updates = {};
-        if (title) updates.title = sanitizeHtml(title, { allowedTags: [], allowedAttributes: {} });
-        if (content) updates.content = sanitizeHtml(content, sanitizeOptions);
-        if (priority && ['info', 'warning', 'critical'].includes(priority)) updates.priority = priority;
-        if (startTime) updates.startTime = startTime;
-        if (endTime) updates.endTime = endTime;
+        if (alertText(change.title, 100)) updates.title = alertText(change.title, 100);
+        if (alertText(change.content, 1000)) updates.content = alertText(change.content, 1000);
+        if (['info', 'warning', 'critical'].includes(change.priority)) updates.priority = change.priority;
+        if (alertTime(change.startTime)) updates.startTime = alertTime(change.startTime);
+        if (alertTime(change.endTime)) updates.endTime = alertTime(change.endTime);
+        // One that had ended and is extended takes a place like a new one.
+        const over = (time) => Date.parse(time) < Date.now();
+        if (over(existing.endTime) && updates.endTime && !over(updates.endTime) && !db.roomForAlertFrom(sourceNode.nodeName)) {
+          reject('too many alerts from this server');
+          break;
+        }
 
         if (Object.keys(updates).length > 0) {
           db.updateAlert(existing.id, updates);
-          console.log(`✅ Updated federated alert '${existing.title}'`);
+          console.log(`✅ Updated federated alert ${alertId} from ${sourceNode.nodeName}`);
         }
         break;
       }
 
       case 'alert_delete': {
-        // Receiving an alert deletion from a server we're subscribed to
+        // A server takes down an alert of its own. Taken without a
+        // subscription too: one withdrawn while the subscription is paused
+        // should not come back when it is resumed.
         console.log(`📨 Alert deletion from ${sourceNode.nodeName}`);
-        const { alertId, originNode } = payload;
+        const { alertId } = payload;
+        if (typeof alertId !== 'string' || !alertId) { reject('malformed payload'); break; }
 
         // Find and delete the local copy
-        const existing = db.getAlertByOrigin(originNode || sourceNode.nodeName, alertId);
+        const existing = db.getAlertByOrigin(sourceNode.nodeName, alertId);
         if (existing) {
           db.deleteAlert(existing.id);
-          console.log(`✅ Deleted federated alert '${existing.title}'`);
+          console.log(`✅ Deleted federated alert ${alertId} from ${sourceNode.nodeName}`);
         } else {
-          console.log(`Alert ${alertId} from ${originNode || sourceNode.nodeName} not found locally`);
+          console.log(`Alert ${alertId} from ${sourceNode.nodeName} not found locally`);
         }
         break;
       }
@@ -24246,6 +24344,20 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
   }
   res.json({ success: true, processed: true });
 });
+
+/**
+ * Text and times of an alert from another server: plain, as long as ours may
+ * be, and null for a time that isn't one. None is more than 30 days ahead: it
+ * can be extended while it is wanted, but not put up for good.
+ */
+const ALERT_HORIZON_MS = 30 * 24 * 60 * 60 * 1000;
+function alertText(value, max) {
+  return typeof value === 'string' ? sanitizeInput(value.slice(0, max)) : '';
+}
+function alertTime(value) {
+  const at = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(at) ? new Date(Math.min(at, Date.now() + ALERT_HORIZON_MS)).toISOString() : null;
+}
 
 /**
  * Why a ping in a wave broadcast's history can never be stored, or null.
@@ -24690,12 +24802,14 @@ app.get('/api/users/resolve/:identifier', authenticateToken, async (req, res) =>
     const remoteUser = db.cacheRemoteUser({
       id: data.user.id,
       nodeName,
+      toldBy: nodeName, // asked it directly
       handle: data.user.handle,
       displayName: data.user.displayName,
       avatar: data.user.avatar,
       avatarUrl: data.user.avatarUrl,
       bio: data.user.bio,
     });
+    if (remoteUser?.nodeName !== nodeName) return res.status(502).json({ error: 'Invalid response from remote server' });
 
     res.json({
       user: {
@@ -25870,8 +25984,7 @@ app.get('/api/recordings/:id/stream', async (req, res) => {
   if (!b || b.recording_status !== 'ready' || !b.recording_key || !canAccessWaveFromCache(b.wave_id, claims.uid)) {
     return res.status(404).json({ error: 'Not found' });
   }
-  const status = db.getUserAccountStatus?.(claims.uid);
-  if (status && (status.accountStatus === 'disabled' || status.accountStatus === 'banned')) return res.status(404).json({ error: 'Not found' });
+  if (!inGoodStanding(claims.uid)) return res.status(404).json({ error: 'Not found' });
   try {
     await broadcastRecorder.streamObject(b.recording_key, req, res);
   } catch (err) {
@@ -27274,11 +27387,13 @@ function buildWaveBroadcastPayload(wave) {
         ...(() => { const v = d.isRemote ? d.remoteVersion : d.version; return Number.isInteger(v) ? { version: v } : {}; })(),
         author: {
           id: d.authorId || d.author_id,
-          handle: d.sender_handle,
+          // Someone on another server is named as being there (v2.185.13).
+          // They were passed off as ours, which filed them under our name.
+          handle: (d.isRemote && db.getRemoteUser(d.authorId, d.authorNode)?.handle) || d.sender_handle,
           displayName: d.sender_name,
           avatar: d.sender_avatar,
           avatarUrl: d.sender_avatar_url,
-          nodeName: ourNodeName,
+          nodeName: d.isRemote ? d.authorNode : ourNodeName,
         },
       };
     }),
@@ -29906,6 +30021,11 @@ function staleSealRefusal(localWaveId, p, at, { live = true } = {}) {
 /** This server's name as it stands: the federation identity's, or the configured one. */
 function currentNodeName() {
   return db.getServerIdentity?.()?.nodeName || FEDERATION_NODE_NAME || '';
+}
+
+/** Whether a name another server sent is this server's own, however it is spelled. */
+function isOurNodeName(name) {
+  return !!name && String(name).trim().toLowerCase() === currentNodeName().toLowerCase();
 }
 
 /**
