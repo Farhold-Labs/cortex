@@ -348,8 +348,9 @@ const MessageWithEmbeds = ({ content, autoLoadEmbeds = false, participants = [],
     // Dedupe by id
     const seen = new Set();
     return combined.filter(u => {
-      if (seen.has(u.id)) return false;
-      seen.add(u.id);
+      const who = `${u.id}@${u.nodeName || ''}`; // ids are each server's own
+      if (seen.has(who)) return false;
+      seen.add(who);
       return true;
     });
   }, [participants, contacts]);
@@ -363,9 +364,10 @@ const MessageWithEmbeds = ({ content, autoLoadEmbeds = false, participants = [],
         (p.handle || '').toLowerCase() === handle.toLowerCase()
       );
       const userId = user?.id || '';
+      const node = encodeURIComponent(user?.nodeName || '');
       const displayName = user?.displayName || user?.display_name || user?.name || handle;
       // Show display name but keep handle in tooltip and data attribute
-      return `<span class="mention-link" data-handle="${handle}" data-user-id="${userId}" style="color: var(--accent-teal); cursor: pointer;" title="@${handle}">@${displayName}</span>`;
+      return `<span class="mention-link" data-handle="${handle}" data-user-id="${userId}" data-node="${node}" style="color: var(--accent-teal); cursor: pointer;" title="@${handle}">@${displayName}</span>`;
     });
   };
 
@@ -543,7 +545,7 @@ const MessageWithEmbeds = ({ content, autoLoadEmbeds = false, participants = [],
       }
 
       if (userId) {
-        onMentionClick(userId);
+        onMentionClick(userId, decodeURIComponent(mentionEl.dataset.node || '') || null);
       }
     }
   };

@@ -28,15 +28,18 @@ const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 
-const freePort = () => new Promise((resolve, reject) => {
-  const srv = net.createServer();
-  srv.unref();
-  srv.on('error', reject);
-  srv.listen(0, '127.0.0.1', () => {
-    const { port } = srv.address();
-    srv.close(() => resolve(port));
-  });
-});
+// Two different ones: each is held until both are known. One at a time, the
+// second could be the first again.
+const freePorts = async (n) => {
+  const held = await Promise.all(Array.from({ length: n }, () => new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  })));
+  const ports = held.map(s => s.address().port);
+  await Promise.all(held.map(s => new Promise(r => s.close(r))));
+  return ports;
+};
 
 test('Communities across two federated nodes', async (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-fed-comm-'));
@@ -44,8 +47,7 @@ test('Communities across two federated nodes', async (t) => {
   const children = [];
 
   try {
-    const portA = await freePort();
-    const portB = await freePort();
+    const [portA, portB] = await freePorts(2);
     const nodeA = `127.0.0.1:${portA}`;   // home node — where Alice has her account
     const nodeB = `127.0.0.1:${portB}`;   // guest node — where the Community lives
 

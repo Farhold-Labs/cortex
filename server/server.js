@@ -3626,7 +3626,8 @@ class Database {
   }
 
   // === Moderation Methods ===
-  blockUser(userId, blockedUserId) {
+  blockUser(userId, blockedUserId, nodeName = null) {
+    if (nodeName) return false; // kept for people here only
     const user = this.findUserById(userId);
     const blockedUser = this.findUserById(blockedUserId);
     if (!user || !blockedUser) return false;
@@ -3647,7 +3648,8 @@ class Database {
     return true;
   }
 
-  unblockUser(userId, blockedUserId) {
+  unblockUser(userId, blockedUserId, nodeName = null) {
+    if (nodeName) return false; // kept for people here only
     const index = this.moderation.blocks.findIndex(
       b => b.userId === userId && b.blockedUserId === blockedUserId
     );
@@ -3678,7 +3680,8 @@ class Database {
     );
   }
 
-  muteUser(userId, mutedUserId) {
+  muteUser(userId, mutedUserId, nodeName = null) {
+    if (nodeName) return false; // kept for people here only
     const user = this.findUserById(userId);
     const mutedUser = this.findUserById(mutedUserId);
     if (!user || !mutedUser) return false;
@@ -3699,7 +3702,8 @@ class Database {
     return true;
   }
 
-  unmuteUser(userId, mutedUserId) {
+  unmuteUser(userId, mutedUserId, nodeName = null) {
+    if (nodeName) return false; // kept for people here only
     const index = this.moderation.mutes.findIndex(
       m => m.userId === userId && m.mutedUserId === mutedUserId
     );
@@ -9608,10 +9612,25 @@ app.put('/api/profile', authenticateToken, (req, res) => {
   res.json({ id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, preferences: withoutPin(user.preferences), bio: user.bio, birthday: user.birthday, birthdayVisibility: user.birthdayVisibility });
 });
 
+/**
+ * The server someone is on, as the app says it beside their id (v2.185.14).
+ * Null: not said, or this one. Undefined: not a name.
+ */
+function askedNode(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || value.length > 255) return undefined;
+  return isOurNodeName(value) ? null : value;
+}
+
 // Get public profile for any user (local or federated)
 app.get('/api/users/:id/profile', authenticateToken, (req, res) => {
+  // Ids are each server's own. With `?node=` it is that server's person who is
+  // asked for, never someone here who has the same id (v2.185.14 [SECURITY]).
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
+
   // First try to find local user
-  const user = db.findUserById(req.params.id);
+  const user = nodeName ? null : db.findUserById(req.params.id);
   if (user) {
     // Return only public profile fields (no email, passwordHash, preferences, etc.)
     return res.json({
@@ -9628,7 +9647,7 @@ app.get('/api/users/:id/profile', authenticateToken, (req, res) => {
   }
 
   // Try to find remote/federated user
-  const remoteUser = db.getRemoteUser(req.params.id);
+  const remoteUser = db.getRemoteUser(req.params.id, nodeName);
   if (remoteUser) {
     return res.json({
       id: remoteUser.id,
@@ -11045,17 +11064,34 @@ app.post('/api/contacts/request', authenticateToken, (req, res) => {
   res.status(201).json(result);
 });
 
+/**
+ * The person on another server whom a contact's id stands for, or null. A
+ * contact is kept by id alone, so it can only be the one that id means here:
+ * nobody if someone here has it, else the one known here longest (v2.185.14
+ * [SECURITY]: following an ally's person who used the id of someone here made
+ * the one here a contact).
+ */
+function followable(userId, nodeName) {
+  if (typeof userId !== 'string' || db.findUserById(userId)) return null;
+  const remoteUser = db.getRemoteUser(userId);
+  return remoteUser && (!nodeName || remoteUser.nodeName === nodeName) ? remoteUser : null;
+}
+
 // Follow a federated user (direct add, no request flow)
 app.post('/api/contacts/follow', authenticateToken, (req, res) => {
   const { userId } = req.body;
+  const nodeName = askedNode(req.body.nodeName);
   if (!userId) {
     return res.status(400).json({ error: 'userId is required' });
   }
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
   // Verify the target is a remote user
-  const remoteUser = db.getRemoteUser(userId);
+  const remoteUser = followable(userId, nodeName);
   if (!remoteUser) {
-    return res.status(400).json({ error: 'User not found or not a federated user' });
+    return res.status(400).json(nodeName && db.getRemoteUser(userId, nodeName)
+      ? { error: "This person can't be followed: their server gave them an id that someone else already has here", code: 'ID_TAKEN' }
+      : { error: 'User not found or not a federated user' });
   }
 
   // Add as contact directly (one-way follow)
@@ -11081,9 +11117,11 @@ app.post('/api/contacts/follow', authenticateToken, (req, res) => {
 // Unfollow a federated user
 app.delete('/api/contacts/follow/:userId', authenticateToken, (req, res) => {
   const targetUserId = sanitizeInput(req.params.userId);
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
   // Verify the target is a remote user
-  const remoteUser = db.getRemoteUser(targetUserId);
+  const remoteUser = followable(targetUserId, nodeName);
   if (!remoteUser) {
     return res.status(400).json({ error: 'User not found or not a federated user' });
   }
@@ -11348,12 +11386,14 @@ app.delete('/api/groups/invitations/:id', authenticateToken, (req, res) => {
 app.post('/api/users/:id/block', authenticateToken, (req, res) => {
   const targetUserId = sanitizeInput(req.params.id);
   const userId = req.user.userId;
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
-  if (userId === targetUserId) {
+  if (!nodeName && userId === targetUserId) {
     return res.status(400).json({ error: 'Cannot block yourself' });
   }
 
-  if (!db.blockUser(userId, targetUserId)) {
+  if (!db.blockUser(userId, targetUserId, nodeName)) {
     return res.status(400).json({ error: 'User already blocked or not found' });
   }
 
@@ -11364,8 +11404,10 @@ app.post('/api/users/:id/block', authenticateToken, (req, res) => {
 app.delete('/api/users/:id/block', authenticateToken, (req, res) => {
   const targetUserId = sanitizeInput(req.params.id);
   const userId = req.user.userId;
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
-  if (!db.unblockUser(userId, targetUserId)) {
+  if (!db.unblockUser(userId, targetUserId, nodeName)) {
     return res.status(404).json({ error: 'Block not found' });
   }
 
@@ -11382,12 +11424,14 @@ app.get('/api/users/blocked', authenticateToken, (req, res) => {
 app.post('/api/users/:id/mute', authenticateToken, (req, res) => {
   const targetUserId = sanitizeInput(req.params.id);
   const userId = req.user.userId;
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
-  if (userId === targetUserId) {
+  if (!nodeName && userId === targetUserId) {
     return res.status(400).json({ error: 'Cannot mute yourself' });
   }
 
-  if (!db.muteUser(userId, targetUserId)) {
+  if (!db.muteUser(userId, targetUserId, nodeName)) {
     return res.status(400).json({ error: 'User already muted or not found' });
   }
 
@@ -11398,8 +11442,10 @@ app.post('/api/users/:id/mute', authenticateToken, (req, res) => {
 app.delete('/api/users/:id/mute', authenticateToken, (req, res) => {
   const targetUserId = sanitizeInput(req.params.id);
   const userId = req.user.userId;
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
-  if (!db.unmuteUser(userId, targetUserId)) {
+  if (!db.unmuteUser(userId, targetUserId, nodeName)) {
     return res.status(404).json({ error: 'Mute not found' });
   }
 
@@ -21293,7 +21339,7 @@ function inviteRemotePeople(wave, inviterId, federatedParticipants) {
     for (const fp of federatedParticipants) {
       const address = `@${fp.handle}@${fp.nodeName}`;
       const known = db.getRemoteUserByHandle(fp.nodeName, fp.handle);
-      if (db.hasBlockedRemote(inviterId, fp.nodeName, fp.handle) || (known && db.isBlocked(inviterId, known.id))) {
+      if (db.hasBlockedRemote(inviterId, fp.nodeName, fp.handle, known?.id)) {
         outcome.refused.push(address);
         continue;
       }
@@ -23114,8 +23160,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           .catch(err => console.warn(`[federation] answering ${sourceNode.nodeName}: ${err.message}`));
 
         // Blocked: declined, and the inviter is not told why.
-        if ((inviter.handle && db.hasBlockedRemote(invitedUser.id, sourceNode.nodeName, inviter.handle))
-            || (inviter.id && db.isBlocked(invitedUser.id, inviter.id))) {
+        if (db.hasBlockedRemote(invitedUser.id, sourceNode.nodeName, inviter.handle, inviter.id)) {
           answer(false);
           break;
         }
@@ -24216,10 +24261,14 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // Review round 1, F-02: something to read, a time it can be shown, and
         // room for it.
         const shownTitle = alertText(title, 100), shownContent = alertText(content, 1000);
-        const startTime = alertTime(payload.startTime) || new Date().toISOString();
-        const endTime = alertTime(payload.endTime) || new Date(Math.max(Date.now(), Date.parse(startTime)) + 24 * 60 * 60 * 1000).toISOString();
+        // One `now` for all of it: two readings a millisecond apart let an
+        // alert that starts and ends past the horizon through (v2.185.14).
+        const now = Date.now();
+        const startTime = alertTime(payload.startTime, now) || new Date(now).toISOString();
+        const endTime = alertTime(payload.endTime, now)
+          || alertTime(new Date(Math.max(now, Date.parse(startTime)) + 24 * 60 * 60 * 1000).toISOString(), now);
         if (!shownTitle || !shownContent) { reject('alert without a title or text'); break; }
-        if (Date.parse(endTime) <= Math.max(Date.now(), Date.parse(startTime))) { reject('alert that is never shown'); break; }
+        if (Date.parse(endTime) <= Math.max(now, Date.parse(startTime))) { reject('alert that is never shown'); break; }
         if (!db.roomForAlertFrom(sourceNode.nodeName)) { reject('too many alerts from this server'); break; }
 
         // Create the federated alert locally
@@ -24267,10 +24316,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         if (alertText(change.title, 100)) updates.title = alertText(change.title, 100);
         if (alertText(change.content, 1000)) updates.content = alertText(change.content, 1000);
         if (['info', 'warning', 'critical'].includes(change.priority)) updates.priority = change.priority;
-        if (alertTime(change.startTime)) updates.startTime = alertTime(change.startTime);
-        if (alertTime(change.endTime)) updates.endTime = alertTime(change.endTime);
+        const now = Date.now();
+        if (alertTime(change.startTime, now)) updates.startTime = alertTime(change.startTime, now);
+        if (alertTime(change.endTime, now)) updates.endTime = alertTime(change.endTime, now);
         // One that had ended and is extended takes a place like a new one.
-        const over = (time) => Date.parse(time) < Date.now();
+        const over = (time) => Date.parse(time) < now;
         if (over(existing.endTime) && updates.endTime && !over(updates.endTime) && !db.roomForAlertFrom(sourceNode.nodeName)) {
           reject('too many alerts from this server');
           break;
@@ -24354,9 +24404,9 @@ const ALERT_HORIZON_MS = 30 * 24 * 60 * 60 * 1000;
 function alertText(value, max) {
   return typeof value === 'string' ? sanitizeInput(value.slice(0, max)) : '';
 }
-function alertTime(value) {
+function alertTime(value, now) {
   const at = typeof value === 'string' ? Date.parse(value) : NaN;
-  return Number.isFinite(at) ? new Date(Math.min(at, Date.now() + ALERT_HORIZON_MS)).toISOString() : null;
+  return Number.isFinite(at) ? new Date(Math.min(at, now + ALERT_HORIZON_MS)).toISOString() : null;
 }
 
 /**
@@ -29276,8 +29326,7 @@ async function acceptFederatedInvitation(req, res, invitation) {
   const user = db.findUserById(req.user.userId);
   let inviter = {};
   try { inviter = JSON.parse(invitation.inviter || '{}'); } catch { /* keep empty */ }
-  if ((inviter.handle && db.hasBlockedRemote(user.id, invitation.origin_node, inviter.handle))
-      || (inviter.id && db.isBlocked(user.id, inviter.id))) {
+  if (db.hasBlockedRemote(user.id, invitation.origin_node, inviter.handle, inviter.id)) {
     db.deleteFederatedWaveInvitation(invitation.id);
     broadcastToUser(user.id, { type: 'wave_invitations_changed' });
     return res.status(403).json({ error: 'This invitation can no longer be accepted' });

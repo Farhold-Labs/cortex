@@ -5,6 +5,28 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.14] - 2027-01-01
+
+What the review of v2.185.13 left over: people on other servers who have the id of someone here (F-04), two notes on alert times, and the fault in the tests that held that release up.
+
+### Security
+- **Someone on another server who has the id of someone here is no longer taken for them** (F-04). Ids are each server's own, and an allied server can give one of its people any id it likes. Nobody could change or delete anything that way, but the app compared ids alone.
+  - A message from another server is never offered as yours to edit, move or delete, isn't counted as yours, and isn't grouped with the messages of the person here.
+  - Their name opens their own profile. It opened the one of the person here, and BLOCK, MUTE and ADD CONTACT there acted on that person. Profiles, blocks, mutes and follows now name the server as well (`?node=`).
+  - Blocking or muting them no longer hides what the person here writes, or refuses that person's contact requests and group invitations. Blocking the person here no longer refuses an invitation from the other.
+  - Someone on another server whose id is already taken here can't be followed: a contact is kept by id alone, and would have been the person here. Your contact here isn't listed a second time as theirs.
+- **An alert from another server stays within the 30 days.** One that started and ended after them could slip through if the clock moved on between two readings. One without an end got a day added to them.
+
+### Fixed
+- A profile that couldn't be loaded left the one opened before it on screen, with its buttons acting on the new person.
+
+### Tested
+- `tests/security-2-185-14.test.cjs`, with the fixes taken out again: the server's part against a real one with an ally that signs what it sends, the app's with the real message and profile under jsdom.
+- **The federation lab's servers take their own ports.** The lab looked for a free port, let go of it and passed it on, so two servers could be given the same one. One then answered for the other, and a test failed with "could not sign in" (seen in CI for v2.185.13). `federation-key-handshake` and `communities-federation` did the same.
+
+### Upgrading
+- No migration. Blocks and mutes already made stay as they are.
+
 ## [2.185.13] - 2026-12-31
 
 Three medium findings of the independent audit of 2026-12-24 (028, 029 and 031), and what the review of v2.185.11 left over (F-01).

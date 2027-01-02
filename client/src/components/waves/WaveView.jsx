@@ -56,6 +56,7 @@ const CallModal = React.lazy(() => import('../calls/CallModal.jsx'));
 import LiveBroadcastBar from '../broadcast/LiveBroadcastBar.jsx';
 import { withGroupScope } from '../../utils/groupScope.jsx';
 import { askConfirm } from '../../utils/askConfirm.jsx';
+import { inPeopleList, isOwnPing, sameAuthor } from '../../utils/people.js';
 const GoLiveModal = lazyComponent(() => import('../broadcast/GoLiveModal.jsx'));
 
 const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWaveUpdate, isMobile, sendWSMessage, typingUsers, reloadTrigger, contacts, contactRequests, sentContactRequests, onRequestsChange, onContactsChange, blockedUsers, mutedUsers, onBlockUser, onUnblockUser, onMuteUser, onUnmuteUser, onBlockedMutedChange, onShowProfile, onFocusPing, onNavigateToWave, scrollToMessageId, onScrollToMessageComplete, federationEnabled, activeWatchParty, onJoinWatchParty, onEndWatchParty, onOpenWatchParty, onWatchPartiesChange, onOpenThread, moveSource, onStartMove, onCompleteMove, onNewWaveWithPeople, onToggleMute, activeCall }) => {
@@ -258,14 +259,15 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
   const fileInputRef = useRef(null);
   const fileAttachInputRef = useRef(null);
 
-  // Helper functions for participant contact status
-  const isContact = (userId) => contacts?.some(c => c.id === userId) || false;
+  // Helper functions for participant contact status (everyone listed as a
+  // participant is on this server; people elsewhere are `travellers`)
+  const isContact = (userId) => inPeopleList(contacts, 'id', userId);
   const hasSentRequestTo = (userId) => sentContactRequests?.some(r => r.to_user_id === userId) || false;
   const hasReceivedRequestFrom = (userId) => contactRequests?.some(r => r.from_user_id === userId) || false;
 
   // Helper functions for blocked/muted status
-  const isBlocked = (userId) => blockedUsers?.some(u => u.blockedUserId === userId) || false;
-  const isMuted = (userId) => mutedUsers?.some(u => u.mutedUserId === userId) || false;
+  const isBlocked = (userId) => inPeopleList(blockedUsers, 'blockedUserId', userId);
+  const isMuted = (userId) => inPeopleList(mutedUsers, 'mutedUserId', userId);
 
   // E2EE: Helper to decrypt pings
   const decryptMessages = useCallback(async (pings, waveId) => {
@@ -743,7 +745,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
 
     // Find first unread ping (not authored by current user)
     const firstUnreadPing = allPings.find(m =>
-      m.is_unread && m.author_id !== currentUser?.id
+      m.is_unread && !isOwnPing(m, currentUser?.id)
     );
 
     // Use requestAnimationFrame to ensure DOM is painted before scrolling
@@ -2036,12 +2038,12 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                   )}
 
                   {/* Mark All Read */}
-                  {allPings.some(m => m.is_unread && m.author_id !== currentUser.id) && (
+                  {allPings.some(m => m.is_unread && !isOwnPing(m, currentUser.id)) && (
                     <div
                       onClick={async () => {
                         setShowWaveMenu(false);
                         try {
-                          const unreadPings = allPings.filter(m => m.is_unread && m.author_id !== currentUser.id);
+                          const unreadPings = allPings.filter(m => m.is_unread && !isOwnPing(m, currentUser.id));
                           if (unreadPings.length === 0) return;
                           await Promise.all(unreadPings.map(m => fetchAPI(`/pings/${m.id}/read`, { method: 'POST' })));
                           await loadWave(true);
@@ -2514,7 +2516,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           ))}
           {participants.map(p => {
             const latestPing = allPings.length > 0 ? allPings[allPings.length - 1] : null;
-            const hasReadLatest = latestPing ? (latestPing.readBy || [latestPing.author_id]).includes(p.id) : true;
+            const hasReadLatest = latestPing ? (latestPing.readBy || (latestPing.isRemote ? [] : [latestPing.author_id])).includes(p.id) : true;
             const isCurrentUser = p.id === currentUser?.id;
             const isAlreadyContact = isContact(p.id);
             const hasSentRequest = hasSentRequestTo(p.id);
@@ -2861,7 +2863,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           while (p >= 0 && pings[p].deleted) p--;
           const prev = pings[p];
           const isFirstInGroup = !prev ||
-            prev.author_id !== msg.author_id ||
+            !sameAuthor(prev, msg) ||
             (new Date(msg.created_at) - new Date(prev.created_at)) > 5 * 60 * 1000;
           const parentPing = msg.parent_id ? parentMap.get(msg.parent_id) : null;
           const threadReplyCount = replyCountMap.get(msg.id) || 0;
@@ -3135,7 +3137,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
           onClose={() => setMessageToDelete(null)}
           waveTitle={`message from ${messageToDelete.sender_name}`}
           warning={null}
-          {...(messageToDelete.author_id !== currentUser?.id ? {
+          {...(!isOwnPing(messageToDelete, currentUser?.id) ? {
             title: `Remove ${T.ping}`, confirmLabel: 'Remove',
             message: `Remove ${plainText(messageToDelete.sender_name || '')}'s ${T.ping}? It goes for everyone.`,
           } : {

@@ -22,7 +22,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const net = require('node:net');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
@@ -38,11 +37,6 @@ const rsa = () => crypto.generateKeyPairSync('rsa', {
 });
 const keyId = (pem) => crypto.createHash('sha256')
   .update(crypto.createPublicKey(pem).export({ type: 'spki', format: 'der' })).digest('hex').slice(0, 32);
-
-const freePort = () => new Promise((resolve) => {
-  const s = net.createServer();
-  s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
-});
 
 function signedHeaders({ method, url, body, privateKey, nodeName }) {
   const u = new URL(url);
@@ -63,8 +57,8 @@ function signedHeaders({ method, url, body, privateKey, nodeName }) {
 }
 
 /** A proxy in front of C: 'pass', 'drop' (A's announcement never arrives) or 'swallow' (C's answer is lost). */
-async function lossyProxy(targetPort) {
-  const proxy = { mode: 'pass', seen: [] };
+async function lossyProxy() {
+  const proxy = { mode: 'pass', seen: [], targetPort: null };
   proxy.srv = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
@@ -72,7 +66,7 @@ async function lossyProxy(targetPort) {
       const rotation = req.url.startsWith('/api/federation/key-rotation');
       if (rotation) proxy.seen.push(req.url);
       if (rotation && proxy.mode === 'drop') { res.statusCode = 503; return res.end('{"error":"unreachable"}'); }
-      const fwd = http.request({ host: '127.0.0.1', port: targetPort, path: req.url, method: req.method, headers: req.headers }, (up) => {
+      const fwd = http.request({ host: '127.0.0.1', port: proxy.targetPort, path: req.url, method: req.method, headers: req.headers }, (up) => {
         const out = [];
         up.on('data', c => out.push(c));
         up.on('end', () => {
@@ -90,7 +84,7 @@ async function lossyProxy(targetPort) {
   return proxy;
 }
 
-async function startServer({ temp, name, port, keys, allies, signNextAlways = false }) {
+async function startServer({ temp, name, keys, allies, signNextAlways = false }) {
   const serverDir = path.join(temp, name);
   fs.mkdirSync(serverDir);
   for (const f of fs.readdirSync(path.join(root, 'server'))) {
@@ -111,7 +105,8 @@ async function startServer({ temp, name, port, keys, allies, signNextAlways = fa
     assert.ok(src.includes(check), 'counterfactual: could not find the confirmation check in signingKeyFor');
     src = src.replace(check, 'if (true) {');
   }
-  fs.writeFileSync(file, src);
+  // It takes a free port itself and says which, so no two are given the same.
+  fs.writeFileSync(file, src + "\nserver.on('listening', () => console.log('HANDSHAKE_PORT=' + server.address().port));\n");
 
   const dbPath = path.join(serverDir, 'data/farhold.db');
   const { DatabaseSQLite } = await import('../server/database-sqlite.js');
@@ -130,7 +125,7 @@ async function startServer({ temp, name, port, keys, allies, signNextAlways = fa
   const child = spawn(process.execPath, ['server.js'], {
     cwd: serverDir,
     env: {
-      PATH: process.env.PATH, NODE_ENV: 'test', HOST: '127.0.0.1', PORT: String(port),
+      PATH: process.env.PATH, NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0',
       USE_SQLITE: 'true', JWT_SECRET: `isolated-key-handshake-${name}`,
       FEDERATION_ENABLED: 'true', FEDERATION_NODE_NAME: `${name}.example`, SEED_DEMO_DATA: 'false',
       FEDERATION_KEY_RETRY_MS: '1000',
@@ -140,11 +135,13 @@ async function startServer({ temp, name, port, keys, allies, signNextAlways = fa
   });
   child.stdout.on('data', b => { output += b; });
   child.stderr.on('data', b => { output += b; });
-  const base = `http://127.0.0.1:${port}`;
+  let base = null;
   const deadline = Date.now() + 25000;
   for (;;) {
     if (child.exitCode !== null || Date.now() > deadline) throw new Error(`${name} failed to start: ${output.slice(-3000)}`);
-    try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* not yet */ }
+    const port = output.match(/HANDSHAKE_PORT=(\d+)/)?.[1];
+    if (port) base = `http://127.0.0.1:${port}`;
+    try { if (base && (await fetch(base + '/api/health')).ok) break; } catch { /* not yet */ }
     await new Promise(r => setTimeout(r, 100));
   }
 
@@ -189,17 +186,18 @@ async function run({ signNextAlways = false } = {}) {
   const servers = [];
   let proxy, proxyB;
   try {
-    const [pa, pb, pc] = [await freePort(), await freePort(), await freePort()];
     const keys = { a: rsa(), b: rsa(), c: rsa() };
-    proxy = await lossyProxy(pc);
-    proxyB = await lossyProxy(pb);
-    const A = await startServer({ temp, name: 'a', port: pa, keys: keys.a, signNextAlways, allies: [
+    proxy = await lossyProxy();
+    proxyB = await lossyProxy();
+    const A = await startServer({ temp, name: 'a', keys: keys.a, signNextAlways, allies: [
       { name: 'b', baseUrl: `http://127.0.0.1:${proxyB.port}`, publicKey: keys.b.publicKey },
       { name: 'c', baseUrl: `http://127.0.0.1:${proxy.port}`, publicKey: keys.c.publicKey },
     ] });
-    const B = await startServer({ temp, name: 'b', port: pb, keys: keys.b, allies: [{ name: 'a', baseUrl: A.base, publicKey: keys.a.publicKey }] });
-    const C = await startServer({ temp, name: 'c', port: pc, keys: keys.c, allies: [{ name: 'a', baseUrl: A.base, publicKey: keys.a.publicKey }] });
+    const B = await startServer({ temp, name: 'b', keys: keys.b, allies: [{ name: 'a', baseUrl: A.base, publicKey: keys.a.publicKey }] });
+    const C = await startServer({ temp, name: 'c', keys: keys.c, allies: [{ name: 'a', baseUrl: A.base, publicKey: keys.a.publicKey }] });
     servers.push(A, B, C);
+    proxyB.targetPort = new URL(B.base).port;
+    proxy.targetPort = new URL(C.base).port;
 
     // A asks an ally about someone, signed by A. 404 = the ally accepted the
     // signature (no such person); 502 = it refused it (A reports the 401).

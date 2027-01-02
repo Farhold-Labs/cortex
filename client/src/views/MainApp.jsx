@@ -47,6 +47,7 @@ import { initializeCustomTheme, applyCustomTheme, removeCustomTheme, getCurrentC
 import { T } from '../config/terminology.js';
 import HolidayEffectsOverlay from '../components/effects/HolidayEffectsOverlay.jsx';
 import { lazyComponent, ViewLoading } from '../utils/lazyComponent.jsx';
+import { nodeQuery } from '../utils/people.js';
 
 // Screens and modals other than the wave list load when first shown (v2.107.0).
 const PeopleView = lazyComponent(() => import('./PeopleView.jsx'), { fallback: ViewLoading });
@@ -140,7 +141,8 @@ function MainApp({ sharePingId }) {
   const loadBlockedMutedUsersRef = useRef(null);
   const [blockedUsers, setBlockedUsers] = useState([]); // Users blocked by current user
   const [mutedUsers, setMutedUsers] = useState([]); // Users muted by current user
-  const [profileUserId, setProfileUserId] = useState(null); // User ID for profile modal
+  const [profileOf, setProfileOf] = useState(null); // whose profile is open: { id, nodeName }
+  const showProfile = useCallback((id, nodeName = null) => setProfileOf(id ? { id, nodeName: nodeName || null } : null), []);
   const [federationEnabled, setFederationEnabled] = useState(false); // Whether federation is enabled on server
   const [federationRequestsRefresh, setFederationRequestsRefresh] = useState(0); // Increment to refresh federation requests
   const [notificationRefreshTrigger, setNotificationRefreshTrigger] = useState(0); // Increment to refresh notifications
@@ -1644,9 +1646,9 @@ function MainApp({ sharePingId }) {
   }, [fetchAPI]);
   loadBlockedMutedUsersRef.current = loadBlockedMutedUsers;
 
-  const handleBlockUser = useCallback(async (userId) => {
+  const handleBlockUser = useCallback(async (userId, nodeName = null) => {
     try {
-      await fetchAPI(`/users/${userId}/block`, { method: 'POST' });
+      await fetchAPI(`/users/${userId}/block${nodeQuery(nodeName)}`, { method: 'POST' });
       loadBlockedMutedUsers();
       return true;
     } catch (e) {
@@ -1655,9 +1657,9 @@ function MainApp({ sharePingId }) {
     }
   }, [fetchAPI, loadBlockedMutedUsers]);
 
-  const handleUnblockUser = useCallback(async (userId) => {
+  const handleUnblockUser = useCallback(async (userId, nodeName = null) => {
     try {
-      await fetchAPI(`/users/${userId}/block`, { method: 'DELETE' });
+      await fetchAPI(`/users/${userId}/block${nodeQuery(nodeName)}`, { method: 'DELETE' });
       loadBlockedMutedUsers();
       return true;
     } catch (e) {
@@ -1666,9 +1668,9 @@ function MainApp({ sharePingId }) {
     }
   }, [fetchAPI, loadBlockedMutedUsers]);
 
-  const handleMuteUser = useCallback(async (userId) => {
+  const handleMuteUser = useCallback(async (userId, nodeName = null) => {
     try {
-      await fetchAPI(`/users/${userId}/mute`, { method: 'POST' });
+      await fetchAPI(`/users/${userId}/mute${nodeQuery(nodeName)}`, { method: 'POST' });
       loadBlockedMutedUsers();
       return true;
     } catch (e) {
@@ -1677,9 +1679,9 @@ function MainApp({ sharePingId }) {
     }
   }, [fetchAPI, loadBlockedMutedUsers]);
 
-  const handleUnmuteUser = useCallback(async (userId) => {
+  const handleUnmuteUser = useCallback(async (userId, nodeName = null) => {
     try {
-      await fetchAPI(`/users/${userId}/mute`, { method: 'DELETE' });
+      await fetchAPI(`/users/${userId}/mute${nodeQuery(nodeName)}`, { method: 'DELETE' });
       loadBlockedMutedUsers();
       return true;
     } catch (e) {
@@ -2725,7 +2727,7 @@ function MainApp({ sharePingId }) {
                     sendWSMessage={sendWSMessage}
                     typingUsers={typingUsers[selectedWave?.id] || {}}
                     reloadTrigger={waveReloadTrigger}
-                    onShowProfile={setProfileUserId}
+                    onShowProfile={showProfile}
                     blockedUsers={blockedUsers}
                     mutedUsers={mutedUsers}
                     contacts={contacts}
@@ -2768,7 +2770,7 @@ function MainApp({ sharePingId }) {
                       onMuteUser={handleMuteUser}
                       onUnmuteUser={handleUnmuteUser}
                       onBlockedMutedChange={loadBlockedMutedUsers}
-                      onShowProfile={setProfileUserId}
+                      onShowProfile={showProfile}
                       onFocusPing={handleFocusPing}
                       onNavigateToWave={handleNavigateToWave}
                       scrollToMessageId={scrollToMessageId}
@@ -2801,7 +2803,7 @@ function MainApp({ sharePingId }) {
                       sendWSMessage={sendWSMessage}
                       typingUsers={typingUsers[selectedWave?.id] || {}}
                       reloadTrigger={waveReloadTrigger}
-                      onShowProfile={setProfileUserId}
+                      onShowProfile={showProfile}
                       blockedUsers={blockedUsers}
                       mutedUsers={mutedUsers}
                       contacts={contacts}
@@ -2833,7 +2835,7 @@ function MainApp({ sharePingId }) {
               openWaveTab(wave);
               setActiveView('waves');
             }}
-            onShowProfile={setProfileUserId}
+            onShowProfile={showProfile}
             isMobile={isMobile}
             currentUser={user}
           />
@@ -2857,7 +2859,7 @@ function MainApp({ sharePingId }) {
             contactRequests={contactRequests}
             sentContactRequests={sentContactRequests}
             onRequestsChange={loadContactRequests}
-            onShowProfile={setProfileUserId}
+            onShowProfile={showProfile}
             onGroupsChange={loadGroups}
             groupInvitations={groupInvitations}
             onInvitationsChange={loadGroupInvitations}
@@ -2976,9 +2978,10 @@ function MainApp({ sharePingId }) {
       />
 
       <UserProfileModal
-        isOpen={!!profileUserId}
-        onClose={() => setProfileUserId(null)}
-        userId={profileUserId}
+        isOpen={!!profileOf}
+        onClose={() => setProfileOf(null)}
+        userId={profileOf?.id}
+        nodeName={profileOf?.nodeName || null}
         currentUser={user}
         fetchAPI={fetchAPI}
         showToast={showToastMsg}
@@ -2995,28 +2998,28 @@ function MainApp({ sharePingId }) {
             showToastMsg(e.message || formatError('Failed to send contact request'), 'error');
           }
         }}
-        onBlock={async (userId, name) => {
-          if (await handleBlockUser(userId)) {
+        onBlock={async (userId, name, nodeName) => {
+          if (await handleBlockUser(userId, nodeName)) {
             showToastMsg(`Blocked ${name}`, 'success');
           }
         }}
-        onMute={async (userId, name) => {
-          if (await handleMuteUser(userId)) {
+        onMute={async (userId, name, nodeName) => {
+          if (await handleMuteUser(userId, nodeName)) {
             showToastMsg(`Muted ${name}`, 'success');
           }
         }}
-        onFollow={async (userId, name) => {
+        onFollow={async (userId, name, nodeName) => {
           try {
-            await fetchAPI('/contacts/follow', { method: 'POST', body: { userId } });
+            await fetchAPI('/contacts/follow', { method: 'POST', body: { userId, nodeName } });
             showToastMsg(`Now following ${name}`, 'success');
             loadContacts();
           } catch (e) {
             showToastMsg(e.message || formatError('Failed to follow user'), 'error');
           }
         }}
-        onUnfollow={async (userId, name) => {
+        onUnfollow={async (userId, name, nodeName) => {
           try {
-            await fetchAPI(`/contacts/follow/${userId}`, { method: 'DELETE' });
+            await fetchAPI(`/contacts/follow/${userId}${nodeQuery(nodeName)}`, { method: 'DELETE' });
             showToastMsg(`Unfollowed ${name}`, 'success');
             loadContacts();
           } catch (e) {

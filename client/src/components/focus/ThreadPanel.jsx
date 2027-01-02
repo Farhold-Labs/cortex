@@ -11,6 +11,7 @@ import MessageComposer from '../compose/MessageComposer.jsx';
 import { T } from '../../config/terminology.js';
 import { lazyComponent } from '../../utils/lazyComponent.jsx';
 import { sealPing, pingSeal } from '../../utils/sealPing.js';
+import { authorNodeOf, inPeopleList, sameAuthor } from '../../utils/people.js';
 
 // Loaded when the GIF picker first opens (v2.107.0).
 const GifSearchModal = lazyComponent(() => import('../search/GifSearchModal.jsx'));
@@ -187,12 +188,12 @@ const ThreadPanel = ({
   const config = waveAudience(wave);
 
   // Filter out blocked/muted users
-  const isBlocked = (userId) => blockedUsers?.some(u => u.blockedUserId === userId) || false;
-  const isMuted = (userId) => mutedUsers?.some(u => u.mutedUserId === userId) || false;
+  const isBlocked = (msg) => inPeopleList(blockedUsers, 'blockedUserId', msg.author_id, authorNodeOf(msg));
+  const isMuted = (msg) => inPeopleList(mutedUsers, 'mutedUserId', msg.author_id, authorNodeOf(msg));
 
   const filterPings = (msgs) => {
     return msgs.filter(msg => {
-      if (isBlocked(msg.author_id) || isMuted(msg.author_id)) return false;
+      if (isBlocked(msg) || isMuted(msg)) return false;
       if (msg.children) {
         msg.children = filterPings(msg.children);
       }
@@ -533,7 +534,7 @@ const ThreadPanel = ({
           threadReplies.map((msg, i) => {
             const prev = threadReplies[i - 1];
             const isFirstInGroup = !prev ||
-              prev.author_id !== msg.author_id ||
+              !sameAuthor(prev, msg) ||
               (new Date(msg.created_at) - new Date(prev.created_at)) > 5 * 60 * 1000;
             return (<Message
               key={msg.id}

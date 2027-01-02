@@ -12,6 +12,7 @@ import MessageComposer from '../compose/MessageComposer.jsx';
 import { T } from '../../config/terminology.js';
 import { lazyComponent } from '../../utils/lazyComponent.jsx';
 import { sealPing, pingSeal } from '../../utils/sealPing.js';
+import { authorNodeOf, inPeopleList } from '../../utils/people.js';
 
 // Loaded when the GIF picker first opens (v2.107.0).
 const GifSearchModal = lazyComponent(() => import('../search/GifSearchModal.jsx'));
@@ -163,12 +164,12 @@ const FocusView = ({
   const participants = wave?.participants || [];
 
   // Filter out pings from blocked/muted users
-  const isBlocked = (userId) => blockedUsers?.some(u => u.blockedUserId === userId) || false;
-  const isMuted = (userId) => mutedUsers?.some(u => u.mutedUserId === userId) || false;
+  const isBlocked = (msg) => inPeopleList(blockedUsers, 'blockedUserId', msg.author_id, authorNodeOf(msg));
+  const isMuted = (msg) => inPeopleList(mutedUsers, 'mutedUserId', msg.author_id, authorNodeOf(msg));
 
   const filterPings = (msgs) => {
     return msgs.filter(msg => {
-      if (isBlocked(msg.author_id) || isMuted(msg.author_id)) return false;
+      if (isBlocked(msg) || isMuted(msg)) return false;
       if (msg.children) {
         msg.children = filterPings(msg.children);
       }

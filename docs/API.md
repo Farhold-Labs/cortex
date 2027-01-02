@@ -746,6 +746,8 @@ Get public profile information for any user.
 
 **Note:** This endpoint only returns public fields. Email, preferences, and other private data are not exposed.
 
+**Someone on another server (v2.185.14):** add `?node=<server name>`. Ids are each server's own, so an id alone means the person here who has it, and only if nobody does, the one on another server known here longest. With `node` it is that server's person or 404, never someone here. The answer has `isRemote: true` and `nodeName`. 400 if `node` isn't a name.
+
 ---
 
 ### Profile Endpoints
@@ -1985,7 +1987,8 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
 - **Finishing a wave's encryption (v2.143.1).** `GET /api/waves/:id` adds `encryptionState` (0 plain, 1 encrypted, 2 older pings still being encrypted); `encrypted` stays a boolean. `GET /api/waves/:id/encryption-status` adds `remaining`, and its `remaining` and that of `/unencrypted-pings` and `/encrypt-pings` count exactly the pings `/unencrypted-pings` hands out (expired ones are not), so the last batch sets state 1.
 - **Encrypted waves and people on other servers (v2.142.0)** are refused together, 409 `ENCRYPTED_NO_TRAVELLERS`: `POST /api/waves` with `encrypted` (or `FORCE_WAVE_ENCRYPTION`) and `@handle@server` participants, `POST /api/waves/:id/invite-federated` on an encrypted wave, and `POST /api/waves/:id/encrypt` on a Verse-Wide wave, a copy, or one with open invitations elsewhere. An invitation accepted after its wave was encrypted is answered 404 `INVITATION_GONE`.
 - **`POST /api/waves`** keeps `privacy: 'group'` (or makes an automatic group from two or more others here) with `@handle@server` participants; with `privacy: 'public'` or a `channelId` they are refused (409 `CROSS_SERVER`). **`POST /api/waves/:id/invite-federated`** keeps a group wave a group wave; on a public wave 409 `PUBLIC_WAVE`. **`POST /api/waves/:id/group`** also takes a Verse-Wide conversation sent from here.
-- **`POST /api/users/:id/mute`** works for someone on another server; `GET /api/users/muted` lists them with `nodeName`.
+- **`POST /api/users/:id/mute`** works for someone on another server; `GET /api/users/muted` lists them with `nodeName`. Since v2.185.14 `?node=<server name>` says whose id it is, on `POST` and `DELETE` of both `/mute` and `/block`; without it an id that someone here has means them.
+- **Following (v2.185.14).** `POST /api/contacts/follow` `{ userId, nodeName? }` and `DELETE /api/contacts/follow/:userId?node=`. A contact is kept by id alone: if someone here has that id, or someone on a third server known here longer, following is refused with 400 (`ID_TAKEN` when `nodeName` names a person we know).
 
 ### Invitations across servers (v2.137.0)
 
