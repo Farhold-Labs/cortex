@@ -1650,6 +1650,7 @@ function MainApp({ sharePingId }) {
     try {
       await fetchAPI(`/users/${encodeURIComponent(userId)}/block${nodeQuery(nodeName)}`, { method: 'POST' });
       loadBlockedMutedUsers();
+      setWaveReloadTrigger(prev => prev + 1);
       return true;
     } catch (e) {
       console.error('Failed to block user:', e);
@@ -1661,6 +1662,7 @@ function MainApp({ sharePingId }) {
     try {
       await fetchAPI(`/users/${encodeURIComponent(userId)}/block${nodeQuery(nodeName)}`, { method: 'DELETE' });
       loadBlockedMutedUsers();
+      setWaveReloadTrigger(prev => prev + 1);
       return true;
     } catch (e) {
       console.error('Failed to unblock user:', e);
@@ -1672,6 +1674,7 @@ function MainApp({ sharePingId }) {
     try {
       await fetchAPI(`/users/${encodeURIComponent(userId)}/mute${nodeQuery(nodeName)}`, { method: 'POST' });
       loadBlockedMutedUsers();
+      setWaveReloadTrigger(prev => prev + 1);
       return true;
     } catch (e) {
       console.error('Failed to mute user:', e);
@@ -1683,6 +1686,7 @@ function MainApp({ sharePingId }) {
     try {
       await fetchAPI(`/users/${encodeURIComponent(userId)}/mute${nodeQuery(nodeName)}`, { method: 'DELETE' });
       loadBlockedMutedUsers();
+      setWaveReloadTrigger(prev => prev + 1);
       return true;
     } catch (e) {
       console.error('Failed to unmute user:', e);
@@ -2891,7 +2895,7 @@ function MainApp({ sharePingId }) {
         )}
 
         {activeView === 'settings' && (
-          <ProfileSettings user={user} fetchAPI={fetchAPI} showToast={showToastMsg} onUserUpdate={updateUser} onLogout={logout} federationRequestsRefresh={federationRequestsRefresh} onNotifPrefsChange={updateNotifPrefs} />
+          <ProfileSettings user={user} fetchAPI={fetchAPI} showToast={showToastMsg} onUserUpdate={updateUser} onLogout={logout} federationRequestsRefresh={federationRequestsRefresh} onNotifPrefsChange={updateNotifPrefs} onBlockedMutedChange={loadBlockedMutedUsers} />
         )}
       </main>
 

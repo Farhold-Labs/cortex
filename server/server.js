@@ -24436,7 +24436,7 @@ function federatedIdDefect(payload) {
   const ping = payload?.ping || payload?.droplet;
   const bad = (id, ok) => id !== undefined && id !== null && id !== '' && !ok(id);
   if ([ping?.id, ping?.parentId].some(id => bad(id, isFederatedPingId))) return 'bad ping id';
-  if ([payload?.author?.id, ping?.author?.id, ping?.authorId, payload?.invitedBy?.id, payload?.user?.id].some(id => bad(id, isFederatedUserId))) return 'bad user id';
+  if ([payload?.author?.id, ping?.author?.id, ping?.authorId, payload?.invitedBy?.id, payload?.user?.id, payload?.sender?.userId, payload?.userId].some(id => bad(id, isFederatedUserId))) return 'bad user id';
   return null;
 }
 
@@ -24665,6 +24665,12 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
     return res.json({ ok: true, accepted: false });
   }
 
+  // v2.185.15 [SECURITY]: remote user ids here follow the same rule as the inbox.
+  const who = req.body.user || {};
+  if (who.id !== undefined && who.id !== null && who.id !== '' && !isFederatedUserId(who.id)) {
+    return res.status(400).json({ error: 'Invalid user id' });
+  }
+
   // v2.142.0: an encrypted wave was refused to every server. Since v2.153.0
   // only to one that can't take part (protocol 3); answered as withdrawn,
   // which every server since v2.137.0 understands.
@@ -24695,11 +24701,11 @@ app.post('/api/federation/wave-invitations/answer', federationInboxLimiter, auth
     // v2.138.0: listed as one of the wave's people elsewhere. Batch 3B: an
     // invitation asked and accepted is the one thing that brings back
     // someone who was removed or left.
-    const who = req.body.user || {};
-    db.clearWaveRemoteMemberRemoval(wave.id, sourceNode.nodeName, handle, typeof who.id === 'string' ? who.id.slice(0, 100) : null);
+    const whoId = isFederatedUserId(who.id) ? who.id : null;
+    db.clearWaveRemoteMemberRemoval(wave.id, sourceNode.nodeName, handle, whoId);
     db.addWaveRemoteMember(wave.id, {
       nodeName: sourceNode.nodeName, handle,
-      remoteUserId: typeof who.id === 'string' ? who.id.slice(0, 100) : null,
+      remoteUserId: whoId,
       displayName: typeof who.displayName === 'string' ? sanitizeInput(who.displayName).slice(0, 100) : null,
       avatar: typeof who.avatar === 'string' ? who.avatar.slice(0, 8) : null,
     });
