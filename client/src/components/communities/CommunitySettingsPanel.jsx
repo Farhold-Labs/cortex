@@ -285,10 +285,10 @@ const CommunitySettingsPanel = ({ community, capabilities, myRoles = [], fetchAP
     try {
       const target = roleByName(level);
       if (STAFF.includes(level) && target && !m.roles.some(r => r.id === target.id)) {
-        await fetchAPI(`/communities/${community.id}/members/${m.userId}/roles/${target.id}`, { method: 'PUT' });
+        await fetchAPI(`/communities/${community.id}/members/${encodeURIComponent(m.userId)}/roles/${target.id}`, { method: 'PUT' });
       }
       for (const r of m.roles.filter(r => STAFF.includes(r.name) && r.name !== level)) {
-        await fetchAPI(`/communities/${community.id}/members/${m.userId}/roles/${r.id}`, { method: 'DELETE' });
+        await fetchAPI(`/communities/${community.id}/members/${encodeURIComponent(m.userId)}/roles/${r.id}`, { method: 'DELETE' });
       }
       showToast(`${m.displayName || m.handle} is now ${level === 'admin' ? 'an admin' : level === 'moderator' ? 'a moderator' : 'a member'}`, 'success');
       setActionsFor(null);
@@ -308,7 +308,7 @@ const CommunitySettingsPanel = ({ community, capabilities, myRoles = [], fetchAP
 
   const toggleRole = async (m, role, give) => {
     try {
-      await fetchAPI(`/communities/${community.id}/members/${m.userId}/roles/${role.id}`, { method: give ? 'PUT' : 'DELETE' });
+      await fetchAPI(`/communities/${community.id}/members/${encodeURIComponent(m.userId)}/roles/${role.id}`, { method: give ? 'PUT' : 'DELETE' });
       showToast(give ? `${m.displayName || m.handle} now has ${roleTitle(role)}` : `${m.displayName || m.handle} no longer has ${roleTitle(role)}`, 'success');
       refreshPeople();
       loadRoles();
@@ -320,7 +320,7 @@ const CommunitySettingsPanel = ({ community, capabilities, myRoles = [], fetchAP
 
   const removeMember = async (m) => {
     try {
-      await fetchAPI(`/communities/${community.id}/members/${m.userId}`, { method: 'DELETE' });
+      await fetchAPI(`/communities/${community.id}/members/${encodeURIComponent(m.userId)}`, { method: 'DELETE' });
       showToast(`${m.displayName || m.handle} removed`, 'success');
       setConfirming(null); setActionsFor(null);
       refreshPeople();

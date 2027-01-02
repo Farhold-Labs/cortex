@@ -186,7 +186,7 @@ const VideoFeedItem = ({
 
     setSubmittingReply(true);
     try {
-      const result = await fetchAPI(`/profile/videos/${video.id}/reply`, {
+      const result = await fetchAPI(`/profile/videos/${encodeURIComponent(video.id)}/reply`, {
         method: 'POST',
         body: { content: replyText.trim() },
       });

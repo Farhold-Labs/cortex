@@ -133,7 +133,7 @@ const WaveContextBar = ({
 
   const unpin = async (pin) => {
     try {
-      await fetchAPI(`/pings/${pin.id}/pin`, { method: 'DELETE' });
+      await fetchAPI(`/pings/${encodeURIComponent(pin.id)}/pin`, { method: 'DELETE' });
       // Drop it locally now; the websocket event confirms for everyone else.
       setPins(prev => prev.filter(p => p.id !== pin.id));
       onUnpin?.(pin.id);

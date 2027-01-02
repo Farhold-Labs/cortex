@@ -115,7 +115,7 @@ const GroupsView = ({ groups, fetchAPI, showToast, onGroupsChange, groupInvitati
   const handleLeaveGroup = async () => {
     if (!(await askConfirm(CONFIRM_DIALOG.leaveCrewAsk(groupDetails?.name)))) return;
     try {
-      await fetchAPI(`/groups/${selectedGroup}/members/${groupDetails.currentUserId}`, { method: 'DELETE' });
+      await fetchAPI(`/groups/${selectedGroup}/members/${encodeURIComponent(groupDetails.currentUserId)}`, { method: 'DELETE' });
       showToast(SUCCESS.left, 'success');
       setSelectedGroup(null);
       setGroupDetails(null);
@@ -129,7 +129,7 @@ const GroupsView = ({ groups, fetchAPI, showToast, onGroupsChange, groupInvitati
     if (!(await askConfirm(CONFIRM_DIALOG.removeCrewMember(member.name || 'this person')))) return;
     const userId = member.id;
     try {
-      await fetchAPI(`/groups/${selectedGroup}/members/${userId}`, { method: 'DELETE' });
+      await fetchAPI(`/groups/${selectedGroup}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' });
       showToast('Member removed', 'success');
       const updated = await fetchAPI(`/groups/${selectedGroup}`);
       setGroupDetails(updated);
@@ -147,7 +147,7 @@ const GroupsView = ({ groups, fetchAPI, showToast, onGroupsChange, groupInvitati
 
   const handleToggleAdmin = async (userId, currentRole) => {
     try {
-      await fetchAPI(`/groups/${selectedGroup}/members/${userId}`, {
+      await fetchAPI(`/groups/${selectedGroup}/members/${encodeURIComponent(userId)}`, {
         method: 'PUT', body: { role: NEXT_CREW_ROLE[currentRole] || 'moderator' },
       });
       const updated = await fetchAPI(`/groups/${selectedGroup}`);

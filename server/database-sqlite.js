@@ -6579,12 +6579,13 @@ export class DatabaseSQLite {
       WHERE c.user_id = ?
     `).all(userId);
 
-    // Get remote user contacts (federated follows)
+    // Get remote user contacts (federated follows). An id that someone here has
+    // means them, never another server's person who uses it too (v2.185.14).
     const remoteRows = this.db.prepare(`
       SELECT ru.id, ru.handle, ru.display_name, ru.avatar, ru.avatar_url, 'online' as status, ru.node_name
       FROM contacts c
       JOIN remote_users ru ON ru.rowid = (SELECT r.rowid FROM remote_users r WHERE r.id = c.contact_id ORDER BY r.cached_at, r.rowid LIMIT 1)
-      WHERE c.user_id = ?
+      WHERE c.user_id = ? AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.contact_id)
     `).all(userId);
 
     const allRows = [...localRows, ...remoteRows];
@@ -7203,11 +7204,15 @@ export class DatabaseSQLite {
   }
 
   // === Moderation Methods ===
-  blockUser(userId, blockedUserId) {
+  // `nodeName`, here and below: the server they are on, where it isn't this one.
+  // Ids are each server's own, so an id alone means the person here who has it
+  // (v2.185.14 [SECURITY]: blocking an ally's person who used the id of someone
+  // here blocked the one here).
+  blockUser(userId, blockedUserId, nodeName = null) {
     const user = this.findUserById(userId);
     if (!user) return false;
 
-    if (this.findUserById(blockedUserId)) {
+    if (!nodeName && this.findUserById(blockedUserId)) {
       try {
         this.db.prepare('INSERT INTO blocks (id, user_id, blocked_user_id, blocked_at) VALUES (?, ?, ?, ?)').run(uuidv4(), userId, blockedUserId, new Date().toISOString());
         return true;
@@ -7217,7 +7222,7 @@ export class DatabaseSQLite {
     }
     // v2.137.0: someone on another server. `blocks` points at users(id), so
     // this used to fail its foreign key and save nothing.
-    const remote = this.getRemoteUser(blockedUserId);
+    const remote = this.getRemoteUser(blockedUserId, nodeName);
     if (!remote) return false;
     return this.blockRemoteUser(userId, { id: remote.id, nodeName: remote.nodeName, handle: remote.handle });
   }
@@ -7237,25 +7242,30 @@ export class DatabaseSQLite {
     return result.changes > 0;
   }
 
-  /** Has this person blocked handle@nodeName? (v2.137.0) */
-  hasBlockedRemote(userId, nodeName, handle) {
-    if (!nodeName || !handle) return false;
-    return !!this.db.prepare('SELECT 1 FROM remote_blocks WHERE user_id = ? AND node_name = ? AND handle = ?')
-      .get(userId, nodeName, String(handle).toLowerCase());
+  /** Has this person blocked handle@nodeName, or whoever has this id there? (v2.137.0) */
+  hasBlockedRemote(userId, nodeName, handle, id = null) {
+    if (!nodeName || (!handle && !id)) return false;
+    return !!this.db.prepare('SELECT 1 FROM remote_blocks WHERE user_id = ? AND node_name = ? AND (handle = ? OR remote_user_id = ?)')
+      .get(userId, nodeName, handle ? String(handle).toLowerCase() : null, id ? String(id) : null);
   }
 
-  /** Everyone this person has blocked, here and on other servers, by id. */
+  /**
+   * Everyone this person has blocked, here and on other servers, by id. Read
+   * for what people here wrote, so an id that someone here has is in it only if
+   * they are the one blocked (v2.185.14).
+   */
   blockedIdsFor(userId) {
     return this.db.prepare(`
       SELECT blocked_user_id AS id FROM blocks WHERE user_id = ?
       UNION SELECT remote_user_id AS id FROM remote_blocks WHERE user_id = ? AND remote_user_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = remote_blocks.remote_user_id)
     `).all(userId, userId).map(r => r.id);
   }
 
-  unblockUser(userId, blockedUserId) {
-    const local = this.db.prepare('DELETE FROM blocks WHERE user_id = ? AND blocked_user_id = ?').run(userId, blockedUserId).changes;
-    const remote = this.db.prepare('DELETE FROM remote_blocks WHERE user_id = ? AND (remote_user_id = ? OR id = ?)').run(userId, blockedUserId, blockedUserId).changes;
-    return local + remote > 0;
+  unblockUser(userId, blockedUserId, nodeName = null) {
+    if (!nodeName && this.db.prepare('DELETE FROM blocks WHERE user_id = ? AND blocked_user_id = ?').run(userId, blockedUserId).changes) return true;
+    return this.db.prepare('DELETE FROM remote_blocks WHERE user_id = ? AND (remote_user_id = ? OR id = ?) AND node_name = COALESCE(?, node_name)')
+      .run(userId, blockedUserId, blockedUserId, nodeName).changes > 0;
   }
 
   getBlockedUsers(userId) {
@@ -7288,15 +7298,13 @@ export class DatabaseSQLite {
     }));
   }
 
+  /** Has either of two people here blocked the other? For someone elsewhere: hasBlockedRemote(). */
   isBlocked(userId, otherUserId) {
     const row = this.db.prepare(`
       SELECT 1 FROM blocks WHERE
         (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
-      UNION ALL
-      SELECT 1 FROM remote_blocks WHERE
-        (user_id = ? AND remote_user_id = ?) OR (user_id = ? AND remote_user_id = ?)
       LIMIT 1
-    `).get(userId, otherUserId, otherUserId, userId, userId, otherUserId, otherUserId, userId);
+    `).get(userId, otherUserId, otherUserId, userId);
     return !!row;
   }
 
@@ -7396,11 +7404,11 @@ export class DatabaseSQLite {
     return this.db.prepare('DELETE FROM client_versions WHERE last_seen < ?').run(beforeIso).changes;
   }
 
-  muteUser(userId, mutedUserId) {
+  muteUser(userId, mutedUserId, nodeName = null) {
     const user = this.findUserById(userId);
     if (!user) return false;
 
-    if (this.findUserById(mutedUserId)) {
+    if (!nodeName && this.findUserById(mutedUserId)) {
       try {
         this.db.prepare('INSERT INTO mutes (id, user_id, muted_user_id, muted_at) VALUES (?, ?, ?, ?)').run(uuidv4(), userId, mutedUserId, new Date().toISOString());
         return true;
@@ -7409,7 +7417,7 @@ export class DatabaseSQLite {
       }
     }
     // v2.138.0: someone on another server (see remote_blocks).
-    const remote = this.getRemoteUser(mutedUserId);
+    const remote = this.getRemoteUser(mutedUserId, nodeName);
     if (!remote) return false;
     return this.db.prepare(`
       INSERT OR IGNORE INTO remote_mutes (id, user_id, remote_user_id, node_name, handle, muted_at)
@@ -7417,18 +7425,19 @@ export class DatabaseSQLite {
     `).run(`rmut-${uuidv4()}`, userId, remote.id, remote.nodeName, String(remote.handle).toLowerCase(), new Date().toISOString()).changes > 0;
   }
 
-  /** Everyone this person has muted, here and on other servers, by id. */
+  /** Everyone this person has muted, here and on other servers, by id: as blockedIdsFor(). */
   mutedIdsFor(userId) {
     return this.db.prepare(`
       SELECT muted_user_id AS id FROM mutes WHERE user_id = ?
       UNION SELECT remote_user_id AS id FROM remote_mutes WHERE user_id = ? AND remote_user_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = remote_mutes.remote_user_id)
     `).all(userId, userId).map(r => r.id);
   }
 
-  unmuteUser(userId, mutedUserId) {
-    const local = this.db.prepare('DELETE FROM mutes WHERE user_id = ? AND muted_user_id = ?').run(userId, mutedUserId).changes;
-    const remote = this.db.prepare('DELETE FROM remote_mutes WHERE user_id = ? AND (remote_user_id = ? OR id = ?)').run(userId, mutedUserId, mutedUserId).changes;
-    return local + remote > 0;
+  unmuteUser(userId, mutedUserId, nodeName = null) {
+    if (!nodeName && this.db.prepare('DELETE FROM mutes WHERE user_id = ? AND muted_user_id = ?').run(userId, mutedUserId).changes) return true;
+    return this.db.prepare('DELETE FROM remote_mutes WHERE user_id = ? AND (remote_user_id = ? OR id = ?) AND node_name = COALESCE(?, node_name)')
+      .run(userId, mutedUserId, mutedUserId, nodeName).changes > 0;
   }
 
   getMutedUsers(userId) {

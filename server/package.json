@@ -1,6 +1,6 @@
 {
   "name": "cortex-server",
-  "version": "2.185.13",
+  "version": "2.185.14",
   "description": "Cortex - Privacy-First Federated Communication Platform",
   "type": "module",
   "scripts": {

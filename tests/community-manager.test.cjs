@@ -243,8 +243,8 @@ test('Community manager (v2.124.0)', async (t) => {
     await t.test('the manager wires every control to the routes that enforce it', async () => {
       const ui = fs.readFileSync(path.join(root, 'client/src/components/communities/CommunitySettingsPanel.jsx'), 'utf8');
       for (const route of [
-        '/members/${m.userId}/roles/${target.id}`, { method: \'PUT\' }',
-        '/members/${m.userId}`, { method: \'DELETE\' }',
+        '/members/${encodeURIComponent(m.userId)}/roles/${target.id}`, { method: \'PUT\' }',
+        '/members/${encodeURIComponent(m.userId)}`, { method: \'DELETE\' }',
         '/bans`',
         '/leave`',
         '/communities/${community.id}`, { method: \'PATCH\'',

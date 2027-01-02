@@ -4,6 +4,7 @@ import { refreshAccessToken, hasRefreshToken } from '../utils/sessionRefresh.js'
 import { getStepUpToken, requestStepUp } from '../utils/stepUp.js';
 import { storage } from '../utils/storage.js';
 import { useNetworkStatus } from './useNetworkStatus.js';
+import { leavesItsPath } from '../utils/people.js';
 
 // Temporary: Import AuthContext (will remain in FarholdApp until Phase 5)
 // For now, we'll re-export these to avoid circular imports
@@ -29,6 +30,7 @@ export function useAPI() {
 
   // Memoized fetch function with bandwidth-aware mode
   const fetchAPI = useCallback(async (endpoint, options = {}) => {
+    if (leavesItsPath(endpoint)) throw new Error('Invalid request');
     const requestToken = tokenRef.current; // capture at call time to detect rotation during flight
     const headers = { 'Content-Type': 'application/json' };
     if (requestToken) headers['Authorization'] = `Bearer ${requestToken}`;

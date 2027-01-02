@@ -3626,7 +3626,8 @@ class Database {
   }
 
   // === Moderation Methods ===
-  blockUser(userId, blockedUserId) {
+  blockUser(userId, blockedUserId, nodeName = null) {
+    if (nodeName) return false; // kept for people here only
     const user = this.findUserById(userId);
     const blockedUser = this.findUserById(blockedUserId);
     if (!user || !blockedUser) return false;
@@ -3647,7 +3648,8 @@ class Database {
     return true;
   }
 
-  unblockUser(userId, blockedUserId) {
+  unblockUser(userId, blockedUserId, nodeName = null) {
+    if (nodeName) return false; // kept for people here only
     const index = this.moderation.blocks.findIndex(
       b => b.userId === userId && b.blockedUserId === blockedUserId
     );
@@ -3678,7 +3680,8 @@ class Database {
     );
   }
 
-  muteUser(userId, mutedUserId) {
+  muteUser(userId, mutedUserId, nodeName = null) {
+    if (nodeName) return false; // kept for people here only
     const user = this.findUserById(userId);
     const mutedUser = this.findUserById(mutedUserId);
     if (!user || !mutedUser) return false;
@@ -3699,7 +3702,8 @@ class Database {
     return true;
   }
 
-  unmuteUser(userId, mutedUserId) {
+  unmuteUser(userId, mutedUserId, nodeName = null) {
+    if (nodeName) return false; // kept for people here only
     const index = this.moderation.mutes.findIndex(
       m => m.userId === userId && m.mutedUserId === mutedUserId
     );
@@ -9608,10 +9612,25 @@ app.put('/api/profile', authenticateToken, (req, res) => {
   res.json({ id: user.id, handle: user.handle, email: user.email, displayName: user.displayName, avatar: user.avatar, avatarUrl: user.avatarUrl || null, preferences: withoutPin(user.preferences), bio: user.bio, birthday: user.birthday, birthdayVisibility: user.birthdayVisibility });
 });
 
+/**
+ * The server someone is on, as the app says it beside their id (v2.185.14).
+ * Null: not said, or this one. Undefined: not a name.
+ */
+function askedNode(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || value.length > 255) return undefined;
+  return isOurNodeName(value) ? null : value;
+}
+
 // Get public profile for any user (local or federated)
 app.get('/api/users/:id/profile', authenticateToken, (req, res) => {
+  // Ids are each server's own. With `?node=` it is that server's person who is
+  // asked for, never someone here who has the same id (v2.185.14 [SECURITY]).
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
+
   // First try to find local user
-  const user = db.findUserById(req.params.id);
+  const user = nodeName ? null : db.findUserById(req.params.id);
   if (user) {
     // Return only public profile fields (no email, passwordHash, preferences, etc.)
     return res.json({
@@ -9627,8 +9646,8 @@ app.get('/api/users/:id/profile', authenticateToken, (req, res) => {
     });
   }
 
-  // Try to find remote/federated user
-  const remoteUser = db.getRemoteUser(req.params.id);
+  // Try to find remote/federated user, unless this server was named
+  const remoteUser = !nodeName && req.query.node ? null : db.getRemoteUser(req.params.id, nodeName);
   if (remoteUser) {
     return res.json({
       id: remoteUser.id,
@@ -11016,7 +11035,7 @@ app.get('/api/contacts/encrypted/status', authenticateToken, (req, res) => {
 
 // Delete contact - must come AFTER /api/contacts/encrypted routes
 app.delete('/api/contacts/:id', authenticateToken, (req, res) => {
-  if (!db.removeContact(req.user.userId, sanitizeInput(req.params.id))) {
+  if (!db.removeContact(req.user.userId, req.params.id)) {
     return res.status(404).json({ error: 'Contact not found' });
   }
   res.json({ success: true });
@@ -11045,17 +11064,34 @@ app.post('/api/contacts/request', authenticateToken, (req, res) => {
   res.status(201).json(result);
 });
 
+/**
+ * The person on another server whom a contact's id stands for, or null. A
+ * contact is kept by id alone, so it can only be the one that id means here:
+ * nobody if someone here has it, else the one known here longest (v2.185.14
+ * [SECURITY]: following an ally's person who used the id of someone here made
+ * the one here a contact).
+ */
+function followable(userId, nodeName) {
+  if (typeof userId !== 'string' || db.findUserById(userId)) return null;
+  const remoteUser = db.getRemoteUser(userId);
+  return remoteUser && (!nodeName || remoteUser.nodeName === nodeName) ? remoteUser : null;
+}
+
 // Follow a federated user (direct add, no request flow)
 app.post('/api/contacts/follow', authenticateToken, (req, res) => {
   const { userId } = req.body;
+  const nodeName = askedNode(req.body.nodeName);
   if (!userId) {
     return res.status(400).json({ error: 'userId is required' });
   }
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
   // Verify the target is a remote user
-  const remoteUser = db.getRemoteUser(userId);
+  const remoteUser = followable(userId, nodeName);
   if (!remoteUser) {
-    return res.status(400).json({ error: 'User not found or not a federated user' });
+    return res.status(400).json(nodeName && db.getRemoteUser(userId, nodeName)
+      ? { error: "This person can't be followed: their server gave them an id that someone else already has here", code: 'ID_TAKEN' }
+      : { error: 'User not found or not a federated user' });
   }
 
   // Add as contact directly (one-way follow)
@@ -11080,10 +11116,12 @@ app.post('/api/contacts/follow', authenticateToken, (req, res) => {
 
 // Unfollow a federated user
 app.delete('/api/contacts/follow/:userId', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.userId);
+  const targetUserId = req.params.userId;
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
   // Verify the target is a remote user
-  const remoteUser = db.getRemoteUser(targetUserId);
+  const remoteUser = followable(targetUserId, nodeName);
   if (!remoteUser) {
     return res.status(400).json({ error: 'User not found or not a federated user' });
   }
@@ -11346,14 +11384,16 @@ app.delete('/api/groups/invitations/:id', authenticateToken, (req, res) => {
 // ============ Moderation Routes ============
 // Block user
 app.post('/api/users/:id/block', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.id);
+  const targetUserId = req.params.id;
   const userId = req.user.userId;
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
-  if (userId === targetUserId) {
+  if (!nodeName && userId === targetUserId) {
     return res.status(400).json({ error: 'Cannot block yourself' });
   }
 
-  if (!db.blockUser(userId, targetUserId)) {
+  if (!db.blockUser(userId, targetUserId, nodeName)) {
     return res.status(400).json({ error: 'User already blocked or not found' });
   }
 
@@ -11362,10 +11402,12 @@ app.post('/api/users/:id/block', authenticateToken, (req, res) => {
 
 // Unblock user
 app.delete('/api/users/:id/block', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.id);
+  const targetUserId = req.params.id;
   const userId = req.user.userId;
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
-  if (!db.unblockUser(userId, targetUserId)) {
+  if (!db.unblockUser(userId, targetUserId, nodeName)) {
     return res.status(404).json({ error: 'Block not found' });
   }
 
@@ -11380,14 +11422,16 @@ app.get('/api/users/blocked', authenticateToken, (req, res) => {
 
 // Mute user
 app.post('/api/users/:id/mute', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.id);
+  const targetUserId = req.params.id;
   const userId = req.user.userId;
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
-  if (userId === targetUserId) {
+  if (!nodeName && userId === targetUserId) {
     return res.status(400).json({ error: 'Cannot mute yourself' });
   }
 
-  if (!db.muteUser(userId, targetUserId)) {
+  if (!db.muteUser(userId, targetUserId, nodeName)) {
     return res.status(400).json({ error: 'User already muted or not found' });
   }
 
@@ -11396,10 +11440,12 @@ app.post('/api/users/:id/mute', authenticateToken, (req, res) => {
 
 // Unmute user
 app.delete('/api/users/:id/mute', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.id);
+  const targetUserId = req.params.id;
   const userId = req.user.userId;
+  const nodeName = askedNode(req.query.node);
+  if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
-  if (!db.unmuteUser(userId, targetUserId)) {
+  if (!db.unmuteUser(userId, targetUserId, nodeName)) {
     return res.status(404).json({ error: 'Mute not found' });
   }
 
@@ -21293,7 +21339,7 @@ function inviteRemotePeople(wave, inviterId, federatedParticipants) {
     for (const fp of federatedParticipants) {
       const address = `@${fp.handle}@${fp.nodeName}`;
       const known = db.getRemoteUserByHandle(fp.nodeName, fp.handle);
-      if (db.hasBlockedRemote(inviterId, fp.nodeName, fp.handle) || (known && db.isBlocked(inviterId, known.id))) {
+      if (db.hasBlockedRemote(inviterId, fp.nodeName, fp.handle, known?.id)) {
         outcome.refused.push(address);
         continue;
       }
@@ -22551,6 +22597,8 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
 
     for (const d of pings) {
       try {
+        const badId = federatedIdDefect({ ping: d, author: d?.author });
+        if (badId) { failed++; console.warn(`⚠️ history: dropped a ping: ${badId}`); continue; }
         const plain = federatedCiphertextRefusal(wave.id, d);
         if (plain) {
           failed++;
@@ -23061,7 +23109,14 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
       let refusal = null;
       const reject = (why) => { if (!refusal) refusal = String(why); };
 
-    switch (type) {
+      // v2.185.14 [SECURITY]: ids that could be read as something else.
+      const badId = federatedIdDefect(payload);
+      if (badId) reject(badId);
+
+    switch (refusal ? null : type) {
+      case null:
+        break;
+
       case 'wave_invite': {
         // An invitation for someone here into a wave on sourceNode
         // (v2.137.0, wave-access phase 6). They are asked: the question goes
@@ -23089,7 +23144,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           || (payload.participants || []).find(p => p.id === wave.createdBy)
           || { id: wave.createdBy, handle: null };
         const inviter = {
-          id: typeof claimed.id === 'string' ? claimed.id.slice(0, 100) : null,
+          id: isFederatedUserId(claimed.id) ? claimed.id : null,
           handle: typeof claimed.handle === 'string' ? claimed.handle.slice(0, 64) : null,
           displayName: typeof claimed.displayName === 'string' ? claimed.displayName.slice(0, 100) : null,
           avatar: typeof claimed.avatar === 'string' ? claimed.avatar.slice(0, 8) : null,
@@ -23114,8 +23169,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           .catch(err => console.warn(`[federation] answering ${sourceNode.nodeName}: ${err.message}`));
 
         // Blocked: declined, and the inviter is not told why.
-        if ((inviter.handle && db.hasBlockedRemote(invitedUser.id, sourceNode.nodeName, inviter.handle))
-            || (inviter.id && db.isBlocked(invitedUser.id, inviter.id))) {
+        if (db.hasBlockedRemote(invitedUser.id, sourceNode.nodeName, inviter.handle, inviter.id)) {
           answer(false);
           break;
         }
@@ -23354,7 +23408,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           // Cache any remote participants
           if (participants) {
             for (const p of participants) {
-              if (p?.nodeName && !isOurNodeName(p.nodeName)) {
+              if (p?.nodeName && !isOurNodeName(p.nodeName) && isFederatedUserId(p.id)) {
                 db.cacheRemoteUser({
                   id: p.id,
                   nodeName: p.nodeName,
@@ -24216,10 +24270,14 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         // Review round 1, F-02: something to read, a time it can be shown, and
         // room for it.
         const shownTitle = alertText(title, 100), shownContent = alertText(content, 1000);
-        const startTime = alertTime(payload.startTime) || new Date().toISOString();
-        const endTime = alertTime(payload.endTime) || new Date(Math.max(Date.now(), Date.parse(startTime)) + 24 * 60 * 60 * 1000).toISOString();
+        // One `now` for all of it: two readings a millisecond apart let an
+        // alert that starts and ends past the horizon through (v2.185.14).
+        const now = Date.now();
+        const startTime = alertTime(payload.startTime, now) || new Date(now).toISOString();
+        const endTime = alertTime(payload.endTime, now)
+          || alertTime(new Date(Math.max(now, Date.parse(startTime)) + 24 * 60 * 60 * 1000).toISOString(), now);
         if (!shownTitle || !shownContent) { reject('alert without a title or text'); break; }
-        if (Date.parse(endTime) <= Math.max(Date.now(), Date.parse(startTime))) { reject('alert that is never shown'); break; }
+        if (Date.parse(endTime) <= Math.max(now, Date.parse(startTime))) { reject('alert that is never shown'); break; }
         if (!db.roomForAlertFrom(sourceNode.nodeName)) { reject('too many alerts from this server'); break; }
 
         // Create the federated alert locally
@@ -24267,10 +24325,11 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
         if (alertText(change.title, 100)) updates.title = alertText(change.title, 100);
         if (alertText(change.content, 1000)) updates.content = alertText(change.content, 1000);
         if (['info', 'warning', 'critical'].includes(change.priority)) updates.priority = change.priority;
-        if (alertTime(change.startTime)) updates.startTime = alertTime(change.startTime);
-        if (alertTime(change.endTime)) updates.endTime = alertTime(change.endTime);
+        const now = Date.now();
+        if (alertTime(change.startTime, now)) updates.startTime = alertTime(change.startTime, now);
+        if (alertTime(change.endTime, now)) updates.endTime = alertTime(change.endTime, now);
         // One that had ended and is extended takes a place like a new one.
-        const over = (time) => Date.parse(time) < Date.now();
+        const over = (time) => Date.parse(time) < now;
         if (over(existing.endTime) && updates.endTime && !over(updates.endTime) && !db.roomForAlertFrom(sourceNode.nodeName)) {
           reject('too many alerts from this server');
           break;
@@ -24354,9 +24413,31 @@ const ALERT_HORIZON_MS = 30 * 24 * 60 * 60 * 1000;
 function alertText(value, max) {
   return typeof value === 'string' ? sanitizeInput(value.slice(0, max)) : '';
 }
-function alertTime(value) {
+function alertTime(value, now) {
   const at = typeof value === 'string' ? Date.parse(value) : NaN;
-  return Number.isFinite(at) ? new Date(Math.min(at, Date.now() + ALERT_HORIZON_MS)).toISOString() : null;
+  return Number.isFinite(at) ? new Date(Math.min(at, now + ALERT_HORIZON_MS)).toISOString() : null;
+}
+
+/**
+ * Ids of people and pings on other servers (v2.185.14 [SECURITY]).
+ *
+ * Their server makes them up, and ours go into paths and pages. Until now any
+ * text would do: one with `/`, `?`, `#`, `"` or `..` in it could turn a request
+ * about them into one about someone here. Cortex makes `user-<uuid>` and
+ * `ping-<uuid>`; the letters allowed leave room for others, and can't be read
+ * as anything but an id. Starting with one of them rules out `.` and `..`.
+ */
+const FEDERATED_ID = /^[A-Za-z0-9_][A-Za-z0-9._:@-]*$/;
+function isFederatedUserId(id) { return typeof id === 'string' && id.length <= 100 && FEDERATED_ID.test(id); }
+function isFederatedPingId(id) { return typeof id === 'string' && id.length <= 300 && FEDERATED_ID.test(id); }
+
+/** What is wrong with the ids in a message from another server, or null. One that isn't there is for the message's own checks. */
+function federatedIdDefect(payload) {
+  const ping = payload?.ping || payload?.droplet;
+  const bad = (id, ok) => id !== undefined && id !== null && id !== '' && !ok(id);
+  if ([ping?.id, ping?.parentId].some(id => bad(id, isFederatedPingId))) return 'bad ping id';
+  if ([payload?.author?.id, ping?.author?.id, ping?.authorId, payload?.invitedBy?.id, payload?.user?.id].some(id => bad(id, isFederatedUserId))) return 'bad user id';
+  return null;
 }
 
 /**
@@ -24367,7 +24448,7 @@ function broadcastPingDefect(d) {
   if (!d || typeof d !== 'object' || Array.isArray(d)) return 'not an object';
   const str = (v) => typeof v === 'string' && v.length > 0;
   const opt = (v) => v == null || typeof v === 'string';
-  if (!str(d.id) || d.id.length > 300) return 'bad id';
+  if (!isFederatedPingId(d.id) || !(d.parentId == null || d.parentId === '' || isFederatedPingId(d.parentId))) return 'bad id';
   if (typeof d.content !== 'string') return 'bad content';
   if (!str(d.createdAt)) return 'bad createdAt';
   if (!opt(d.parentId) || !opt(d.editedAt) || !opt(d.expiresAt)) return 'bad field';
@@ -24381,6 +24462,7 @@ function broadcastPingDefect(d) {
   }
   const authorId = a?.id || d.authorId;
   if (!str(authorId)) return 'no author';
+  if (!isFederatedUserId(authorId)) return 'bad author id';
   if (d.reactions != null && typeof d.reactions !== 'object' && typeof d.reactions !== 'string') return 'bad reactions';
   return null;
 }
@@ -24794,7 +24876,7 @@ app.get('/api/users/resolve/:identifier', authenticateToken, async (req, res) =>
 
     const data = await response.json();
 
-    if (!data.user) {
+    if (!data.user || !isFederatedUserId(data.user.id)) {
       return res.status(502).json({ error: 'Invalid response from remote server' });
     }
 
@@ -29276,8 +29358,7 @@ async function acceptFederatedInvitation(req, res, invitation) {
   const user = db.findUserById(req.user.userId);
   let inviter = {};
   try { inviter = JSON.parse(invitation.inviter || '{}'); } catch { /* keep empty */ }
-  if ((inviter.handle && db.hasBlockedRemote(user.id, invitation.origin_node, inviter.handle))
-      || (inviter.id && db.isBlocked(user.id, inviter.id))) {
+  if (db.hasBlockedRemote(user.id, invitation.origin_node, inviter.handle, inviter.id)) {
     db.deleteFederatedWaveInvitation(invitation.id);
     broadcastToUser(user.id, { type: 'wave_invitations_changed' });
     return res.status(403).json({ error: 'This invitation can no longer be accepted' });

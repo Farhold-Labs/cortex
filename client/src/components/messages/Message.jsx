@@ -18,6 +18,7 @@ import VideoPlayer from '../media/VideoPlayer.jsx';
 import { T } from '../../config/terminology.js';
 import ExpiryBadge from './ExpiryBadge.jsx';
 import { PingSignatureMark } from '../ui/KeyFingerprint.jsx';
+import { authorNodeOf, isOwnPing, sameAuthor } from '../../utils/people.js';
 
 const getFirstLine = (content) => {
   if (!content) return '';
@@ -99,7 +100,7 @@ const Message = ({
   const hasChildren = hasVisibleChildren(message.children);
   const isCollapsed = collapsed[message.id];
   const isDeleted = message.deleted;
-  const canDelete = !isDeleted && message.author_id === currentUserId;
+  const canDelete = !isDeleted && isOwnPing(message, currentUserId);
   // Someone else's ping, as wave staff or a Community moderator. The server
   // decides (rank included); this only offers it.
   const canRemove = !isDeleted && !canDelete && canRemovePings && !!onDelete;
@@ -139,7 +140,7 @@ const Message = ({
     return () => document.removeEventListener('cortex:message-menu-open', handleOtherMenuOpen);
   }, [message.id]);
 
-  const isUnread = !isDeleted && message.is_unread && message.author_id !== currentUserId;
+  const isUnread = !isDeleted && message.is_unread && !isOwnPing(message, currentUserId);
   const isAtDepthLimit = depth >= THREAD_DEPTH_LIMIT;
 
   const countAllChildren = (children) => {
@@ -151,7 +152,7 @@ const Message = ({
   const countUnreadChildren = (children) => {
     if (!children) return 0;
     return children.reduce((acc, child) => {
-      const u = !child.deleted && child.is_unread && child.author_id !== currentUserId ? 1 : 0;
+      const u = !child.deleted && child.is_unread && !isOwnPing(child, currentUserId) ? 1 : 0;
       return acc + u + countUnreadChildren(child.children);
     }, 0);
   };
@@ -199,7 +200,7 @@ const Message = ({
   const isMoving = moveSource && moveSource.messageId === message.id;
   const isMoveTarget = moveSource && !isMoving && !isDeleted;
   const canMove = !isDeleted && currentUser && onStartMove && !moveSource &&
-    (message.author_id === currentUserId || canAccess(currentUser, 'moderator'));
+    (isOwnPing(message, currentUserId) || canAccess(currentUser, 'moderator'));
 
   const handleMessageClick = (e) => {
     e.stopPropagation();
@@ -315,7 +316,7 @@ const Message = ({
             <div
               style={{ cursor: onShowProfile ? 'pointer' : 'default' }}
               onClick={onShowProfile && message.author_id
-                ? (e) => { e.stopPropagation(); onShowProfile(message.author_id); }
+                ? (e) => { e.stopPropagation(); onShowProfile(message.author_id, authorNodeOf(message)); }
                 : undefined}
             >
               <Avatar
@@ -399,7 +400,7 @@ const Message = ({
                   cursor: onShowProfile ? 'pointer' : 'default',
                 }}
                 onClick={onShowProfile && message.author_id
-                  ? (e) => { e.stopPropagation(); onShowProfile(message.author_id); }
+                  ? (e) => { e.stopPropagation(); onShowProfile(message.author_id, authorNodeOf(message)); }
                   : undefined}
               >
                 {message.sender_name}
@@ -865,7 +866,7 @@ const Message = ({
                         onClick={async () => {
                           setShowMessageMenu(false);
                           if (fetchAPI) {
-                            try { await fetchAPI(`/pings/${message.id}/thread`, { method: 'POST' }); } catch {}
+                            try { await fetchAPI(`/pings/${encodeURIComponent(message.id)}/thread`, { method: 'POST' }); } catch {}
                           }
                           if (!message.threaded) onOpenThread(message);
                         }}
@@ -901,7 +902,7 @@ const Message = ({
                         <span>✕</span><span>Remove</span>
                       </MenuItem>
                     )}
-                    {onReport && message.author_id !== currentUserId && (
+                    {onReport && !isOwnPing(message, currentUserId) && (
                       <MenuItem color="var(--text-muted)" style={{ borderTop: '1px solid var(--border-subtle)' }} onClick={() => { onReport(message); setShowMessageMenu(false); }}>
                         <span>⚑</span><span>Report</span>
                       </MenuItem>
@@ -925,7 +926,7 @@ const Message = ({
           {message.children.map((child, i) => {
             const prev = message.children[i - 1];
             const childIsFirstInGroup = !prev ||
-              prev.author_id !== child.author_id ||
+              !sameAuthor(prev, child) ||
               !isWithinGroupWindow(prev.created_at, child.created_at);
             return (
               <Message
