@@ -9786,7 +9786,7 @@ export class DatabaseSQLite {
     }).map(p => hideIfExpired(p, readAt));
 
     // Also get remote pings for federated waves
-    const remotePings = this.getRemotePingsForWave(waveId).map(rd => ({
+    const remotePings = this.getRemotePingsForWave(waveId, userId).map(rd => ({
       id: rd.id,
       waveId: rd.waveId,
       parentId: rd.parentId,
@@ -9942,7 +9942,7 @@ export class DatabaseSQLite {
     }).map(p => hideIfExpired(p, readAt));
 
     // Also get remote pings for federated waves (minimal)
-    const remotePings = this.getRemotePingsForWave(waveId).map(rd => ({
+    const remotePings = this.getRemotePingsForWave(waveId, userId).map(rd => ({
       id: rd.id,
       waveId: rd.waveId,
       parentId: rd.parentId,
@@ -11926,15 +11926,39 @@ export class DatabaseSQLite {
     };
   }
 
-  getRemotePingsForWave(waveId) {
-    const rows = this.db.prepare(`
+  getRemotePingsForWave(waveId, userId = null) {
+    // v2.185.15 [SECURITY] (v2.185.14 review F-04): hide pings by people this
+    // user has blocked or muted on another server, scoped strictly to that
+    // server by id or handle (never affecting people here or on a third server).
+    const now = new Date().toISOString();
+    const sql = userId ? `
+      SELECT rd.*, ru.display_name as author_display_name, ru.avatar as author_avatar, ru.avatar_url as author_avatar_url
+      FROM remote_pings rd
+      LEFT JOIN remote_users ru ON rd.author_id = ru.id AND ru.node_name = rd.author_node
+      WHERE rd.wave_id = ? AND rd.deleted = 0
+        AND (rd.expires_at IS NULL OR rd.expires_at > ?)
+        AND NOT EXISTS (
+          SELECT 1 FROM remote_blocks rb
+          WHERE rb.user_id = ? AND rb.node_name = rd.author_node
+            AND (rb.remote_user_id = rd.author_id OR (ru.handle IS NOT NULL AND LOWER(rb.handle) = LOWER(ru.handle)))
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM remote_mutes rm
+          WHERE rm.user_id = ? AND rm.node_name = rd.author_node
+            AND (rm.remote_user_id = rd.author_id OR (ru.handle IS NOT NULL AND LOWER(rm.handle) = LOWER(ru.handle)))
+        )
+      ORDER BY rd.created_at ASC
+    ` : `
       SELECT rd.*, ru.display_name as author_display_name, ru.avatar as author_avatar, ru.avatar_url as author_avatar_url
       FROM remote_pings rd
       LEFT JOIN remote_users ru ON rd.author_id = ru.id AND ru.node_name = rd.author_node
       WHERE rd.wave_id = ? AND rd.deleted = 0
         AND (rd.expires_at IS NULL OR rd.expires_at > ?)
       ORDER BY rd.created_at ASC
-    `).all(waveId, new Date().toISOString());
+    `;
+    const rows = userId
+      ? this.db.prepare(sql).all(waveId, now, userId, userId)
+      : this.db.prepare(sql).all(waveId, now);
 
     return rows.map(r => ({
       id: r.id,
@@ -12110,7 +12134,7 @@ export class DatabaseSQLite {
 
   // Backward compatibility aliases
   getRemoteDroplet(id) { return this.getRemotePing(id); }
-  getRemoteDropletsForWave(waveId) { return this.getRemotePingsForWave(waveId); }
+  getRemoteDropletsForWave(waveId, userId = null) { return this.getRemotePingsForWave(waveId, userId); }
   cacheRemoteDroplet(data) { return this.cacheRemotePing(data); }
 
   /**

@@ -5,6 +5,23 @@ All notable changes to Cortex will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.185.15] - 2027-01-02
+
+What the review of v2.185.14 left over: hiding messages in the main wave view from people blocked or muted on other servers (F-04), and the two minor hardening notes from round 2.
+
+### Security
+- **Messages from people blocked or muted on other servers are now hidden in waves** (v2.185.14 review, F-04). `getPingsForWave()` and `getPingsForWaveMinimal()` previously filtered local `pings` only, and the main wave view did not filter remote pings, so blocking or muting someone on another server hid their messages only in the focus view and thread panel.
+  - `getRemotePingsForWave(waveId, userId)` now excludes pings authored by anyone in `remote_blocks` or `remote_mutes` for that server — matched by `remote_user_id` (surviving handle renames) or `LOWER(handle)` (covering address-only blocks made without an id) — without affecting local users or third-server users who share an id or handle.
+  - `WaveView.jsx` now filters `allPings` client-side by `(author_id, authorNodeOf(m))` as well, `MainApp.jsx` reloads the open wave on block/unblock/mute/unmute, and `ProfileSettings.jsx` notifies `MainApp` when a block or mute is removed so open views update immediately.
+- **Control characters refused in `leavesItsPath()`** (v2.185.14 round 2, note 1). WHATWG URL parsers strip ASCII tab, CR and LF before resolving dot segments, so a raw unencoded path like `/users/.\t./bob/block` passed `leavesItsPath()`. Paths containing ASCII control characters (`\x00-\x1f`, `\x7f`) are now refused by `fetchAPI()`.
+- **Uniform `isFederatedUserId()` on auxiliary federation paths** (v2.185.14 round 2, note 2). `POST /api/federation/wave-invitations/answer` now refuses an invalid `user.id` with `400` and never writes one to `wave_remote_members`, and `federatedIdDefect()` now also checks `payload.sender.userId` and `payload.userId` (`wave_key_grant`, `wave_key_grant_relay`, `wave_key_rotated`, `e2ee_key_changed`).
+
+### Tested
+- `tests/security-2-185-15.test.cjs`: live server tests and real `WaveView` / `useAPI` jsdom tests covering remote block/mute wave filtering (full, minimal, paginated, per-server isolation, handle rename, address-only block, and unblock), `leavesItsPath()` control-character rejection, and auxiliary federation ID checks, each paired with a counterfactual test.
+
+### Upgrading
+- No migration, schema change or dependency change.
+
 ## [2.185.14] - 2027-01-01
 
 What the review of v2.185.13 left over: people on other servers who have the id of someone here (F-04), two notes on alert times, and the fault in the tests that held that release up.

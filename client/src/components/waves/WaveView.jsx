@@ -56,7 +56,7 @@ const CallModal = React.lazy(() => import('../calls/CallModal.jsx'));
 import LiveBroadcastBar from '../broadcast/LiveBroadcastBar.jsx';
 import { withGroupScope } from '../../utils/groupScope.jsx';
 import { askConfirm } from '../../utils/askConfirm.jsx';
-import { inPeopleList, isOwnPing, sameAuthor } from '../../utils/people.js';
+import { authorNodeOf, inPeopleList, isOwnPing, sameAuthor } from '../../utils/people.js';
 const GoLiveModal = lazyComponent(() => import('../broadcast/GoLiveModal.jsx'));
 
 const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWaveUpdate, isMobile, sendWSMessage, typingUsers, reloadTrigger, contacts, contactRequests, sentContactRequests, onRequestsChange, onContactsChange, blockedUsers, mutedUsers, onBlockUser, onUnblockUser, onMuteUser, onUnmuteUser, onBlockedMutedChange, onShowProfile, onFocusPing, onNavigateToWave, scrollToMessageId, onScrollToMessageComplete, federationEnabled, activeWatchParty, onJoinWatchParty, onEndWatchParty, onOpenWatchParty, onWatchPartiesChange, onOpenThread, moveSource, onStartMove, onCompleteMove, onNewWaveWithPeople, onToggleMute, activeCall }) => {
@@ -1720,7 +1720,17 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
   const config = waveAudience({ ...wave, ...(waveData || {}) });
 
   // Must be declared before any conditional returns (Rules of Hooks)
-  const allPings = waveData?.all_messages || [];
+  // v2.185.15: filter blocked/muted authors (local and remote) immediately in
+  // the main wave view too, matching FocusView and ThreadPanel. The server
+  // filters them on load as well.
+  const allPings = React.useMemo(() => {
+    const list = waveData?.all_messages || [];
+    if (!blockedUsers?.length && !mutedUsers?.length) return list;
+    return list.filter(m =>
+      !inPeopleList(blockedUsers, 'blockedUserId', m.author_id, authorNodeOf(m))
+      && !inPeopleList(mutedUsers, 'mutedUserId', m.author_id, authorNodeOf(m))
+    );
+  }, [waveData?.all_messages, blockedUsers, mutedUsers]);
   const participants = waveData?.participants || [];
 
   const parentMap = React.useMemo(() => {

@@ -73,7 +73,7 @@ const CommunityWaveReportPanel = React.lazy(() => import('../admin/CommunityWave
 const PrivacyDashboard = React.lazy(() => import('../admin/PrivacyDashboard.jsx'));
 const ModerationAppealsPanel = React.lazy(() => import('../admin/ModerationAppealsPanel.jsx'));
 
-const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, federationRequestsRefresh, onNotifPrefsChange }) => {
+const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, federationRequestsRefresh, onNotifPrefsChange, onBlockedMutedChange }) => {
   const [displayName, setDisplayName] = useState(user?.displayName || '');
   const [fontPreview, setFontPreview] = useState(null); // hovered font key for live preview
   const [email, setEmail] = useState(user?.email || '');
@@ -541,6 +541,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
     try {
       await fetchAPI(`/users/${encodeURIComponent(userId)}/block${nodeQuery(nodeName)}`, { method: 'DELETE' });
       setBlockedUsers(prev => prev.filter(u => u.id !== id));
+      onBlockedMutedChange?.();
       showToast(`Unblocked ${name}`, 'success');
     } catch (err) {
       showToast(err.message || formatError('Failed to unblock user'), 'error');
@@ -551,6 +552,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
     try {
       await fetchAPI(`/users/${encodeURIComponent(userId)}/mute${nodeQuery(nodeName)}`, { method: 'DELETE' });
       setMutedUsers(prev => prev.filter(u => u.id !== id));
+      onBlockedMutedChange?.();
       showToast(`Unmuted ${name}`, 'success');
     } catch (err) {
       showToast(err.message || formatError('Failed to unmute user'), 'error');
