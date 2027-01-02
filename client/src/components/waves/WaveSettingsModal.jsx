@@ -43,8 +43,8 @@ const WaveSettingsModal = ({ isOpen, onClose, wave, groups, fetchAPI, showToast,
     setStaffBusy(true);
     try {
       const res = role
-        ? await fetchAPI(`/waves/${wave.id}/roles/${userId}`, { method: 'PUT', body: { role } })
-        : await fetchAPI(`/waves/${wave.id}/roles/${userId}`, { method: 'DELETE' });
+        ? await fetchAPI(`/waves/${wave.id}/roles/${encodeURIComponent(userId)}`, { method: 'PUT', body: { role } })
+        : await fetchAPI(`/waves/${wave.id}/roles/${encodeURIComponent(userId)}`, { method: 'DELETE' });
       setStaff(res?.staff || []);
       showToast(role ? `Role set to ${role}` : 'Role removed', 'success');
     } catch (err) {

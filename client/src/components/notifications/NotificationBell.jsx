@@ -299,7 +299,7 @@ const NotificationBell = ({ fetchAPI, onNavigateToWave, onShowInvitations, onSho
     encrypted.forEach(async (notif) => {
       decryptingRef.current.add(notif.id);
       try {
-        const ping = await fetchAPI(`/pings/${notif.pingId}`);
+        const ping = await fetchAPI(`/pings/${encodeURIComponent(notif.pingId)}`);
         if (!ping.encrypted || !ping.nonce) return;
         const plaintext = await e2ee.decryptPing(ping.content, ping.nonce, ping.waveId, ping.keyVersion, pingSeal(ping));
         const preview = plaintext.replace(/<[^>]*>/g, '').substring(0, 100);

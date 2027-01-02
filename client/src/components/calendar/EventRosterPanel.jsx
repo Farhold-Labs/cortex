@@ -90,7 +90,7 @@ const EventRosterPanel = ({ eventId, occurrenceDate, fetchAPI, showToast }) => {
   );
 
   const removeInvite = (userId) => act(
-    () => fetchAPI(`/events/${eventId}/invites/${userId}?date=${encodeURIComponent(occurrenceDate)}`, { method: 'DELETE' }),
+    () => fetchAPI(`/events/${eventId}/invites/${encodeURIComponent(userId)}?date=${encodeURIComponent(occurrenceDate)}`, { method: 'DELETE' }),
     'Removed from the list',
   );
 

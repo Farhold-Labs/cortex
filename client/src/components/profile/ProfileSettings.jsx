@@ -49,6 +49,7 @@ const PrefLabel = ({ prefKey, overrides, onReset, children }) => {
 import ThemeCustomizationModal from '../settings/ThemeCustomizationModal.jsx';
 import JellyfinConnectionManager from '../media/JellyfinConnectionManager.jsx';
 import PlexConnectionManager from '../media/PlexConnectionManager.jsx';
+import { nodeQuery } from '../../utils/people.js';
 
 // Admin panels load when the admin section is used, not with the app (v2.106.0).
 // They were about a tenth of the main bundle, downloaded on every launch by
@@ -536,20 +537,20 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
     }
   };
 
-  const handleUnblock = async (userId, name) => {
+  const handleUnblock = async ({ id, blockedUserId: userId, nodeName, displayName: name }) => {
     try {
-      await fetchAPI(`/users/${userId}/block`, { method: 'DELETE' });
-      setBlockedUsers(prev => prev.filter(u => u.blockedUserId !== userId));
+      await fetchAPI(`/users/${encodeURIComponent(userId)}/block${nodeQuery(nodeName)}`, { method: 'DELETE' });
+      setBlockedUsers(prev => prev.filter(u => u.id !== id));
       showToast(`Unblocked ${name}`, 'success');
     } catch (err) {
       showToast(err.message || formatError('Failed to unblock user'), 'error');
     }
   };
 
-  const handleUnmute = async (userId, name) => {
+  const handleUnmute = async ({ id, mutedUserId: userId, nodeName, displayName: name }) => {
     try {
-      await fetchAPI(`/users/${userId}/mute`, { method: 'DELETE' });
-      setMutedUsers(prev => prev.filter(u => u.mutedUserId !== userId));
+      await fetchAPI(`/users/${encodeURIComponent(userId)}/mute${nodeQuery(nodeName)}`, { method: 'DELETE' });
+      setMutedUsers(prev => prev.filter(u => u.id !== id));
       showToast(`Unmuted ${name}`, 'success');
     } catch (err) {
       showToast(err.message || formatError('Failed to unmute user'), 'error');
@@ -2411,10 +2412,11 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
                       <Avatar letter={u.avatar || u.displayName?.[0] || '?'} color="var(--accent-orange)" size={28} />
                       <div>
                         <div style={{ color: 'var(--text-primary)', fontSize: '0.8rem' }}>{u.displayName}</div>
+                        {u.handle && <div style={{ color: 'var(--text-muted)', fontSize: '0.7rem' }}>@{u.handle}{u.nodeName ? `@${u.nodeName}` : ''}</div>}
                       </div>
                     </div>
                     <button
-                      onClick={() => handleUnblock(u.blockedUserId, u.displayName)}
+                      onClick={() => handleUnblock(u)}
                       style={{
                         padding: isMobile ? '8px 12px' : '6px 10px',
                         minHeight: isMobile ? '40px' : 'auto',
@@ -2456,10 +2458,11 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
                       <Avatar letter={u.avatar || u.displayName?.[0] || '?'} color="var(--text-dim)" size={28} />
                       <div>
                         <div style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>{u.displayName}</div>
+                        {u.handle && <div style={{ color: 'var(--text-muted)', fontSize: '0.7rem' }}>@{u.handle}{u.nodeName ? `@${u.nodeName}` : ''}</div>}
                       </div>
                     </div>
                     <button
-                      onClick={() => handleUnmute(u.mutedUserId, u.displayName)}
+                      onClick={() => handleUnmute(u)}
                       style={{
                         padding: isMobile ? '8px 12px' : '6px 10px',
                         minHeight: isMobile ? '40px' : 'auto',

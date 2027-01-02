@@ -108,7 +108,7 @@ const CommunityRolesEditor = ({
 
   const takeAway = async (role, m) => {
     try {
-      await fetchAPI(`/communities/${community.id}/members/${m.userId}/roles/${role.id}`, { method: 'DELETE' });
+      await fetchAPI(`/communities/${community.id}/members/${encodeURIComponent(m.userId)}/roles/${role.id}`, { method: 'DELETE' });
       setPeople(p => (p || []).filter(x => x.userId !== m.userId));
       showToast(`${m.displayName || m.handle} no longer has ${plainText(role.name)}`, 'success');
       onChanged && onChanged();
