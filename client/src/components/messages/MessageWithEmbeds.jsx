@@ -348,8 +348,9 @@ const MessageWithEmbeds = ({ content, autoLoadEmbeds = false, participants = [],
     // Dedupe by id
     const seen = new Set();
     return combined.filter(u => {
-      if (seen.has(u.id)) return false;
-      seen.add(u.id);
+      const who = `${u.id}@${u.nodeName || ''}`; // ids are each server's own
+      if (seen.has(who)) return false;
+      seen.add(who);
       return true;
     });
   }, [participants, contacts]);
@@ -362,10 +363,15 @@ const MessageWithEmbeds = ({ content, autoLoadEmbeds = false, participants = [],
       const user = allUsers.find(p =>
         (p.handle || '').toLowerCase() === handle.toLowerCase()
       );
-      const userId = user?.id || '';
-      const displayName = user?.displayName || user?.display_name || user?.name || handle;
+      // Another server chose these: nothing in them may end the attribute or
+      // the text (v2.185.14 [SECURITY]). The name is entity-encoded if it is
+      // ours, so its & stays.
+      const userId = encodeURIComponent(user?.id || '');
+      const node = encodeURIComponent(user?.nodeName || '');
+      const displayName = String(user?.displayName || user?.display_name || user?.name || handle)
+        .replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       // Show display name but keep handle in tooltip and data attribute
-      return `<span class="mention-link" data-handle="${handle}" data-user-id="${userId}" style="color: var(--accent-teal); cursor: pointer;" title="@${handle}">@${displayName}</span>`;
+      return `<span class="mention-link" data-handle="${handle}" data-user-id="${userId}" data-node="${node}" style="color: var(--accent-teal); cursor: pointer;" title="@${handle}">@${displayName}</span>`;
     });
   };
 
@@ -527,7 +533,9 @@ const MessageWithEmbeds = ({ content, autoLoadEmbeds = false, participants = [],
     if (mentionEl && onMentionClick) {
       e.preventDefault();
       e.stopPropagation();
-      let userId = mentionEl.dataset.userId;
+      // A message can bring its own such tag: one that doesn't decode is nobody.
+      const read = (v) => { try { return decodeURIComponent(v || ''); } catch { return ''; } };
+      let userId = read(mentionEl.dataset.userId);
       const handle = mentionEl.dataset.handle;
 
       // If we don't have the userId, try to look up the user by handle
@@ -543,7 +551,7 @@ const MessageWithEmbeds = ({ content, autoLoadEmbeds = false, participants = [],
       }
 
       if (userId) {
-        onMentionClick(userId);
+        onMentionClick(userId, read(mentionEl.dataset.node) || null);
       }
     }
   };

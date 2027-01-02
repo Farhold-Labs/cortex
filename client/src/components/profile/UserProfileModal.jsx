@@ -2,8 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { LOADING, FEDERATION, formatError } from '../../../messages.js';
 import { GlowText, Avatar } from '../ui/SimpleComponents.jsx';
 import { PersonKeyDisclosure } from '../ui/KeyFingerprint.jsx';
+import { inPeopleList, nodeQuery } from '../../utils/people.js';
 
-const UserProfileModal = ({ isOpen, onClose, userId, currentUser, fetchAPI, showToast, contacts, blockedUsers, mutedUsers, onAddContact, onBlock, onMute, onFollow, onUnfollow, onNavigateToWave, onCall, isMobile }) => {
+const UserProfileModal = ({ isOpen, onClose, userId, nodeName = null, currentUser, fetchAPI, showToast, contacts, blockedUsers, mutedUsers, onAddContact, onBlock, onMute, onFollow, onUnfollow, onNavigateToWave, onCall, isMobile }) => {
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(false);
   const [videos, setVideos] = useState([]);
@@ -11,23 +12,29 @@ const UserProfileModal = ({ isOpen, onClose, userId, currentUser, fetchAPI, show
 
   useEffect(() => {
     if (isOpen && userId) {
+      // Nobody else's profile stays up under this person's buttons, and an
+      // answer that comes after another person was opened is dropped.
+      let current = true;
       setLoading(true);
+      setProfile(null);
       setVideos([]);
-      fetchAPI(`/users/${userId}/profile`)
-        .then(data => setProfile(data))
+      fetchAPI(`/users/${encodeURIComponent(userId)}/profile${nodeQuery(nodeName)}`)
+        .then(data => { if (current) setProfile(data); })
         .catch(err => {
+          if (!current) return;
           console.error('Failed to load profile:', err);
           showToast(formatError('Failed to load profile'), 'error');
         })
-        .finally(() => setLoading(false));
+        .finally(() => { if (current) setLoading(false); });
+      return () => { current = false; };
     }
-  }, [isOpen, userId, fetchAPI, showToast]);
+  }, [isOpen, userId, nodeName, fetchAPI, showToast]);
 
   // Load user's profile videos when profile is loaded
   useEffect(() => {
     if (profile?.handle && !profile.isRemote) {
       setLoadingVideos(true);
-      fetchAPI(`/users/${profile.handle}/videos?limit=6`)
+      fetchAPI(`/users/${encodeURIComponent(profile.handle)}/videos?limit=6`)
         .then(data => setVideos(data.videos || []))
         .catch(err => console.error('Failed to load videos:', err))
         .finally(() => setLoadingVideos(false));
@@ -36,11 +43,14 @@ const UserProfileModal = ({ isOpen, onClose, userId, currentUser, fetchAPI, show
 
   if (!isOpen) return null;
 
-  const isCurrentUser = userId === currentUser?.id;
-  const isContact = contacts?.some(c => c.id === userId);
-  const isFollowing = contacts?.some(c => c.id === userId && c.isRemote);
-  const isBlocked = blockedUsers?.some(u => u.blockedUserId === userId);
-  const isMuted = mutedUsers?.some(u => u.mutedUserId === userId);
+  // Which server's person this is, as the server answered: someone elsewhere
+  // may have an id that someone here has too.
+  const theirNode = profile?.isRemote ? profile.nodeName : null;
+  const isCurrentUser = !theirNode && userId === currentUser?.id;
+  const isContact = !theirNode && inPeopleList(contacts, 'id', userId);
+  const isFollowing = !!theirNode && inPeopleList(contacts, 'id', userId, theirNode);
+  const isBlocked = inPeopleList(blockedUsers, 'blockedUserId', userId, theirNode);
+  const isMuted = inPeopleList(mutedUsers, 'mutedUserId', userId, theirNode);
 
   const formatDate = (dateStr) => {
     if (!dateStr) return 'Unknown';
@@ -239,7 +249,7 @@ const UserProfileModal = ({ isOpen, onClose, userId, currentUser, fetchAPI, show
             {!isCurrentUser && profile.isRemote && (
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                 {!isFollowing && !isBlocked && onFollow && (
-                  <button onClick={() => { onFollow(userId, profile.displayName); onClose(); }} style={{
+                  <button onClick={() => { onFollow(userId, profile.displayName, theirNode); onClose(); }} style={{
                     padding: isMobile ? '10px 16px' : '8px 14px',
                     minHeight: isMobile ? '44px' : 'auto',
                     background: 'var(--accent-purple)20', border: '1px solid var(--accent-purple)',
@@ -248,7 +258,7 @@ const UserProfileModal = ({ isOpen, onClose, userId, currentUser, fetchAPI, show
                   }}>◇ FOLLOW</button>
                 )}
                 {isFollowing && onUnfollow && (
-                  <button onClick={() => { onUnfollow(userId, profile.displayName); onClose(); }} style={{
+                  <button onClick={() => { onUnfollow(userId, profile.displayName, theirNode); onClose(); }} style={{
                     padding: isMobile ? '10px 16px' : '8px 14px',
                     minHeight: isMobile ? '44px' : 'auto',
                     background: 'var(--accent-purple)10', border: '1px solid var(--accent-purple)40',
@@ -257,7 +267,7 @@ const UserProfileModal = ({ isOpen, onClose, userId, currentUser, fetchAPI, show
                   }}>✓ FOLLOWING</button>
                 )}
                 {!isBlocked && onBlock && (
-                  <button onClick={() => { onBlock(userId, profile.displayName); onClose(); }} style={{
+                  <button onClick={() => { onBlock(userId, profile.displayName, theirNode); onClose(); }} style={{
                     padding: isMobile ? '10px 16px' : '8px 14px',
                     minHeight: isMobile ? '44px' : 'auto',
                     background: 'transparent', border: '1px solid var(--accent-orange)',
@@ -271,7 +281,7 @@ const UserProfileModal = ({ isOpen, onClose, userId, currentUser, fetchAPI, show
                   </div>
                 )}
                 {!isMuted && !isBlocked && onMute && (
-                  <button onClick={() => { onMute(userId, profile.displayName); onClose(); }} style={{
+                  <button onClick={() => { onMute(userId, profile.displayName, theirNode); onClose(); }} style={{
                     padding: isMobile ? '10px 16px' : '8px 14px',
                     minHeight: isMobile ? '44px' : 'auto',
                     background: 'transparent', border: '1px solid var(--accent-amber)',

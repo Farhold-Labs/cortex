@@ -12,6 +12,7 @@ import MessageComposer from '../compose/MessageComposer.jsx';
 import { T } from '../../config/terminology.js';
 import { lazyComponent } from '../../utils/lazyComponent.jsx';
 import { sealPing, pingSeal } from '../../utils/sealPing.js';
+import { authorNodeOf, inPeopleList } from '../../utils/people.js';
 
 // Loaded when the GIF picker first opens (v2.107.0).
 const GifSearchModal = lazyComponent(() => import('../search/GifSearchModal.jsx'));
@@ -163,12 +164,12 @@ const FocusView = ({
   const participants = wave?.participants || [];
 
   // Filter out pings from blocked/muted users
-  const isBlocked = (userId) => blockedUsers?.some(u => u.blockedUserId === userId) || false;
-  const isMuted = (userId) => mutedUsers?.some(u => u.mutedUserId === userId) || false;
+  const isBlocked = (msg) => inPeopleList(blockedUsers, 'blockedUserId', msg.author_id, authorNodeOf(msg));
+  const isMuted = (msg) => inPeopleList(mutedUsers, 'mutedUserId', msg.author_id, authorNodeOf(msg));
 
   const filterPings = (msgs) => {
     return msgs.filter(msg => {
-      if (isBlocked(msg.author_id) || isMuted(msg.author_id)) return false;
+      if (isBlocked(msg) || isMuted(msg)) return false;
       if (msg.children) {
         msg.children = filterPings(msg.children);
       }
@@ -292,7 +293,7 @@ const FocusView = ({
     // Save scroll position before updating
     const scrollTop = messagesRef.current?.scrollTop;
     try {
-      await fetchAPI(`/pings/${messageId}/react`, {
+      await fetchAPI(`/pings/${encodeURIComponent(messageId)}/react`, {
         method: 'POST',
         body: { emoji }
       });
@@ -310,7 +311,7 @@ const FocusView = ({
   // Mark ping as read when clicked
   const handleMessageClick = async (messageId) => {
     try {
-      await fetchAPI(`/pings/${messageId}/read`, { method: 'POST' });
+      await fetchAPI(`/pings/${encodeURIComponent(messageId)}/read`, { method: 'POST' });
       // Refresh to update UI
       await fetchFreshData();
       // Also refresh wave list to update unread counts
@@ -323,7 +324,7 @@ const FocusView = ({
   const handleDeleteMessage = async (message) => {
     if (!confirm(CONFIRM_DIALOG.deleteMessage)) return;
     try {
-      await fetchAPI(`/pings/${message.id}`, { method: 'DELETE' });
+      await fetchAPI(`/pings/${encodeURIComponent(message.id)}`, { method: 'DELETE' });
       showToast(SUCCESS.messageDeleted, 'success');
     } catch (err) {
       showToast(err.message || formatError('Failed to delete'), 'error');
@@ -337,7 +338,7 @@ const FocusView = ({
 
   const handleSaveEdit = async (messageId) => {
     try {
-      await fetchAPI(`/pings/${messageId}`, {
+      await fetchAPI(`/pings/${encodeURIComponent(messageId)}`, {
         method: 'PUT',
         body: await sealPing(e2ee, sealTarget, editContent)  // v2.143.0, as above
       });

@@ -36,7 +36,7 @@ const ContactsView = ({
     if (!(await askConfirm(CONFIRM_DIALOG.removeContact(contact.name || `@${contact.handle}`)))) return;
     const id = contact.id;
     try {
-      await fetchAPI(`/contacts/${id}`, { method: 'DELETE' });
+      await fetchAPI(`/contacts/${encodeURIComponent(id)}`, { method: 'DELETE' });
       showToast(SUCCESS.contactRemoved, 'success');
       onContactsChange();
     } catch (err) {
@@ -152,7 +152,7 @@ const ContactsView = ({
               }}>
                 <div
                   style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '10px' : '12px', minWidth: 0, cursor: onShowProfile ? 'pointer' : 'default', flex: 1 }}
-                  onClick={onShowProfile ? () => onShowProfile(contact.id) : undefined}
+                  onClick={onShowProfile ? () => onShowProfile(contact.id, contact.nodeName) : undefined}
                   title={onShowProfile ? 'View profile' : undefined}
                 >
                   <Avatar

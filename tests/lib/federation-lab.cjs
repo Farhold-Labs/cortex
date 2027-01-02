@@ -28,7 +28,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const net = require('node:net');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
@@ -133,11 +132,6 @@ const rsa = () => crypto.generateKeyPairSync('rsa', {
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
 });
 
-const freePort = () => new Promise((resolve) => {
-  const s = net.createServer();
-  s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
-});
-
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 async function waitFor(fn, what, ms = 30000) {
@@ -154,6 +148,8 @@ async function waitFor(fn, what, ms = 30000) {
 // Appended to each server copy. Only methods present are wrapped, so an older
 // server runs the same tests. A file in data/ arms a fault once.
 const HOOKS = `
+// Which port it was given: each start takes a free one itself (see lab.start).
+server.on('listening', () => process.send({ labPort: server.address().port }));
 ;(() => {
   const dataDir = path.join(process.cwd(), 'data');
   for (const m of Object.getOwnPropertyNames(Object.getPrototypeOf(db))) {
@@ -238,6 +234,8 @@ async function makeLink(from, to) {
     });
   });
   const forward = (req, res, body, mode, entry) => {
+      // Not running: nobody else may be met on the port it had.
+      if (!link.targetPort) { entry.status = 'upstream-error'; return req.socket.destroy(); }
       const fwd = http.request({ host: '127.0.0.1', port: link.targetPort, path: req.url, method: req.method, headers: req.headers }, (up) => {
         const out = [];
         up.on('data', c => out.push(c));
@@ -341,9 +339,16 @@ async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extr
     setup.db.close();
 
     const node = {
-      name, nodeName: `${name}.example`, dir, dbPath, port: await freePort(), child: null, output: '', tokens: {},
+      name, nodeName: `${name}.example`, dir, dbPath, port: null, child: null, output: '', tokens: {},
     };
-    node.base = () => `http://127.0.0.1:${node.port}`;
+    node.base = () => {
+      if (!node.port) throw new Error(`${name} is not running`);
+      return `http://127.0.0.1:${node.port}`;
+    };
+    node.setPort = (port) => {
+      node.port = port;
+      for (const other of nodes) if (other !== name) lab.links[`${other}->${name}`].targetPort = port;
+    };
     node.env = {
       PATH: process.env.PATH, NODE_ENV: 'test', HOST: '127.0.0.1',
       USE_SQLITE: 'true', JWT_SECRET: `federation-lab-${name}-${crypto.randomUUID()}`,
@@ -352,24 +357,31 @@ async function createLab(t, { nodes = ['a', 'b'], users = {}, patches = {}, extr
       ...env,
     };
     lab.nodes[name] = node;
-    for (const other of nodes) if (other !== name) lab.links[`${other}->${name}`] && (lab.links[`${other}->${name}`].targetPort = node.port);
   }
 
   // --- process control
+  // The server takes a free port itself (PORT=0) and says which. The lab used
+  // to look for one, let go of it and pass it on, so two servers could be given
+  // the same one: the second took the first's answers for its own, and its
+  // people "could not sign in" (seen in CI, 2026-12-31). A server that stopped
+  // has no port, so nothing that takes it over is mistaken for it.
   lab.start = async (name) => {
     const node = lab.nodes[name];
     node.output = '';
-    node.child = spawn(process.execPath, ['--require', PRELOAD, 'server.js'], {
-      cwd: node.dir, env: { ...node.env, PORT: String(node.port) }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    node.setPort(null);
+    const child = node.child = spawn(process.execPath, ['--require', PRELOAD, 'server.js'], {
+      cwd: node.dir, env: { ...node.env, PORT: '0' }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     node.allOutput = (node.allOutput || '') + `\n===== start at clock +${lab.clockOffsetMs / 60000} min\n`;
     node.child.stdout.on('data', b => { node.output += b; node.allOutput += b; });
     node.child.stderr.on('data', b => { node.output += b; node.allOutput += b; });
+    child.on('message', (m) => { if (m?.labPort && node.child === child) node.setPort(m.labPort); });
+    child.once('exit', () => { if (node.child === child) node.setPort(null); });
     const deadline = Date.now() + 30000;
     for (;;) {
       if (node.child.exitCode !== null || node.child.signalCode) throw new Error(`${name} exited at start:\n${node.output.slice(-3000)}`);
       if (Date.now() > deadline) throw new Error(`${name} did not start:\n${node.output.slice(-3000)}`);
-      try { if ((await fetch(node.base() + '/api/health', { signal: AbortSignal.timeout(2000) })).ok) break; } catch { /* not yet */ }
+      try { if (node.port && (await fetch(node.base() + '/api/health', { signal: AbortSignal.timeout(2000) })).ok) break; } catch { /* not yet */ }
       await sleep(100);
     }
     await lab.setClock(name, lab.clockOffsetMs);

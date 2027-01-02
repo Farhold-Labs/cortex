@@ -188,7 +188,7 @@ const VideoFeedView = ({
     const viewTimer = setTimeout(async () => {
       try {
         // Fire and forget - don't need to await or handle errors
-        fetchAPI(`/feed/videos/${currentVideo.id}/view`, { method: 'POST' });
+        fetchAPI(`/feed/videos/${encodeURIComponent(currentVideo.id)}/view`, { method: 'POST' });
       } catch (err) {
         // Silently ignore view tracking errors
       }
@@ -218,7 +218,7 @@ const VideoFeedView = ({
     if (!reactingToVideo) return;
 
     try {
-      await fetchAPI(`/pings/${reactingToVideo.id}/react`, {
+      await fetchAPI(`/pings/${encodeURIComponent(reactingToVideo.id)}/react`, {
         method: 'POST',
         body: { emoji },
       });
