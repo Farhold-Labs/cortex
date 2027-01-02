@@ -208,12 +208,13 @@ async function bundle(patch = {}) {
     import { createRoot } from 'react-dom/client';
     import Message from './components/messages/Message.jsx';
     import UserProfileModal from './components/profile/UserProfileModal.jsx';
+    import { useAPI, AuthContext } from './hooks/useAPI.js';
     const noop = () => {};
-    function Page({ pings, api, acted, blocked }) {
+    function Page({ pings, api, acted, blocked, people }) {
       const [who, setWho] = useState(null);
       return React.createElement(React.Fragment, null,
         ...pings.map(m => React.createElement('section', { key: m.id, id: m.id }, React.createElement(Message, {
-          message: m, currentUserId: 'bob', currentUser: { id: 'bob', role: 'user' }, collapsed: {}, contentCollapsed: {}, participants: [], contacts: [],
+          message: m, currentUserId: 'bob', currentUser: { id: 'bob', role: 'user' }, collapsed: {}, contentCollapsed: {}, participants: [], contacts: people,
           onReply: noop, onDelete: noop, onEdit: noop, onReact: noop, onStartMove: noop, onReport: noop, fetchAPI: api, wave: { id: 'w' },
           onShowProfile: (id, nodeName = null) => setWho({ id, nodeName }) }))),
         React.createElement(UserProfileModal, { isOpen: !!who, userId: who?.id, nodeName: who?.nodeName || null, currentUser: { id: 'bob' }, fetchAPI: api, showToast: noop,
@@ -222,6 +223,9 @@ async function bundle(patch = {}) {
     }
     window.__mount = (props) => act(async () => { createRoot(document.getElementById('root')).render(React.createElement(Page, props)); });
     window.__act = act;
+    // The app's own way of asking the server, to see where a request goes.
+    const Ask = ({ give }) => { give(useAPI().fetchAPI); return null; };
+    window.__api = (give) => act(async () => { createRoot(document.createElement('div')).render(React.createElement(AuthContext.Provider, { value: { token: 't', logout: noop } }, React.createElement(Ask, { give }))); });
   `;
   const used = new Set();
   const out = await esbuild.build({
@@ -245,7 +249,7 @@ async function bundle(patch = {}) {
 test.after(() => esbuild.stop());
 
 /** bob is signed in. His own ping, and one by near.example's person who has his id. */
-async function look(t, patch, blocked = []) {
+async function look(t, patch, blocked = [], more = [], contacts = []) {
   const { window } = new JSDOM('<!doctype html><div id="root"></div>', { url: 'https://cortex.test/', runScripts: 'outside-only', pretendToBeVisual: true });
   t.after(() => window.close());
   window.IS_REACT_ACT_ENVIRONMENT = true;
@@ -261,10 +265,11 @@ async function look(t, patch, blocked = []) {
     return url.includes('node=') ? { id, handle: `${id}-there`, displayName: `Other ${id}`, isRemote: true, nodeName: 'near.example' } : { id, handle: id, displayName: id, isRemote: false };
   };
   const base = { content: 'hello', created_at: at(-1000), privacy: 'private', reactions: {}, readBy: [], children: [] };
-  await window.__mount({ api, acted, blocked, pings: [
+  await window.__mount({ api, acted, blocked, people: contacts, pings: [
     { ...base, id: 'mine', author_id: 'bob', sender_name: 'bob', isRemote: false },
     { ...base, id: 'theirs', author_id: 'bob', sender_name: 'Other bob', isRemote: true, authorNode: 'near.example' },
     { ...base, id: 'kitty', author_id: 'cat', sender_name: 'Other cat', isRemote: true, authorNode: 'near.example' },
+    ...more.map(m => ({ ...base, ...m })),
   ] });
   const doc = window.document;
   const press = (el) => window.__act(async () => { el.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
@@ -277,7 +282,7 @@ async function look(t, patch, blocked = []) {
     await press([...doc.querySelectorAll(`#${id} span`)].find(e => e.textContent.trim() === name));
     return { asked: asked.filter(u => u.includes('/profile')).at(-1), buttons: [...doc.querySelectorAll('button')].map(b => b.textContent.trim()).filter(x => /BLOCK|MUTE|FOLLOW|CALL|CONTACT/.test(x)) };
   };
-  return { menu, open, acted, press, doc };
+  return { menu, open, acted, press, doc, asked, window };
 }
 test('[F-04] a message from another server is never yours to edit, and its name opens its author', T, async (t) => {
   const v = await look(t, {});
@@ -299,6 +304,118 @@ test('[F-04] counterfactual: it was offered as yours, and opened the one here', 
   const v = await look(t, { 'utils/people.js': [swap('!ping.isRemote && ping.author_id', 'ping.author_id'), swap("(ping?.isRemote ? (ping.authorNode || ping.originNode || '?') : null)", '(null)')] });
   assert.deepEqual(await v.menu('theirs'), ['Move', 'Edit', 'Delete']);
   assert.equal((await v.open('theirs', 'Other bob')).asked, '/users/bob/profile');
+});
+
+// ---------------------------------------------------------------------------
+// Review round 1: an id from another server is an id, and nothing else
+
+const ODD = ['bob/profile?', 'bob/block#', '../contacts/cat#', 'bob" data-node="" data-x="', 'r-victim<x>', ' solo ', '..', '.', 'a\\b', 'a b', "a'b", 'a\nb', '%2e%2e', 'x'.repeat(101), 7, { a: 1 }];
+/** What a server with odd ids gets to keep here: how many people, pings and questions. */
+async function odd(t, patch = {}) {
+  const c = await clash(t, patch);
+  const author = { id: 'ned', handle: 'ned', displayName: 'Ned' };
+  const ping = (over, by = author) => c.near.send(c.s, 'new_ping', { originWaveId: 'w1', author: by, ping: { id: 'p-x', content: 'x', createdAt: at(0), ...over } });
+  let n = 0;
+  const took = {};
+  const count = async (what, r) => { r = await r; if (r.status !== 200) took.failed = (took.failed || 0) + 1; took[what] = (took[what] || 0) + (r.status === 200 && taken(r) ? 1 : 0); };
+  for (const id of ODD) {
+    n++;
+    await count('author', ping({ id: `p-a${n}` }, { ...author, id, handle: `ned${n}` }));
+    await count('profile', c.near.send(c.s, 'user_profile', { user: { id, handle: `pat${n}`, displayName: 'Pat' } }));
+    await count('inviter', c.near.send(c.s, 'wave_invite', { wave: { id: `w-i${n}`, title: 'Q' }, invitedUserHandle: 'ann', invitedBy: { id, handle: `ivy${n}` } }));
+    if (String(id).length === 101) continue; // a ping's may be longer
+    await count('ping', ping({ id }));
+    await count('parent', ping({ id: `p-r${n}`, parentId: id }));
+  }
+  const held = c.s.sql("SELECT id FROM remote_users WHERE handle LIKE 'ned%' OR handle LIKE 'pat%' OR handle LIKE 'ivy%'").length
+    + c.s.sql("SELECT id FROM remote_pings WHERE id NOT IN ('p-bob', 'p-cat')").length;
+  return { c, took, held, ping, author };
+}
+const NONE = { author: 0, profile: 0, inviter: 0, ping: 0, parent: 0 };
+test('[R1 F-01] people and pings with an id that could be read as something else are refused', T, async (t) => {
+  const { c, took, held, ping, author } = await odd(t);
+  assert.deepEqual([took, held], [NONE, 0]);
+  // Those that Cortex makes, and others like them, are taken.
+  for (const [i, id] of ['user-3f2b8c1e-0000-4000-8000-000000000001', 'user-mal', 'u_1.b:c@d'].entries()) assert.ok(taken(await ping({ id: `ping-ok${i}`, parentId: i ? 'ping-ok0' : null }, { ...author, id, handle: `ok${i}` })), id);
+  // In the history of a broadcast, only the odd ones are left out.
+  const d = (id, by = 'ned', more = {}) => ({ id, content: 'x', createdAt: at(0), author: { id: by, handle: by.replace(/\W/g, ''), displayName: 'N', nodeName: 'near.example' }, ...more });
+  assert.ok(taken(await c.near.send(c.s, 'wave_broadcast', { wave: { id: 'w9', title: 'All' }, participants: [{ id: 'eve/block#', handle: 'eve', nodeName: 'near.example' }, { id: 'eva', handle: 'eva', nodeName: 'near.example' }],
+    pings: [d('b1'), d('../x'), d('b3', 'bob/block#'), d('b4', 'ned', { parentId: 'a?b' }), d('b5', 'ned', { parentId: 'b1' })] })));
+  assert.deepEqual(c.s.sql("SELECT id FROM remote_pings WHERE origin_wave_id = 'w9' ORDER BY id").map(r => r.id), ['b1', 'b5']);
+  assert.deepEqual(c.s.sql("SELECT id FROM remote_users WHERE handle LIKE 'ev%'").map(r => r.id), ['eva']);
+});
+test('[R1 F-01] counterfactual: they were kept', T, async (t) => {
+  const { took } = await odd(t, srv$(swap('if (badId) reject(badId);', '')));
+  assert.ok(took.author > 10 && took.ping > 10 && took.profile > 10 && took.inviter > 10 && took.parent > 10, JSON.stringify(took));
+});
+test('[R1 F-01, F-03] one kept from before is blocked, muted and let go as who they are', T, async (t) => {
+  const c = await clash(t);
+  const old = ['r-victim<x>', ' solo ', 'bob/block#', 'bob/profile?'];
+  for (const [i, id] of ['r-victim', ...old].entries()) c.s.sql("INSERT INTO remote_users (id, node_name, handle, display_name, cached_at, updated_at) VALUES (?, 'near.example', ?, ?, ?, ?)", id, `h${i}`, `N${i}`, at(0), at(0));
+  for (const [i, id] of old.entries()) {
+    const p = `/api/users/${encodeURIComponent(id)}`;
+    assert.equal(await c.name(`${p}/profile${c.AT}`), `N${i + 1}@near.example`, id);
+    for (const [what, key] of [['block', 'blocked'], ['mute', 'muted']]) {
+      await c.ok('POST', `${p}/${what}${c.AT}`);
+      assert.deepEqual(await c.listed(key, `${key}UserId`), [`${id}@near.example`]);
+      await c.ok('DELETE', `${p}/${what}${c.AT}`);
+      assert.deepEqual(await c.listed(key, `${key}UserId`), []);
+    }
+    await c.ok('POST', '/api/contacts/follow', { userId: id, nodeName: 'near.example' });
+    await c.ok('DELETE', `/api/contacts/follow/${encodeURIComponent(id)}${c.AT}`);
+  }
+  // This server, by name, is never another's person.
+  assert.equal(await c.name('/api/users/r-victim/profile'), 'N0@near.example');
+  assert.equal(await c.name('/api/users/r-victim/profile?node=host.example'), 404);
+});
+test('[R1 F-03] counterfactual: another was blocked in their place', T, async (t) => {
+  const c = await clash(t, srv$((src) => src.replaceAll('const targetUserId = req.params.id;', 'const targetUserId = sanitizeInput(req.params.id);')));
+  for (const id of ['r-victim', 'r-victim<x>']) c.s.sql("INSERT INTO remote_users (id, node_name, handle, cached_at, updated_at) VALUES (?, 'near.example', ?, ?, ?)", id, `h${id.length}`, at(0), at(0));
+  await c.ok('POST', `/api/users/${encodeURIComponent('r-victim<x>')}/block${c.AT}`);
+  assert.deepEqual(await c.listed('blocked', 'blockedUserId'), ['r-victim@near.example']);
+});
+
+// The app, for ids kept from before this release.
+const INJECT = 'bob" data-node="" data-x="';
+const NELL = { id: INJECT, handle: 'nell', displayName: 'Nell</span><span class="mention-link" data-user-id="bob">x', nodeName: 'near.example', isRemote: true };
+const strange = { id: 'strange', author_id: 'bob/profile?', sender_name: 'Strange', isRemote: true, authorNode: 'near.example' };
+const called = { id: 'called', content: 'hey @nell', author_id: 'zed', sender_name: 'Zed', isRemote: true, authorNode: 'near.example' };
+/** Where the profile of a strange id, and a mention of one, lead. */
+async function leads(t, patch = {}) {
+  const v = await look(t, patch, [], [strange, called], [NELL]);
+  const where = (u) => { const url = new v.window.URL(`/api${u}`, 'https://cortex.test'); return [decodeURIComponent(url.pathname), url.searchParams.get('node')]; };
+  const name = where((await v.open('strange', 'Strange')).asked);
+  const tags = [...v.doc.querySelectorAll('#called .mention-link')];
+  await v.press(tags[0]);
+  return { v, name, tags: tags.length, mention: where(v.asked.filter(u => u.includes('/profile')).at(-1)) };
+}
+test('[R1 F-01, F-02] the app asks about them, whatever their id or name', T, async (t) => {
+  const { v, ...got } = await leads(t);
+  assert.deepEqual(got, { name: ['/api/users/bob/profile?/profile', 'near.example'], tags: 1, mention: [`/api/users/${INJECT}/profile`, 'near.example'] });
+  // And nothing it asks for can turn into a request for something else.
+  const sent = []; let api;
+  v.window.fetch = async (url) => { sent.push(url); return { ok: true, status: 200, json: async () => ({}) }; };
+  await v.window.__api((f) => { api = f; });
+  for (const bad of ['/users/../block', '/pings/./react', '/pings/%2E./react', '/pings/../users/bob/block#/react', '/users/a\\b/block', '/contacts/..']) await assert.rejects(api(bad), /Invalid request/, bad);
+  assert.deepEqual(sent, []);
+  await api('/search?q=../a#b'); await api('/pings/a..b/react'); await api(`/users/${encodeURIComponent('../x#')}/block`);
+  assert.equal(sent.length, 3);
+});
+test('[R1 F-01, F-02] counterfactuals: they led to the one here', T, async (t) => {
+  const raw = await leads(t, { 'profile/UserProfileModal.jsx': [swap('/users/${encodeURIComponent(userId)}/profile', '/users/${userId}/profile')] });
+  assert.equal(raw.name[0], '/api/users/bob/profile');
+  const attr = await leads(t, { 'messages/MessageWithEmbeds.jsx': [swap("encodeURIComponent(user?.id || '')", "(user?.id || '')"), swap("replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;')", 'toString()')] });
+  assert.deepEqual([attr.mention, attr.tags], [['/api/users/bob/profile', null], 2]);
+});
+test('[R1 F-01] no id of a person or a ping goes into a path as it is', () => {
+  const dir = path.join(root, 'client/src'), found = [];
+  for (const f of fs.readdirSync(dir, { recursive: true }).filter(f => /\.jsx?$/.test(f) && !f.startsWith('srd'))) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    for (const [path] of src.matchAll(/`\/[a-z][^`\n]*/g)) {
+      if (/\/(users|contacts|pings|members|participants|roles)\/\$\{(?!encodeURIComponent)/.test(path) && !/^`\/admin\/|\/roles\/\$\{(target|r|role)\.id\}/.test(path.replace(/members\/\$\{encodeURIComponent\([^)]*\)\}/, ''))) found.push(`${f}: ${path}`);
+    }
+  }
+  assert.deepEqual(found, []);
 });
 
 // ---------------------------------------------------------------------------

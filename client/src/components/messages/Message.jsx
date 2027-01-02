@@ -866,7 +866,7 @@ const Message = ({
                         onClick={async () => {
                           setShowMessageMenu(false);
                           if (fetchAPI) {
-                            try { await fetchAPI(`/pings/${message.id}/thread`, { method: 'POST' }); } catch {}
+                            try { await fetchAPI(`/pings/${encodeURIComponent(message.id)}/thread`, { method: 'POST' }); } catch {}
                           }
                           if (!message.threaded) onOpenThread(message);
                         }}

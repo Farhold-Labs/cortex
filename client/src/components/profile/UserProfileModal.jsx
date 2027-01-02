@@ -18,7 +18,7 @@ const UserProfileModal = ({ isOpen, onClose, userId, nodeName = null, currentUse
       setLoading(true);
       setProfile(null);
       setVideos([]);
-      fetchAPI(`/users/${userId}/profile${nodeQuery(nodeName)}`)
+      fetchAPI(`/users/${encodeURIComponent(userId)}/profile${nodeQuery(nodeName)}`)
         .then(data => { if (current) setProfile(data); })
         .catch(err => {
           if (!current) return;
@@ -34,7 +34,7 @@ const UserProfileModal = ({ isOpen, onClose, userId, nodeName = null, currentUse
   useEffect(() => {
     if (profile?.handle && !profile.isRemote) {
       setLoadingVideos(true);
-      fetchAPI(`/users/${profile.handle}/videos?limit=6`)
+      fetchAPI(`/users/${encodeURIComponent(profile.handle)}/videos?limit=6`)
         .then(data => setVideos(data.videos || []))
         .catch(err => console.error('Failed to load videos:', err))
         .finally(() => setLoadingVideos(false));

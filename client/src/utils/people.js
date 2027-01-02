@@ -21,3 +21,14 @@ export const inPeopleList = (list, key, userId, nodeName = null) =>
 
 /** `?node=` for a person on another server, and nothing for one here. */
 export const nodeQuery = (nodeName) => (nodeName ? `?node=${encodeURIComponent(nodeName)}` : '');
+
+/**
+ * Would a browser send this somewhere else than it reads (v2.185.14
+ * [SECURITY])? Ids from another server go into paths. `encodeURIComponent`
+ * keeps `/`, `?` and `#` in one, but leaves `..` as it is, and a browser
+ * resolves that. Only the path counts: what follows `?` can't change it.
+ */
+export const leavesItsPath = (endpoint) => {
+  const path = String(endpoint).split('?')[0];
+  return /[#\\]/.test(path) || path.split('/').some(part => /^(\.|%2e){1,2}$/i.test(part));
+};

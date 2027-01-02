@@ -746,7 +746,7 @@ Get public profile information for any user.
 
 **Note:** This endpoint only returns public fields. Email, preferences, and other private data are not exposed.
 
-**Someone on another server (v2.185.14):** add `?node=<server name>`. Ids are each server's own, so an id alone means the person here who has it, and only if nobody does, the one on another server known here longest. With `node` it is that server's person or 404, never someone here. The answer has `isRemote: true` and `nodeName`. 400 if `node` isn't a name.
+**Someone on another server (v2.185.14):** add `?node=<server name>`. Ids are each server's own, so an id alone means the person here who has it, and only if nobody does, the one on another server known here longest. With `node` it is that server's person or 404, never someone here. The answer has `isRemote: true` and `nodeName`. 400 if `node` isn't a name. With this server's own name, only someone here.
 
 ---
 
@@ -1989,6 +1989,8 @@ Wave-access phase 4. A wave in a Community channel is **open to the channel** (p
 - **`POST /api/waves`** keeps `privacy: 'group'` (or makes an automatic group from two or more others here) with `@handle@server` participants; with `privacy: 'public'` or a `channelId` they are refused (409 `CROSS_SERVER`). **`POST /api/waves/:id/invite-federated`** keeps a group wave a group wave; on a public wave 409 `PUBLIC_WAVE`. **`POST /api/waves/:id/group`** also takes a Verse-Wide conversation sent from here.
 - **`POST /api/users/:id/mute`** works for someone on another server; `GET /api/users/muted` lists them with `nodeName`. Since v2.185.14 `?node=<server name>` says whose id it is, on `POST` and `DELETE` of both `/mute` and `/block`; without it an id that someone here has means them.
 - **Following (v2.185.14).** `POST /api/contacts/follow` `{ userId, nodeName? }` and `DELETE /api/contacts/follow/:userId?node=`. A contact is kept by id alone: if someone here has that id, or someone on a third server known here longer, following is refused with 400 (`ID_TAKEN` when `nodeName` names a person we know).
+
+- **Ids from other servers (v2.185.14).** In the federation inbox, the ids of people (up to 100 characters) and pings (up to 300) must match `[A-Za-z0-9_][A-Za-z0-9._:@-]*`. A message with another is refused for good (`rejected: true`); in a wave's history, only the ping is left out.
 
 ### Invitations across servers (v2.137.0)
 

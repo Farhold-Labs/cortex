@@ -781,7 +781,7 @@ function MainApp({ sharePingId }) {
   }, [globalVoiceCall, showToastMsg]);
 
   const handleModerateVoice = useCallback(async (channel, participant, action) => {
-    const base = `/communities/${channel.communityId}/channels/${channel.id}/voice/participants/${participant.userId}`;
+    const base = `/communities/${channel.communityId}/channels/${channel.id}/voice/participants/${encodeURIComponent(participant.userId)}`;
     try {
       if (action === 'mute') {
         await fetchAPI(`${base}/mute`, { method: 'POST' });
@@ -1648,7 +1648,7 @@ function MainApp({ sharePingId }) {
 
   const handleBlockUser = useCallback(async (userId, nodeName = null) => {
     try {
-      await fetchAPI(`/users/${userId}/block${nodeQuery(nodeName)}`, { method: 'POST' });
+      await fetchAPI(`/users/${encodeURIComponent(userId)}/block${nodeQuery(nodeName)}`, { method: 'POST' });
       loadBlockedMutedUsers();
       return true;
     } catch (e) {
@@ -1659,7 +1659,7 @@ function MainApp({ sharePingId }) {
 
   const handleUnblockUser = useCallback(async (userId, nodeName = null) => {
     try {
-      await fetchAPI(`/users/${userId}/block${nodeQuery(nodeName)}`, { method: 'DELETE' });
+      await fetchAPI(`/users/${encodeURIComponent(userId)}/block${nodeQuery(nodeName)}`, { method: 'DELETE' });
       loadBlockedMutedUsers();
       return true;
     } catch (e) {
@@ -1670,7 +1670,7 @@ function MainApp({ sharePingId }) {
 
   const handleMuteUser = useCallback(async (userId, nodeName = null) => {
     try {
-      await fetchAPI(`/users/${userId}/mute${nodeQuery(nodeName)}`, { method: 'POST' });
+      await fetchAPI(`/users/${encodeURIComponent(userId)}/mute${nodeQuery(nodeName)}`, { method: 'POST' });
       loadBlockedMutedUsers();
       return true;
     } catch (e) {
@@ -1681,7 +1681,7 @@ function MainApp({ sharePingId }) {
 
   const handleUnmuteUser = useCallback(async (userId, nodeName = null) => {
     try {
-      await fetchAPI(`/users/${userId}/mute${nodeQuery(nodeName)}`, { method: 'DELETE' });
+      await fetchAPI(`/users/${encodeURIComponent(userId)}/mute${nodeQuery(nodeName)}`, { method: 'DELETE' });
       loadBlockedMutedUsers();
       return true;
     } catch (e) {
@@ -1821,7 +1821,7 @@ function MainApp({ sharePingId }) {
   const handleCompleteMove = useCallback(async (targetMessageId) => {
     if (!moveSource) return;
     try {
-      const result = await fetchAPI(`/pings/${moveSource.messageId}/reparent`, {
+      const result = await fetchAPI(`/pings/${encodeURIComponent(moveSource.messageId)}/reparent`, {
         method: 'POST',
         body: { newParentId: targetMessageId || null }
       });
@@ -1880,7 +1880,7 @@ function MainApp({ sharePingId }) {
         if (pingId) {
           // Mark the ping as read since user is navigating to it
           try {
-            await fetchAPI(`/pings/${pingId}/read`, { method: 'POST' });
+            await fetchAPI(`/pings/${encodeURIComponent(pingId)}/read`, { method: 'POST' });
             // Refresh wave list to update unread counts
             loadWaves();
           } catch (e) {
@@ -3019,7 +3019,7 @@ function MainApp({ sharePingId }) {
         }}
         onUnfollow={async (userId, name, nodeName) => {
           try {
-            await fetchAPI(`/contacts/follow/${userId}${nodeQuery(nodeName)}`, { method: 'DELETE' });
+            await fetchAPI(`/contacts/follow/${encodeURIComponent(userId)}${nodeQuery(nodeName)}`, { method: 'DELETE' });
             showToastMsg(`Unfollowed ${name}`, 'success');
             loadContacts();
           } catch (e) {

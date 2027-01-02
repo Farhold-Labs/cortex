@@ -502,7 +502,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
   const handleTogglePin = async (ping) => {
     const wasPinned = !!ping.pinned_at;
     try {
-      await fetchAPI(`/pings/${ping.id}/pin`, { method: wasPinned ? 'DELETE' : 'POST' });
+      await fetchAPI(`/pings/${encodeURIComponent(ping.id)}/pin`, { method: wasPinned ? 'DELETE' : 'POST' });
       setPinsReload(n => n + 1);
       // Refresh the timeline so the ping's own 📌 marker updates. The websocket
       // event does this for everyone else; the actor should not have to wait.
@@ -1125,7 +1125,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
     try {
       // Get the oldest message ID from current set
       const oldestMessage = waveData.all_messages[0]; // First message is oldest (sorted by created_at)
-      const data = await fetchAPI(`/waves/${wave.id}/messages?limit=50&before=${oldestMessage.id}`);
+      const data = await fetchAPI(`/waves/${wave.id}/messages?limit=50&before=${encodeURIComponent(oldestMessage.id)}`);
 
       if (data.messages.length > 0) {
         // Save scroll position before adding messages
@@ -1589,7 +1589,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
         }
       }
 
-      await fetchAPI(`/pings/${messageId}`, {
+      await fetchAPI(`/pings/${encodeURIComponent(messageId)}`, {
         method: 'PUT',
         body,
       });
@@ -1621,7 +1621,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
     }
 
     try {
-      await fetchAPI(`/pings/${messageId}/react`, {
+      await fetchAPI(`/pings/${encodeURIComponent(messageId)}/react`, {
         method: 'POST',
         body: { emoji },
       });
@@ -1658,7 +1658,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
     }
 
     try {
-      await fetchAPI(`/pings/${messageToDelete.id}`, { method: 'DELETE' });
+      await fetchAPI(`/pings/${encodeURIComponent(messageToDelete.id)}`, { method: 'DELETE' });
       showToast(SUCCESS.messageDeleted, 'success');
       await loadWave(true);
       // Clear flag after scroll restoration has time to complete
@@ -1681,7 +1681,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
 
     try {
       console.log(`📖 Marking ping ${messageId} as read...`);
-      await fetchAPI(`/pings/${messageId}/read`, { method: 'POST' });
+      await fetchAPI(`/pings/${encodeURIComponent(messageId)}/read`, { method: 'POST' });
       // Reload wave to update unread status
       await loadWave(true);
       // Also refresh wave list to update unread counts
@@ -2045,7 +2045,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                         try {
                           const unreadPings = allPings.filter(m => m.is_unread && !isOwnPing(m, currentUser.id));
                           if (unreadPings.length === 0) return;
-                          await Promise.all(unreadPings.map(m => fetchAPI(`/pings/${m.id}/read`, { method: 'POST' })));
+                          await Promise.all(unreadPings.map(m => fetchAPI(`/pings/${encodeURIComponent(m.id)}/read`, { method: 'POST' })));
                           await loadWave(true);
                           onWaveUpdate?.();
                           showToast(`Marked ${unreadPings.length} ${T.ping}${unreadPings.length !== 1 ? 's' : ''} as read`, 'success');
@@ -2418,7 +2418,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                     if (await askConfirm(CONFIRM_DIALOG.leaveWaveAsk(waveData?.title || wave.title || ''))) {
                       try {
                         // A group wave: leaving it can mean the whole group (v2.132.0).
-                        await withGroupScope((scope) => fetchAPI(`/waves/${wave.id}/participants/${currentUser.id}${scope ? `?scope=${scope}` : ''}`, { method: 'DELETE' }), { action: 'remove', who: 'You' });
+                        await withGroupScope((scope) => fetchAPI(`/waves/${wave.id}/participants/${encodeURIComponent(currentUser.id)}${scope ? `?scope=${scope}` : ''}`, { method: 'DELETE' }), { action: 'remove', who: 'You' });
                         showToast(`You have left the ${T.wave}`, 'success');
                         onBack();
                       } catch (err) {
@@ -2713,7 +2713,7 @@ const WaveView = ({ wave, onBack, fetchAPI, showToast, currentUser, groups, onWa
                             onClick={async () => {
                               if (await askConfirm(CONFIRM_DIALOG.removeParticipantAsk(p.name, waveData?.title || wave.title || ''))) {
                                 try {
-                                  await withGroupScope((scope) => fetchAPI(`/waves/${wave.id}/participants/${p.id}${scope ? `?scope=${scope}` : ''}`, { method: 'DELETE' }), { action: 'remove', who: p.name });
+                                  await withGroupScope((scope) => fetchAPI(`/waves/${wave.id}/participants/${encodeURIComponent(p.id)}${scope ? `?scope=${scope}` : ''}`, { method: 'DELETE' }), { action: 'remove', who: p.name });
                                   showToast(`${p.name} removed from ${T.wave}`, 'success');
                                   setShowModMenu(null);
                                   loadWave(); // Refresh participants

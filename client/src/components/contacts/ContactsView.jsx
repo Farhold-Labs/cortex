@@ -36,7 +36,7 @@ const ContactsView = ({
     if (!(await askConfirm(CONFIRM_DIALOG.removeContact(contact.name || `@${contact.handle}`)))) return;
     const id = contact.id;
     try {
-      await fetchAPI(`/contacts/${id}`, { method: 'DELETE' });
+      await fetchAPI(`/contacts/${encodeURIComponent(id)}`, { method: 'DELETE' });
       showToast(SUCCESS.contactRemoved, 'success');
       onContactsChange();
     } catch (err) {

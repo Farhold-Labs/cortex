@@ -9646,8 +9646,8 @@ app.get('/api/users/:id/profile', authenticateToken, (req, res) => {
     });
   }
 
-  // Try to find remote/federated user
-  const remoteUser = db.getRemoteUser(req.params.id, nodeName);
+  // Try to find remote/federated user, unless this server was named
+  const remoteUser = !nodeName && req.query.node ? null : db.getRemoteUser(req.params.id, nodeName);
   if (remoteUser) {
     return res.json({
       id: remoteUser.id,
@@ -11035,7 +11035,7 @@ app.get('/api/contacts/encrypted/status', authenticateToken, (req, res) => {
 
 // Delete contact - must come AFTER /api/contacts/encrypted routes
 app.delete('/api/contacts/:id', authenticateToken, (req, res) => {
-  if (!db.removeContact(req.user.userId, sanitizeInput(req.params.id))) {
+  if (!db.removeContact(req.user.userId, req.params.id)) {
     return res.status(404).json({ error: 'Contact not found' });
   }
   res.json({ success: true });
@@ -11116,7 +11116,7 @@ app.post('/api/contacts/follow', authenticateToken, (req, res) => {
 
 // Unfollow a federated user
 app.delete('/api/contacts/follow/:userId', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.userId);
+  const targetUserId = req.params.userId;
   const nodeName = askedNode(req.query.node);
   if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
 
@@ -11384,7 +11384,7 @@ app.delete('/api/groups/invitations/:id', authenticateToken, (req, res) => {
 // ============ Moderation Routes ============
 // Block user
 app.post('/api/users/:id/block', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.id);
+  const targetUserId = req.params.id;
   const userId = req.user.userId;
   const nodeName = askedNode(req.query.node);
   if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
@@ -11402,7 +11402,7 @@ app.post('/api/users/:id/block', authenticateToken, (req, res) => {
 
 // Unblock user
 app.delete('/api/users/:id/block', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.id);
+  const targetUserId = req.params.id;
   const userId = req.user.userId;
   const nodeName = askedNode(req.query.node);
   if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
@@ -11422,7 +11422,7 @@ app.get('/api/users/blocked', authenticateToken, (req, res) => {
 
 // Mute user
 app.post('/api/users/:id/mute', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.id);
+  const targetUserId = req.params.id;
   const userId = req.user.userId;
   const nodeName = askedNode(req.query.node);
   if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
@@ -11440,7 +11440,7 @@ app.post('/api/users/:id/mute', authenticateToken, (req, res) => {
 
 // Unmute user
 app.delete('/api/users/:id/mute', authenticateToken, (req, res) => {
-  const targetUserId = sanitizeInput(req.params.id);
+  const targetUserId = req.params.id;
   const userId = req.user.userId;
   const nodeName = askedNode(req.query.node);
   if (nodeName === undefined) return res.status(400).json({ error: 'Invalid server name' });
@@ -22597,6 +22597,8 @@ async function pullFederatedHistory(wave, originNode, { maxPages = 500, onlyMiss
 
     for (const d of pings) {
       try {
+        const badId = federatedIdDefect({ ping: d, author: d?.author });
+        if (badId) { failed++; console.warn(`⚠️ history: dropped a ping: ${badId}`); continue; }
         const plain = federatedCiphertextRefusal(wave.id, d);
         if (plain) {
           failed++;
@@ -23107,7 +23109,14 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
       let refusal = null;
       const reject = (why) => { if (!refusal) refusal = String(why); };
 
-    switch (type) {
+      // v2.185.14 [SECURITY]: ids that could be read as something else.
+      const badId = federatedIdDefect(payload);
+      if (badId) reject(badId);
+
+    switch (refusal ? null : type) {
+      case null:
+        break;
+
       case 'wave_invite': {
         // An invitation for someone here into a wave on sourceNode
         // (v2.137.0, wave-access phase 6). They are asked: the question goes
@@ -23135,7 +23144,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           || (payload.participants || []).find(p => p.id === wave.createdBy)
           || { id: wave.createdBy, handle: null };
         const inviter = {
-          id: typeof claimed.id === 'string' ? claimed.id.slice(0, 100) : null,
+          id: isFederatedUserId(claimed.id) ? claimed.id : null,
           handle: typeof claimed.handle === 'string' ? claimed.handle.slice(0, 64) : null,
           displayName: typeof claimed.displayName === 'string' ? claimed.displayName.slice(0, 100) : null,
           avatar: typeof claimed.avatar === 'string' ? claimed.avatar.slice(0, 8) : null,
@@ -23399,7 +23408,7 @@ app.post('/api/federation/inbox', federationInboxLimiter, authenticateFederation
           // Cache any remote participants
           if (participants) {
             for (const p of participants) {
-              if (p?.nodeName && !isOurNodeName(p.nodeName)) {
+              if (p?.nodeName && !isOurNodeName(p.nodeName) && isFederatedUserId(p.id)) {
                 db.cacheRemoteUser({
                   id: p.id,
                   nodeName: p.nodeName,
@@ -24410,6 +24419,28 @@ function alertTime(value, now) {
 }
 
 /**
+ * Ids of people and pings on other servers (v2.185.14 [SECURITY]).
+ *
+ * Their server makes them up, and ours go into paths and pages. Until now any
+ * text would do: one with `/`, `?`, `#`, `"` or `..` in it could turn a request
+ * about them into one about someone here. Cortex makes `user-<uuid>` and
+ * `ping-<uuid>`; the letters allowed leave room for others, and can't be read
+ * as anything but an id. Starting with one of them rules out `.` and `..`.
+ */
+const FEDERATED_ID = /^[A-Za-z0-9_][A-Za-z0-9._:@-]*$/;
+function isFederatedUserId(id) { return typeof id === 'string' && id.length <= 100 && FEDERATED_ID.test(id); }
+function isFederatedPingId(id) { return typeof id === 'string' && id.length <= 300 && FEDERATED_ID.test(id); }
+
+/** What is wrong with the ids in a message from another server, or null. One that isn't there is for the message's own checks. */
+function federatedIdDefect(payload) {
+  const ping = payload?.ping || payload?.droplet;
+  const bad = (id, ok) => id !== undefined && id !== null && id !== '' && !ok(id);
+  if ([ping?.id, ping?.parentId].some(id => bad(id, isFederatedPingId))) return 'bad ping id';
+  if ([payload?.author?.id, ping?.author?.id, ping?.authorId, payload?.invitedBy?.id, payload?.user?.id].some(id => bad(id, isFederatedUserId))) return 'bad user id';
+  return null;
+}
+
+/**
  * Why a ping in a wave broadcast's history can never be stored, or null.
  * Only the shape is judged here; a failure to write is retried, not skipped.
  */
@@ -24417,7 +24448,7 @@ function broadcastPingDefect(d) {
   if (!d || typeof d !== 'object' || Array.isArray(d)) return 'not an object';
   const str = (v) => typeof v === 'string' && v.length > 0;
   const opt = (v) => v == null || typeof v === 'string';
-  if (!str(d.id) || d.id.length > 300) return 'bad id';
+  if (!isFederatedPingId(d.id) || !(d.parentId == null || d.parentId === '' || isFederatedPingId(d.parentId))) return 'bad id';
   if (typeof d.content !== 'string') return 'bad content';
   if (!str(d.createdAt)) return 'bad createdAt';
   if (!opt(d.parentId) || !opt(d.editedAt) || !opt(d.expiresAt)) return 'bad field';
@@ -24431,6 +24462,7 @@ function broadcastPingDefect(d) {
   }
   const authorId = a?.id || d.authorId;
   if (!str(authorId)) return 'no author';
+  if (!isFederatedUserId(authorId)) return 'bad author id';
   if (d.reactions != null && typeof d.reactions !== 'object' && typeof d.reactions !== 'string') return 'bad reactions';
   return null;
 }
@@ -24844,7 +24876,7 @@ app.get('/api/users/resolve/:identifier', authenticateToken, async (req, res) =>
 
     const data = await response.json();
 
-    if (!data.user) {
+    if (!data.user || !isFederatedUserId(data.user.id)) {
       return res.status(502).json({ error: 'Invalid response from remote server' });
     }
 

@@ -539,7 +539,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
 
   const handleUnblock = async ({ id, blockedUserId: userId, nodeName, displayName: name }) => {
     try {
-      await fetchAPI(`/users/${userId}/block${nodeQuery(nodeName)}`, { method: 'DELETE' });
+      await fetchAPI(`/users/${encodeURIComponent(userId)}/block${nodeQuery(nodeName)}`, { method: 'DELETE' });
       setBlockedUsers(prev => prev.filter(u => u.id !== id));
       showToast(`Unblocked ${name}`, 'success');
     } catch (err) {
@@ -549,7 +549,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
 
   const handleUnmute = async ({ id, mutedUserId: userId, nodeName, displayName: name }) => {
     try {
-      await fetchAPI(`/users/${userId}/mute${nodeQuery(nodeName)}`, { method: 'DELETE' });
+      await fetchAPI(`/users/${encodeURIComponent(userId)}/mute${nodeQuery(nodeName)}`, { method: 'DELETE' });
       setMutedUsers(prev => prev.filter(u => u.id !== id));
       showToast(`Unmuted ${name}`, 'success');
     } catch (err) {
@@ -2412,6 +2412,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
                       <Avatar letter={u.avatar || u.displayName?.[0] || '?'} color="var(--accent-orange)" size={28} />
                       <div>
                         <div style={{ color: 'var(--text-primary)', fontSize: '0.8rem' }}>{u.displayName}</div>
+                        {u.handle && <div style={{ color: 'var(--text-muted)', fontSize: '0.7rem' }}>@{u.handle}{u.nodeName ? `@${u.nodeName}` : ''}</div>}
                       </div>
                     </div>
                     <button
@@ -2457,6 +2458,7 @@ const ProfileSettings = ({ user, fetchAPI, showToast, onUserUpdate, onLogout, fe
                       <Avatar letter={u.avatar || u.displayName?.[0] || '?'} color="var(--text-dim)" size={28} />
                       <div>
                         <div style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>{u.displayName}</div>
+                        {u.handle && <div style={{ color: 'var(--text-muted)', fontSize: '0.7rem' }}>@{u.handle}{u.nodeName ? `@${u.nodeName}` : ''}</div>}
                       </div>
                     </div>
                     <button

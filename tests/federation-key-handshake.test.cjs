@@ -66,6 +66,7 @@ async function lossyProxy() {
       const rotation = req.url.startsWith('/api/federation/key-rotation');
       if (rotation) proxy.seen.push(req.url);
       if (rotation && proxy.mode === 'drop') { res.statusCode = 503; return res.end('{"error":"unreachable"}'); }
+      if (!proxy.targetPort) { res.statusCode = 503; return res.end('{"error":"not started"}'); }
       const fwd = http.request({ host: '127.0.0.1', port: proxy.targetPort, path: req.url, method: req.method, headers: req.headers }, (up) => {
         const out = [];
         up.on('data', c => out.push(c));

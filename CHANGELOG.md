@@ -15,9 +15,15 @@ What the review of v2.185.13 left over: people on other servers who have the id 
   - Their name opens their own profile. It opened the one of the person here, and BLOCK, MUTE and ADD CONTACT there acted on that person. Profiles, blocks, mutes and follows now name the server as well (`?node=`).
   - Blocking or muting them no longer hides what the person here writes, or refuses that person's contact requests and group invitations. Blocking the person here no longer refuses an invitation from the other.
   - Someone on another server whose id is already taken here can't be followed: a contact is kept by id alone, and would have been the person here. Your contact here isn't listed a second time as theirs.
+- **An id from another server can no longer stand for something else** (review round 1, F-01 to F-03). Any text was taken as an id, and the app put it into addresses as it was. An allied server could give a message or a person an id such as `../users/bob/block#`: pressing a reaction then blocked bob, and UNBLOCK on such a person could unblock someone else, remove a contact or delete a wave of yours.
+  - The app encodes every id of a person or a message in an address, and refuses to send a request whose address would be resolved to another (`leavesItsPath()`).
+  - People and messages from other servers must have ids of letters, digits and `. _ : @ -`, not starting with a dot. Others are refused (`federatedIdDefect()`), and left out of a wave's history. Every id Cortex makes fits.
+  - In a mention, the id and name of someone on another server could add to the tag, and open the profile of someone here.
+  - Blocking, muting and unfollowing took out part of an unusual id, and could mean someone else on that server.
 - **An alert from another server stays within the 30 days.** One that started and ended after them could slip through if the clock moved on between two readings. One without an end got a day added to them.
 
 ### Fixed
+- The lists of blocked and muted people show each one's handle, with the server for someone elsewhere: two with the same name looked the same.
 - A profile that couldn't be loaded left the one opened before it on screen, with its buttons acting on the new person.
 
 ### Tested
