@@ -26,9 +26,12 @@ export const nodeQuery = (nodeName) => (nodeName ? `?node=${encodeURIComponent(n
  * Would a browser send this somewhere else than it reads (v2.185.14
  * [SECURITY])? Ids from another server go into paths. `encodeURIComponent`
  * keeps `/`, `?` and `#` in one, but leaves `..` as it is, and a browser
- * resolves that. Only the path counts: what follows `?` can't change it.
+ * resolves that. ASCII control characters (tab, CR, LF) are stripped by URL
+ * parsers before dot-segment resolution, so they are refused too (v2.185.15).
+ * Only the path counts: what follows `?` can't change it.
  */
 export const leavesItsPath = (endpoint) => {
   const path = String(endpoint).split('?')[0];
-  return /[#\\]/.test(path) || path.split('/').some(part => /^(\.|%2e){1,2}$/i.test(part));
+  // eslint-disable-next-line no-control-regex
+  return /[#\\\x00-\x1f\x7f]/.test(path) || path.split('/').some(part => /^(\.|%2e){1,2}$/i.test(part));
 };
